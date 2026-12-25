@@ -626,7 +626,7 @@ def test_gif_export_hover_play_setting_and_card_thumb_endpoint(server: LocalMedi
     # Hover-to-play defaults to True and persists False/True
     st0 = requests.get(f"{base}/api/state", timeout=5).json()
     assert st0["settings"]["library_hover_play"] is True
-    assert st0["version"] == "1.1.0"
+    assert st0["version"] == "1.2.0"
     st1 = requests.post(f"{base}/api/settings", json={"library_hover_play": False}, timeout=5).json()
     assert st1["settings"]["library_hover_play"] is False
 

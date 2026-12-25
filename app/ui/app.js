@@ -2363,7 +2363,8 @@
       notesEl.classList.add("hidden");
     }
     $("updateModalProgress").classList.add("hidden");
-    $("updateModalApplyBtn").textContent = info.can_git_update ? "Update now" : "Download update";
+    const canInAppUpdate = Boolean(info.can_self_update || info.can_git_update);
+    $("updateModalApplyBtn").textContent = canInAppUpdate ? "Update now" : "Download update";
     $("updateModalApplyBtn").disabled = false;
     $("updateModalApplyBtn").classList.remove("hidden");
     $("updateModal").classList.remove("hidden");
@@ -2394,7 +2395,8 @@
         pill.classList.remove("hidden");
         statusEl.textContent = info.message;
         statusEl.classList.add("available");
-        applyBtn.textContent = info.can_git_update ? "Update now" : "Download update";
+        const canInAppUpdate = Boolean(info.can_self_update || info.can_git_update);
+        applyBtn.textContent = canInAppUpdate ? "Update now" : "Download update";
         applyBtn.classList.remove("hidden");
 
         const skipped = (state.app?.settings?.skipped_update_version || "").trim();
@@ -2429,7 +2431,8 @@
     const info = state.updateInfo;
     if (!info || state.updateBusy) return;
 
-    if (!info.can_git_update) {
+    const canInAppUpdate = Boolean(info.can_self_update || info.can_git_update);
+    if (!canInAppUpdate) {
       const url = info.download_url || info.release_url;
       if (!url) return;
       try {
@@ -2471,14 +2474,16 @@
         mFill.style.width = `${Math.max(10, Math.min(100, pct))}%`;
         mStatus.textContent = text;
       });
-      const doneMsg = res.message || "Updated! Restart EzWEBP to finish.";
+      const doneMsg = res.will_restart
+        ? "Update ready! Restarting EzWEBP..."
+        : (res.message || "Updated! Restart EzWEBP to finish.");
       statusEl.textContent = doneMsg;
       statusEl.classList.add("available");
       applyBtn.classList.add("hidden");
       $("updateNoticePill").classList.add("hidden");
       mStatus.textContent = doneMsg;
       mApplyBtn.classList.add("hidden");
-      showToast("Updated! Close and reopen EzWEBP to finish.");
+      showToast(res.will_restart ? "Update ready! Restarting EzWEBP..." : "Updated! Close and reopen EzWEBP to finish.");
     } catch (err) {
       statusEl.textContent = err.message;
       statusEl.classList.remove("available");

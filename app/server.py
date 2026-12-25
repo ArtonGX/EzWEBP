@@ -43,7 +43,7 @@ from app.paths import (
     get_ui_dir,
     make_unique_save_path,
 )
-from app.updater import apply_git_update, check_for_updates, detect_github_repo
+from app.updater import apply_update, check_for_updates, detect_github_repo
 
 UI_DIR = get_ui_dir()
 
@@ -1171,7 +1171,7 @@ def _make_handler(state: AppState):
 
                     def _run_update() -> None:
                         try:
-                            res = apply_git_update(
+                            res = apply_update(
                                 progress_cb=lambda pct, msg: state.update_job(
                                     job_id, progress=round(pct, 1), message=msg
                                 )
@@ -1183,6 +1183,10 @@ def _make_handler(state: AppState):
                                 message=res["message"],
                                 result=res,
                             )
+                            if res.get("will_restart"):
+                                timer = threading.Timer(1.5, lambda: os._exit(0))
+                                timer.daemon = True
+                                timer.start()
                         except Exception as exc:
                             state.update_job(
                                 job_id,
