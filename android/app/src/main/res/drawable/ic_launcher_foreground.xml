@@ -1,36 +1,57 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Back emerald-tinted frame (bold, sized to fill Android adaptive safe zone) -->
+
+    <!-- Back tilted frosted-emerald glass card -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:rotation="12">
+        <path
+            android:fillColor="#6C22C55E"
+            android:pathData="M46.5,30 L64.5,30 A9.5,9.5 0 0,1 74,39.5 L74,57.5 A9.5,9.5 0 0,1 64.5,67 L46.5,67 A9.5,9.5 0 0,1 37,57.5 L37,39.5 A9.5,9.5 0 0,1 46.5,30 Z"
+            android:strokeColor="#AF4ADE80"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="1.8" />
+    </group>
+
+    <!-- Soft layered drop shadow behind front obsidian card -->
     <path
-        android:fillColor="#3822C55E"
-        android:pathData="M43,23 L74,23 A10,10 0 0,1 84,33 L84,64 A10,10 0 0,1 74,74 L43,74 A10,10 0 0,1 33,64 L33,33 A10,10 0 0,1 43,23 Z"
-        android:strokeColor="#FF22C55E"
+        android:fillColor="#26000000"
+        android:pathData="M41.5,35.5 L62.5,35.5 A11.5,11.5 0 0,1 74,47 L74,68 A11.5,11.5 0 0,1 62.5,79.5 L41.5,79.5 A11.5,11.5 0 0,1 30,68 L30,47 A11.5,11.5 0 0,1 41.5,35.5 Z" />
+    <path
+        android:fillColor="#40000000"
+        android:pathData="M42.5,35.5 L61.5,35.5 A10.5,10.5 0 0,1 72,46 L72,66.5 A10.5,10.5 0 0,1 61.5,77 L42.5,77 A10.5,10.5 0 0,1 32,66.5 L32,46 A10.5,10.5 0 0,1 42.5,35.5 Z" />
+
+    <!-- Front elevated obsidian glass card -->
+    <path
+        android:fillColor="#F815161B"
+        android:pathData="M43,35 L61,35 A10,10 0 0,1 71,45 L71,63 A10,10 0 0,1 61,73 L43,73 A10,10 0 0,1 33,63 L33,45 A10,10 0 0,1 43,35 Z"
+        android:strokeColor="#45FFFFFF"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="4.6" />
+        android:strokeWidth="1.8" />
 
-    <!-- Front crisp frame -->
-    <path
-        android:fillColor="#FF121217"
-        android:pathData="M34,34 L65,34 A10,10 0 0,1 75,44 L75,75 A10,10 0 0,1 65,85 L34,85 A10,10 0 0,1 24,75 L24,44 A10,10 0 0,1 34,34 Z"
-        android:strokeColor="#FFF4F4F6"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="4.8" />
-
-    <!-- Play triangle centered inside front frame -->
-    <path
-        android:fillColor="#FF22C55E"
-        android:pathData="M42.5,48.5 L62,59.5 L42.5,70.5 Z"
-        android:strokeColor="#FF22C55E"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2.4" />
-
-    <!-- Corner sparkle dot -->
-    <path
-        android:fillColor="#FF4ADE80"
-        android:pathData="M82.5,24.5 m-4.5,0 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0" />
+    <!-- Rounded emerald-to-mint play mark centered in front card -->
+    <path android:pathData="M47.38,47.45 Q47.38,44.85 49.60,46.17 L60.55,52.68 Q62.77,54.00 60.55,55.32 L49.60,61.83 Q47.38,63.15 47.38,60.55 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="63"
+                android:endY="63"
+                android:startX="47"
+                android:startY="45"
+                android:type="linear">
+                <item
+                    android:color="#FF6EE7B7"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF22C55E"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>
