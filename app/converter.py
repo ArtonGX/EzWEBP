@@ -484,7 +484,10 @@ def _encode_video_ffmpeg(
     if opts.reverse:
         filters.append("reverse")
 
-    if opts.boomerang:
+    effective_dur = trim_dur if trim_dur is not None else source.duration
+    use_boomerang = bool(opts.boomerang and (effective_dur is None or effective_dur >= 0.2))
+
+    if use_boomerang:
         base_str = ",".join(filters)
         if base_str:
             fc = (
@@ -571,7 +574,9 @@ def _encode_video_gif_ffmpeg(
 
     base_str = ",".join(filters)
     prefix = f"[0:v]{base_str}," if base_str else "[0:v]"
-    if opts.boomerang:
+    effective_dur = trim_dur if trim_dur is not None else source.duration
+    use_boomerang = bool(opts.boomerang and (effective_dur is None or effective_dur >= 0.2))
+    if use_boomerang:
         fc = (
             f"{prefix}split[fwd][rev];"
             "[rev]reverse,trim=start_frame=1,setpts=PTS-STARTPTS[revt];"

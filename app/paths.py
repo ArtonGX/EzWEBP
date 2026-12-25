@@ -132,7 +132,7 @@ def _get_legacy_settings_path() -> Path:
     return Path.home() / ".webp_studio" / "settings.json"
 
 
-VALID_THEMES = ("light", "dark")
+VALID_THEMES = ("light", "dark", "oled")
 VALID_COOKIES_BROWSERS = ("", "chrome", "edge", "firefox", "brave")
 VALID_SAVE_TARGETS = ("library", "custom")
 VALID_FILENAME_MODES = ("original", "timestamp", "prefix")
@@ -163,6 +163,7 @@ class AppSettings:
     default_save_target: str = "library"  # "library" | "custom"
     default_library_folder: str = ""  # "" = Unsorted root
     auto_save_on_convert: bool = False
+    auto_copy_on_convert: bool = False
     filename_mode: str = "original"  # "original" | "timestamp" | "prefix"
     filename_prefix: str = "ezwebp"
     has_seen_tutorial: bool = False
@@ -226,6 +227,8 @@ class AppSettings:
             self.default_library_folder = folder
         if "auto_save_on_convert" in patch:
             self.auto_save_on_convert = bool(patch["auto_save_on_convert"])
+        if "auto_copy_on_convert" in patch:
+            self.auto_copy_on_convert = bool(patch["auto_copy_on_convert"])
         if "filename_mode" in patch:
             mode = str(patch["filename_mode"]).lower().strip()
             if mode in VALID_FILENAME_MODES:
