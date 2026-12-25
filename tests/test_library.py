@@ -237,3 +237,21 @@ def test_library_edge_cases(lib: LibraryManager, tmp_path: Path):
     single = lib.trim_item(s1["item"]["rel_path"], start_frame=2, end_frame=2, replace=False, new_name="still_cut")
     single_meta = lib.inspect_item_frames(single["item"]["rel_path"])
     assert single_meta["frame_count"] == 1
+
+
+def test_replace_webp_atomic(lib: LibraryManager, tmp_path: Path):
+    orig = _make_webp(tmp_path / "orig.webp", size=(120, 90), color=(200, 40, 40))
+    replacement = _make_webp(tmp_path / "new.webp", size=(64, 48), color=(40, 180, 90))
+    saved = lib.save_webp(orig, "target", folder="Clips")
+    rel = saved["item"]["rel_path"]
+
+    res = lib.replace_webp(rel, replacement)
+    assert res["item"]["rel_path"] == rel
+    assert res["item"]["width"] == 64
+    assert res["item"]["height"] == 48
+
+    # Ensure no leftover temporary .replace_* files remain
+    folder_path = Path(res["saved_path"]).parent
+    leftover = [p.name for p in folder_path.iterdir() if p.name.startswith(".replace_")]
+    assert leftover == []
+    assert len(lib.list_items("Clips")) == 1

@@ -265,6 +265,24 @@ class LibraryManager:
         item = self._probe_cached(dest_path, folder_name)
         return {"saved_path": str(dest_path), "item": item}
 
+    def replace_webp(self, rel_path: str, src_path: str) -> dict:
+        """Atomically overwrite an existing Library WebP with `src_path`."""
+        if not src_path or not os.path.isfile(src_path):
+            raise FileNotFoundError("Source WebP file not found.")
+        target = self.resolve_item_path(rel_path)
+        root = self.ensure_root()
+        folder_name = "" if target.parent == root else target.parent.name
+        tmp_dest = target.parent / f".replace_{uuid.uuid4().hex[:8]}.webp"
+        try:
+            shutil.copy2(src_path, tmp_dest)
+            os.replace(str(tmp_dest), str(target))
+        except Exception:
+            if tmp_dest.exists():
+                tmp_dest.unlink(missing_ok=True)
+            raise
+        item = self._probe_cached(target, folder_name)
+        return {"saved_path": str(target), "item": item}
+
     def rename_item(self, rel_path: str, new_name: str) -> dict:
         src = self.resolve_item_path(rel_path)
         new_stem = sanitize_file_stem(new_name)
@@ -425,7 +443,7 @@ class LibraryManager:
                     loop=0,
                     quality=85,
                     method=4,
-                    minimize_size=True,
+                    minimize_size=False,
                     allow_mixed=True,
                 )
 

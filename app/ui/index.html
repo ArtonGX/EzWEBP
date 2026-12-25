@@ -132,6 +132,11 @@
             <button type="button" class="seg-btn" id="tabOutput" role="tab" aria-selected="false" disabled>WebP Output</button>
           </div>
 
+          <div class="editing-pill hidden" id="editingLibPill">
+            <span class="editing-pill-name" id="editingLibLabel">Editing</span>
+            <button type="button" class="editing-pill-back" id="backToLibraryBtn" title="Return to Library">← Library</button>
+          </div>
+
           <div class="clip-pills hidden" id="clipPills"></div>
 
           <div class="stage-toolbar-right">
@@ -455,6 +460,11 @@
           <div class="error-inline hidden" id="convertError"></div>
 
           <button type="button" class="btn btn-primary btn-block" id="convertBtn">Convert to WebP</button>
+
+          <div class="edit-lib-actions hidden" id="editLibActions">
+            <button type="button" class="btn btn-secondary btn-sm" id="saveAsCopyBtn" title="Save edited WebP as a new copy in the same folder">Save as Copy</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="backToLibFooterBtn">Back to Library</button>
+          </div>
 
           <div class="save-actions hidden" id="saveActions">
             <div class="rename-row">

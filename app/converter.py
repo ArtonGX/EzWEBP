@@ -313,7 +313,7 @@ def _save_pillow_webp(
         "quality": int(quality),
         "method": int(effort),
         "lossless": bool(lossless),
-        "minimize_size": True,
+        "minimize_size": bool(effort >= 6),
     }
     if not lossless:
         save_kwargs["allow_mixed"] = True
@@ -501,6 +501,7 @@ def _load_animated_pillow_frames(
     opts: ConvertOptions,
     target_w: int,
     target_h: int,
+    progress_cb: Optional[ProgressCallback] = None,
 ) -> tuple[list[Image.Image], list[int]]:
     frames: list[Image.Image] = []
     durations: list[int] = []
@@ -511,6 +512,11 @@ def _load_animated_pillow_frames(
 
     with Image.open(source.path) as im:
         n_frames = int(getattr(im, "n_frames", 1) or 1)
+        if progress_cb:
+            progress_cb(
+                15.0,
+                f"Reading {n_frames} frames..." if n_frames > 1 else "Reading frame...",
+            )
         if n_frames <= 1:
             rgba = im.convert("RGBA")
             if crop_box:
@@ -573,6 +579,8 @@ def _load_animated_pillow_frames(
         durations.reverse()
 
     # Crop & Resize
+    if progress_cb:
+        progress_cb(45.0, f"Cropping & resizing {len(frames)} frames...")
     fit_mode = opts.fit_mode if not opts.keep_aspect else "stretch"
     resized_frames: list[Image.Image] = []
     for f in frames:
@@ -587,6 +595,9 @@ def _load_animated_pillow_frames(
             resized_frames.append(r)
         else:
             resized_frames.append(f)
+
+    if progress_cb:
+        progress_cb(70.0, f"Encoding WebP ({len(resized_frames)} frames)...")
 
     return resized_frames, durations
 
@@ -655,6 +666,7 @@ def _run_single_pass(
     effort: int,
     lossless: bool,
     workspace: SessionWorkspace,
+    progress_cb: Optional[ProgressCallback] = None,
 ) -> str:
     """Execute one WebP encode pass and return the encoder name used."""
     if source.kind == "video":
@@ -672,7 +684,11 @@ def _run_single_pass(
         return "ffmpeg+pillow/webp"
 
     if source.kind == "sequence":
+        if progress_cb:
+            progress_cb(15.0, "Reading sequence frames...")
         frames, durations = _load_sequence_frames(source, opts, target_w, target_h)
+        if progress_cb:
+            progress_cb(70.0, f"Encoding WebP ({len(frames)} frames)...")
         try:
             _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
         finally:
@@ -681,7 +697,9 @@ def _run_single_pass(
         return "pillow/webp"
 
     # GIF, WebP, or static image
-    frames, durations = _load_animated_pillow_frames(source, opts, target_w, target_h)
+    frames, durations = _load_animated_pillow_frames(
+        source, opts, target_w, target_h, progress_cb=progress_cb
+    )
     try:
         _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
     finally:
@@ -750,11 +768,12 @@ def convert_to_webp(
 
     # Standard single-pass conversion when no target size is set
     if not opts.target_kb:
-        _report(20.0, "Encoding WebP...")
+        _report(10.0, "Encoding WebP...")
         out_path = workspace.new_output_path("webp")
         encoder_used = _run_single_pass(
             source, opts, out_path, base_w, base_h,
             opts.quality, opts.effort, opts.lossless, workspace,
+            progress_cb=_report,
         )
         _report(100.0, "Conversion complete")
         return _build_result(source, out_path, opts.quality, 1.0, encoder_used, warnings)

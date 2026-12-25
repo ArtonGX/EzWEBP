@@ -94,6 +94,7 @@ class AppState:
         self.source_version: int = 0
         self.output: Optional[ConvertResult] = None
         self.output_version: int = 0
+        self.editing_library_item: Optional[dict] = None
         self.jobs: dict[str, dict] = {}
         self.thumb_cache: dict[tuple[str, int], bytes] = {}
         self._capabilities: Optional[dict] = None
@@ -140,6 +141,7 @@ class AppState:
             self.source_version += 1
             self.output = None
             self.output_version += 1
+            self.editing_library_item = None
             self.thumb_cache.clear()
         return info
 
@@ -187,6 +189,7 @@ class AppState:
                     self.source_version += 1
                     self.output = None
                     self.output_version += 1
+                    self.editing_library_item = None
                 return seq
 
         if len(valid) > 1 and all(is_image_ext(p) for p in valid):
@@ -199,6 +202,7 @@ class AppState:
                 self.source_version += 1
                 self.output = None
                 self.output_version += 1
+                self.editing_library_item = None
                 self.thumb_cache.clear()
             return seq
 
@@ -351,6 +355,50 @@ class AppState:
         shutil.copy2(src_path, dest_path)
         return {"saved_path": dest_path, "destination": "custom"}
 
+    def open_library_item(self, rel_path: str) -> MediaInfo:
+        """Open a saved Library WebP via a workspace copy so edits can safely replace it."""
+        fp = self.library.resolve_item_path(rel_path)
+        root = self.library.ensure_root()
+        folder_name = "" if fp.parent == root else fp.parent.name
+        norm_rel = f"{folder_name}/{fp.name}" if folder_name else fp.name
+        dest_dir = self.workspace.new_download_subdir()
+        copy_path = os.path.join(dest_dir, fp.name)
+        shutil.copy2(str(fp), copy_path)
+        info = probe_media(copy_path)
+        with self.lock:
+            self.clips = [{"path": copy_path, "title": fp.stem, "source_url": ""}]
+            self.active_clip_index = 0
+            self.source = info
+            self.source_id = uuid.uuid4().hex
+            self.source_version += 1
+            self.output = None
+            self.output_version += 1
+            self.editing_library_item = {
+                "rel_path": norm_rel,
+                "name": fp.name,
+                "stem": fp.stem,
+                "folder": folder_name,
+            }
+            self.thumb_cache.clear()
+        return info
+
+    def save_output_to_editing_item(self) -> dict:
+        """Atomically overwrite the currently edited Library WebP with the latest output."""
+        with self.lock:
+            if not self.output or not os.path.isfile(self.output.output_path):
+                raise ValueError("No converted WebP available to save yet.")
+            if not self.editing_library_item:
+                raise ValueError("Not currently editing a Library WebP.")
+            rel_path = self.editing_library_item["rel_path"]
+            src_path = self.output.output_path
+        saved = self.library.replace_webp(rel_path, src_path)
+        return {
+            "saved_path": saved["saved_path"],
+            "destination": "library_replace",
+            "folder": saved["item"]["folder"],
+            "item": saved["item"],
+        }
+
     def copy_output_to(self, dest_path: str) -> str:
         with self.lock:
             if not self.output or not os.path.isfile(self.output.output_path):
@@ -371,6 +419,7 @@ class AppState:
             self.source_version += 1
             self.output = None
             self.output_version += 1
+            self.editing_library_item = None
             self.thumb_cache.clear()
 
     def to_dict(self) -> dict:
@@ -405,6 +454,7 @@ class AppState:
                 "output": output_dict,
                 "output_version": self.output_version,
                 "output_url": f"/media/output?v={self.output_version}" if output_dict else None,
+                "editing_library_item": dict(self.editing_library_item) if self.editing_library_item else None,
                 "suggested_name": f"{self._suggest_output_stem()}.webp",
                 "settings": self.settings.to_dict(),
                 "library_folders": lib_folders,
@@ -819,9 +869,13 @@ def _make_handler(state: AppState):
                     body = self._read_json_body()
                     with state.lock:
                         source = state.source
+                        editing_item = dict(state.editing_library_item) if state.editing_library_item else None
                     if source is None:
                         self._send_error_json("Load a video, GIF, or image first.", 400)
                         return
+                    apply_to_library = str(body.get("apply_to_library") or "").lower()
+                    save_name = body.get("save_name")
+                    save_folder = body.get("save_folder") if "save_folder" in body else None
                     opts = ConvertOptions.from_dict(body)
                     job_id = state.create_job("convert")
 
@@ -839,8 +893,24 @@ def _make_handler(state: AppState):
                                 state.output = result
                                 state.output_version += 1
                                 auto_save = state.settings.auto_save_on_convert
+                                current_edit = dict(state.editing_library_item) if state.editing_library_item else None
                             auto_saved = None
-                            if auto_save:
+                            saved_edit = None
+                            if current_edit:
+                                if apply_to_library == "replace":
+                                    saved_edit = state.save_output_to_editing_item()
+                                elif apply_to_library == "copy":
+                                    target_folder = (
+                                        str(save_folder)
+                                        if save_folder is not None
+                                        else current_edit["folder"]
+                                    )
+                                    saved_edit = state.quick_save_output(
+                                        custom_name=str(save_name) if save_name else f"{current_edit['stem']}_edited",
+                                        folder=target_folder,
+                                        destination="library",
+                                    )
+                            elif auto_save:
                                 try:
                                     auto_saved = state.quick_save_output()
                                 except Exception:
@@ -848,6 +918,8 @@ def _make_handler(state: AppState):
                             payload = state.to_dict()
                             if auto_saved:
                                 payload["last_auto_saved"] = auto_saved
+                            if saved_edit:
+                                payload["saved_edit"] = saved_edit
                             state.update_job(
                                 job_id,
                                 status="done",
@@ -912,6 +984,10 @@ def _make_handler(state: AppState):
                     with state.lock:
                         if state.settings.default_library_folder == old_name:
                             state.settings.update({"default_library_folder": renamed["name"]})
+                        if state.editing_library_item and state.editing_library_item["folder"] == old_name:
+                            name = state.editing_library_item["name"]
+                            state.editing_library_item["folder"] = renamed["name"]
+                            state.editing_library_item["rel_path"] = f"{renamed['name']}/{name}"
                     self._send_json({"folder": renamed, "state": state.to_dict()})
                     return
 
@@ -923,15 +999,31 @@ def _make_handler(state: AppState):
                     with state.lock:
                         if state.settings.default_library_folder == name:
                             state.settings.update({"default_library_folder": ""})
+                        if state.editing_library_item and state.editing_library_item["folder"] == name:
+                            if keep_files:
+                                item_name = state.editing_library_item["name"]
+                                state.editing_library_item["folder"] = ""
+                                state.editing_library_item["rel_path"] = item_name
+                            else:
+                                state.editing_library_item = None
                     self._send_json({**res, "state": state.to_dict()})
                     return
 
                 if path == "/api/library/items/rename":
                     body = self._read_json_body()
+                    old_rel = str(body.get("rel_path") or "")
                     item = state.library.rename_item(
-                        str(body.get("rel_path") or ""),
+                        old_rel,
                         str(body.get("new_name") or ""),
                     )
+                    with state.lock:
+                        if state.editing_library_item and state.editing_library_item["rel_path"] == old_rel:
+                            state.editing_library_item = {
+                                "rel_path": item["rel_path"],
+                                "name": item["name"],
+                                "stem": item["stem"],
+                                "folder": item["folder"],
+                            }
                     self._send_json({"item": item, "state": state.to_dict()})
                     return
 
@@ -941,11 +1033,23 @@ def _make_handler(state: AppState):
                     if not isinstance(rel_paths, list):
                         self._send_error_json("rel_paths must be a list.", 400)
                         return
+                    rel_list = [str(p) for p in rel_paths]
                     res = state.library.move_items(
-                        rel_paths=[str(p) for p in rel_paths],
+                        rel_paths=rel_list,
                         target_folder=str(body.get("target_folder") or ""),
                         create_if_missing=bool(body.get("create_if_missing", False)),
                     )
+                    with state.lock:
+                        if state.editing_library_item and state.editing_library_item["rel_path"] in rel_list:
+                            ed_stem = state.editing_library_item["stem"]
+                            match = next((it for it in res["items"] if it["stem"] == ed_stem), None)
+                            if match:
+                                state.editing_library_item = {
+                                    "rel_path": match["rel_path"],
+                                    "name": match["name"],
+                                    "stem": match["stem"],
+                                    "folder": match["folder"],
+                                }
                     self._send_json({**res, "state": state.to_dict()})
                     return
 
@@ -955,22 +1059,39 @@ def _make_handler(state: AppState):
                     if not isinstance(rel_paths, list):
                         self._send_error_json("rel_paths must be a list.", 400)
                         return
-                    res = state.library.delete_items([str(p) for p in rel_paths])
+                    rel_list = [str(p) for p in rel_paths]
+                    res = state.library.delete_items(rel_list)
+                    with state.lock:
+                        if state.editing_library_item and state.editing_library_item["rel_path"] in rel_list:
+                            state.editing_library_item = None
                     self._send_json({**res, "state": state.to_dict()})
                     return
 
                 if path == "/api/library/items/move":
                     body = self._read_json_body()
+                    old_rel = str(body.get("rel_path") or "")
                     item = state.library.move_item(
-                        str(body.get("rel_path") or ""),
+                        old_rel,
                         str(body.get("target_folder") or ""),
                     )
+                    with state.lock:
+                        if state.editing_library_item and state.editing_library_item["rel_path"] == old_rel:
+                            state.editing_library_item = {
+                                "rel_path": item["rel_path"],
+                                "name": item["name"],
+                                "stem": item["stem"],
+                                "folder": item["folder"],
+                            }
                     self._send_json({"item": item, "state": state.to_dict()})
                     return
 
                 if path == "/api/library/items/delete":
                     body = self._read_json_body()
-                    state.library.delete_item(str(body.get("rel_path") or ""))
+                    rel = str(body.get("rel_path") or "")
+                    state.library.delete_item(rel)
+                    with state.lock:
+                        if state.editing_library_item and state.editing_library_item["rel_path"] == rel:
+                            state.editing_library_item = None
                     self._send_json({"deleted": True, "state": state.to_dict()})
                     return
 
@@ -987,9 +1108,13 @@ def _make_handler(state: AppState):
 
                 if path == "/api/library/items/open":
                     body = self._read_json_body()
-                    fp = state.library.resolve_item_path(str(body.get("rel_path") or ""))
-                    state.load_paths([str(fp)], append=False)
+                    state.open_library_item(str(body.get("rel_path") or ""))
                     self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/library/items/replace":
+                    res = state.save_output_to_editing_item()
+                    self._send_json({**res, "state": state.to_dict()})
                     return
 
                 if path == "/api/library/items/trim":
