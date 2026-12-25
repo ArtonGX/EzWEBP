@@ -127,18 +127,85 @@ html, body {
   height: 100vh;
 }
 
-/* Header */
+body.desktop-mode .app-shell {
+  border: 1px solid var(--border-strong);
+}
+
+body.desktop-mode.window-maximized .app-shell {
+  border: none;
+}
+
+/* Frameless Desktop Resize Handles */
+.win-resize-handle {
+  display: none;
+  position: fixed;
+  z-index: 9999;
+}
+
+body.desktop-mode:not(.window-maximized) .win-resize-handle {
+  display: block;
+}
+
+.win-resize-n { top: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+.win-resize-s { bottom: 0; left: 12px; right: 12px; height: 6px; cursor: ns-resize; }
+.win-resize-w { top: 10px; bottom: 12px; left: 0; width: 6px; cursor: ew-resize; }
+.win-resize-e { top: 10px; bottom: 12px; right: 0; width: 6px; cursor: ew-resize; }
+.win-resize-nw { top: 0; left: 0; width: 9px; height: 9px; cursor: nwse-resize; }
+.win-resize-ne { top: 0; right: 0; width: 9px; height: 9px; cursor: nesw-resize; }
+.win-resize-sw { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+.win-resize-se { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+
+html.window-resizing,
+html.window-resizing * {
+  user-select: none !important;
+}
+
+/* Unified Custom Toolbar / Integrated Titlebar */
 .topbar {
-  height: 48px;
+  height: 46px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 0 14px;
+  gap: 12px;
+  padding: 0 10px 0 14px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  user-select: none;
   z-index: 20;
+}
+
+:root[data-theme="light"] .topbar {
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.03);
+}
+
+.topbar input {
+  user-select: text;
+}
+
+.topbar-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-strong);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.topbar-center {
+  flex: 1;
+  min-width: 24px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .brand {
@@ -164,7 +231,8 @@ html, body {
   align-items: center;
   gap: 6px;
   flex: 1;
-  max-width: 520px;
+  width: 100%;
+  max-width: 480px;
 }
 
 .topbar-actions {
@@ -172,6 +240,68 @@ html, body {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+/* Custom Desktop Window Controls */
+.window-controls,
+.window-sep {
+  display: none;
+}
+
+body.desktop-mode .window-sep {
+  display: block;
+}
+
+body.desktop-mode .window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.win-btn {
+  width: 34px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.win-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.win-btn:active {
+  transform: scale(0.94);
+}
+
+.win-btn-close:hover {
+  background: #e5484d;
+  color: #ffffff;
+}
+
+.win-btn-close:active {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.win-btn .icon-restore {
+  display: none;
+}
+
+body.window-maximized .win-btn .icon-max {
+  display: none;
+}
+
+body.window-maximized .win-btn .icon-restore {
+  display: block;
 }
 
 /* Theme Icon Switching & Hold-for-OLED Eclipse */

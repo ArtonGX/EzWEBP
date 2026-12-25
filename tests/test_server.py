@@ -748,3 +748,108 @@ def test_cancel_job_endpoint(server: LocalMediaServer):
     resp2 = requests.post(f"{base}/api/jobs/{job_id}/cancel", timeout=5)
     assert resp2.status_code == 200
     assert resp2.json() == {"ok": True, "cancelled": False}
+
+
+def test_desktop_bridge_window_controls_and_custom_toolbar_markup(server: LocalMediaServer):
+    from app.bridge import DesktopBridge
+
+    base = server.url.rstrip("/")
+    html = requests.get(f"{base}/", timeout=5).text
+    for token in (
+        'id="appTopbar"',
+        'id="windowControls"',
+        'id="winMinBtn"',
+        'id="winMaxBtn"',
+        'id="winCloseBtn"',
+        'data-resize="bottom-right"',
+    ):
+        assert token in html, f"Missing expected toolbar markup: {token}"
+
+    class _MockWindow:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def minimize(self):
+            self.calls.append("minimize")
+
+        def maximize(self):
+            self.calls.append("maximize")
+
+        def restore(self):
+            self.calls.append("restore")
+
+        def destroy(self):
+            self.calls.append("destroy")
+
+    bridge = DesktopBridge(server.state)
+    mock_win = _MockWindow()
+    bridge.attach_window(mock_win)
+
+    assert bridge.window_is_maximized() is False
+    assert bridge.window_minimize() is True
+    assert bridge.window_toggle_maximize() is True
+    assert bridge.window_is_maximized() is True
+    assert bridge.window_toggle_maximize() is False
+    assert bridge.window_is_maximized() is False
+    assert bridge.start_window_drag() is True
+    assert bridge.start_window_resize("invalid") is False
+    assert bridge.start_window_resize("bottom-right") is True
+    assert bridge.set_window_theme("oled") is True
+    assert bridge.window_close() is True
+    assert mock_win.calls == ["minimize", "maximize", "restore", "destroy"]
+
+
+def test_compute_resized_rect_all_edges_and_min_bounds():
+    from app.bridge import compute_resized_rect
+
+    start = (100, 100, 1100, 800)  # 1000x700
+    min_w, min_h = 840, 580
+
+    assert compute_resized_rect("right", start, 50, 0, min_w, min_h) == (100, 100, 1150, 800)
+    assert compute_resized_rect("bottom", start, 0, 80, min_w, min_h) == (100, 100, 1100, 880)
+    assert compute_resized_rect("left", start, -60, 0, min_w, min_h) == (40, 100, 1100, 800)
+    assert compute_resized_rect("top", start, 0, -40, min_w, min_h) == (100, 60, 1100, 800)
+    assert compute_resized_rect("top-left", start, -20, -30, min_w, min_h) == (80, 70, 1100, 800)
+    assert compute_resized_rect("top-right", start, 40, -25, min_w, min_h) == (100, 75, 1140, 800)
+    assert compute_resized_rect("bottom-left", start, -35, 45, min_w, min_h) == (65, 100, 1100, 845)
+    assert compute_resized_rect("bottom-right", start, 60, 70, min_w, min_h) == (100, 100, 1160, 870)
+
+    # Shrinking past min bounds must clamp without shifting the opposite edge
+    assert compute_resized_rect("right", start, -500, 0, min_w, min_h) == (100, 100, 940, 800)
+    assert compute_resized_rect("bottom", start, 0, -500, min_w, min_h) == (100, 100, 1100, 680)
+    assert compute_resized_rect("left", start, 500, 0, min_w, min_h) == (260, 100, 1100, 800)
+    assert compute_resized_rect("top", start, 0, 500, min_w, min_h) == (100, 220, 1100, 800)
+    assert compute_resized_rect("top-left", start, 500, 500, min_w, min_h) == (260, 220, 1100, 800)
+
+
+def test_compute_drag_restore_rect():
+    from app.bridge import compute_drag_restore_rect
+
+    # Normal rect known: preserve 1100x720 size and keep cursor at same horizontal ratio (50%)
+    r = compute_drag_restore_rect(
+        cur_rect=(0, 0, 2048, 1104),
+        normal_rect=(120, 80, 1220, 800),
+        cursor_x=1024,
+        cursor_y=12,
+        min_w=840,
+        min_h=580,
+        work_top=0,
+    )
+    assert r[2] - r[0] == 1100
+    assert r[3] - r[1] == 720
+    assert r[1] == 0  # clamped to work_top
+    assert abs((r[0] + r[2]) // 2 - 1024) <= 1
+
+    # Fallback when normal_rect is None and cursor is down inside screen
+    r2 = compute_drag_restore_rect(
+        cur_rect=(0, 0, 2000, 1000),
+        normal_rect=None,
+        cursor_x=100,
+        cursor_y=40,
+        min_w=840,
+        min_h=580,
+        work_top=10,
+    )
+    assert r2[2] - r2[0] == 1440
+    assert r2[3] - r2[1] == 750
+    assert r2[1] == 18

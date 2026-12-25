@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -99,12 +100,75 @@ object UpdateChecker {
         return majorMinorBumped || (section?.isFeatureRelease == true)
     }
 
+    fun pickLatestAndroidRelease(
+        rawJson: String,
+        currentVersion: String,
+        repo: String,
+    ): UpdateInfo {
+        val trimmed = rawJson.trim()
+        val list = mutableListOf<JSONObject>()
+        if (trimmed.startsWith("[")) {
+            val arr = JSONArray(trimmed)
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { list.add(it) }
+            }
+        } else if (trimmed.startsWith("{")) {
+            list.add(JSONObject(trimmed))
+        }
+
+        var bestInfo: UpdateInfo? = null
+        var bestVersion = ""
+        for (json in list) {
+            if (json.optBoolean("draft", false) || json.optBoolean("prerelease", false)) continue
+            val tag = json.optString("tag_name", "").trim()
+            val latest = tag.removePrefix("v").removePrefix("V")
+            if (latest.isBlank()) continue
+
+            var apkUrl: String? = null
+            val assets = json.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(i) ?: continue
+                    val name = asset.optString("name", "")
+                    if (name.endsWith(".apk", ignoreCase = true)) {
+                        apkUrl = asset.optString("browser_download_url", "").ifBlank { null }
+                        break
+                    }
+                }
+            }
+            if (apkUrl.isNullOrBlank()) continue
+
+            if (bestInfo == null || compareSemver(latest, bestVersion) > 0) {
+                bestVersion = latest
+                bestInfo = UpdateInfo(
+                    currentVersion = currentVersion,
+                    latestVersion = latest,
+                    releaseName = json.optString("name", tag.ifBlank { "Latest" }),
+                    releaseUrl = json.optString("html_url", "https://github.com/$repo/releases"),
+                    apkDownloadUrl = apkUrl,
+                    notes = json.optString("body", "").trim(),
+                    updateAvailable = compareSemver(latest, currentVersion) > 0,
+                )
+            }
+        }
+
+        return bestInfo ?: UpdateInfo(
+            currentVersion = currentVersion,
+            latestVersion = currentVersion,
+            releaseName = "",
+            releaseUrl = "https://github.com/$repo/releases",
+            apkDownloadUrl = null,
+            notes = "",
+            updateAvailable = false,
+        )
+    }
+
     suspend fun checkForUpdates(
         repo: String,
         currentVersion: String,
     ): Result<UpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "https://api.github.com/repos/$repo/releases/latest"
+            val url = "https://api.github.com/repos/$repo/releases?per_page=15"
             val request = Request.Builder()
                 .url(url)
                 .header("Accept", "application/vnd.github+json")
@@ -116,35 +180,7 @@ object UpdateChecker {
                     error("GitHub returned HTTP ${response.code}")
                 }
                 val raw = response.body?.string().orEmpty()
-                val json = JSONObject(raw)
-                val tag = json.optString("tag_name", "").trim()
-                val latest = tag.removePrefix("v").removePrefix("V")
-                val releaseName = json.optString("name", tag.ifBlank { "Latest" })
-                val releaseUrl = json.optString("html_url", "https://github.com/$repo/releases")
-                val notes = json.optString("body", "").trim()
-
-                var apkUrl: String? = null
-                val assets = json.optJSONArray("assets")
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.optJSONObject(i) ?: continue
-                        val name = asset.optString("name", "")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = asset.optString("browser_download_url", "").ifBlank { null }
-                            break
-                        }
-                    }
-                }
-
-                UpdateInfo(
-                    currentVersion = currentVersion,
-                    latestVersion = latest.ifBlank { currentVersion },
-                    releaseName = releaseName,
-                    releaseUrl = releaseUrl,
-                    apkDownloadUrl = apkUrl,
-                    notes = notes,
-                    updateAvailable = latest.isNotBlank() && compareSemver(latest, currentVersion) > 0,
-                )
+                pickLatestAndroidRelease(raw, currentVersion, repo)
             }
         }
     }

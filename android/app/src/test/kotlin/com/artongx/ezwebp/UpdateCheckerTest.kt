@@ -40,4 +40,57 @@ class UpdateCheckerTest {
         assertFalse(sec121!!.isFeatureRelease)
         assertFalse(UpdateChecker.isFeatureRelease("1.2.0", "1.2.1", sec121))
     }
+
+    @Test
+    fun pickLatestAndroidRelease_skipsWindowsOnlyReleases() {
+        val raw = """
+            [
+              {
+                "tag_name": "v1.4.1",
+                "name": "EzWEBP v1.4.1",
+                "html_url": "https://github.com/ArtonGX/EzWEBP/releases/tag/v1.4.1",
+                "body": "Windows custom toolbar",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {
+                    "name": "EzWEBP-Setup-v1.4.1.exe",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.1/EzWEBP-Setup-v1.4.1.exe"
+                  },
+                  {
+                    "name": "EzWEBP-v1.4.1-win64.zip",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.1/EzWEBP-v1.4.1-win64.zip"
+                  }
+                ]
+              },
+              {
+                "tag_name": "v1.4.0",
+                "name": "EzWEBP v1.4.0",
+                "html_url": "https://github.com/ArtonGX/EzWEBP/releases/tag/v1.4.0",
+                "body": "Both platforms",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {
+                    "name": "EzWEBP-Setup-v1.4.0.exe",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.0/EzWEBP-Setup-v1.4.0.exe"
+                  },
+                  {
+                    "name": "EzWEBP-v1.4.0-android.apk",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.0/EzWEBP-v1.4.0-android.apk"
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val cur = UpdateChecker.pickLatestAndroidRelease(raw, "1.4.0", "ArtonGX/EzWEBP")
+        assertFalse(cur.updateAvailable)
+        assertEquals("1.4.0", cur.latestVersion)
+
+        val older = UpdateChecker.pickLatestAndroidRelease(raw, "1.3.1", "ArtonGX/EzWEBP")
+        assertTrue(older.updateAvailable)
+        assertEquals("1.4.0", older.latestVersion)
+        assertTrue(older.apkDownloadUrl!!.endsWith("EzWEBP-v1.4.0-android.apk"))
+    }
 }

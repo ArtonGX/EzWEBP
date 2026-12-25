@@ -152,9 +152,40 @@
     }
   }
 
+  function setWindowMaximized(maximized) {
+    const isMax = Boolean(maximized);
+    document.body.classList.toggle("window-maximized", isMax);
+    const maxBtn = $("winMaxBtn");
+    if (maxBtn) {
+      const label = isMax ? "Restore" : "Maximize";
+      maxBtn.title = label;
+      maxBtn.setAttribute("aria-label", label);
+    }
+  }
+  window.__ezwebpSetMaximized = setWindowMaximized;
+
+  async function enableDesktopChrome() {
+    document.body.classList.add("desktop-mode");
+    if (hasBridge() && typeof window.pywebview.api.window_is_maximized === "function") {
+      try {
+        const isMax = await window.pywebview.api.window_is_maximized();
+        setWindowMaximized(isMax);
+      } catch (_err) {
+        // Ignore if bridge isn't fully ready yet
+      }
+    }
+  }
+
   function applyTheme(theme) {
     const valid = theme === "light" || theme === "oled" ? theme : "dark";
     document.documentElement.setAttribute("data-theme", valid);
+    if (hasBridge() && typeof window.pywebview.api.set_window_theme === "function") {
+      try {
+        window.pywebview.api.set_window_theme(valid);
+      } catch (_err) {
+        // Non-fatal
+      }
+    }
   }
 
   function triggerThemeEclipse(nextTheme, anchorEl) {
@@ -933,6 +964,9 @@
 
   function renderApp(appData) {
     state.app = appData;
+    if (appData.capabilities?.desktop_mode) {
+      enableDesktopChrome();
+    }
     syncSettingsUI(appData);
 
     const hasSource = Boolean(appData.source);
@@ -2939,6 +2973,153 @@
   // ---------------- Event Wiring ----------------
 
   function wireEvents() {
+    // Custom frameless desktop toolbar controls
+    const winMinBtn = $("winMinBtn");
+    const winMaxBtn = $("winMaxBtn");
+    const winCloseBtn = $("winCloseBtn");
+    const appTopbar = $("appTopbar");
+
+    if (winMinBtn) {
+      winMinBtn.addEventListener("click", () => {
+        if (hasBridge() && typeof window.pywebview.api.window_minimize === "function") {
+          window.pywebview.api.window_minimize();
+        }
+      });
+    }
+    if (winMaxBtn) {
+      winMaxBtn.addEventListener("click", async () => {
+        if (hasBridge() && typeof window.pywebview.api.window_toggle_maximize === "function") {
+          const isMax = await window.pywebview.api.window_toggle_maximize();
+          setWindowMaximized(isMax);
+        }
+      });
+    }
+    if (winCloseBtn) {
+      winCloseBtn.addEventListener("click", () => {
+        if (hasBridge() && typeof window.pywebview.api.window_close === "function") {
+          window.pywebview.api.window_close();
+        }
+      });
+    }
+
+    if (appTopbar) {
+      const isInteractiveTarget = (el) =>
+        Boolean(el && el.closest("button, input, a, select, textarea, .no-drag"));
+
+      appTopbar.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || !document.body.classList.contains("desktop-mode")) return;
+        if (isInteractiveTarget(e.target)) return;
+        const startX = e.screenX;
+        const startY = e.screenY;
+        let dragging = false;
+
+        const cleanup = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", cleanup);
+          window.removeEventListener("pointercancel", cleanup);
+          window.removeEventListener("blur", cleanup);
+        };
+
+        const onMove = (ev) => {
+          if (dragging) return;
+          if (Math.hypot(ev.screenX - startX, ev.screenY - startY) >= 4) {
+            dragging = true;
+            cleanup();
+            if (document.body.classList.contains("window-maximized")) {
+              setWindowMaximized(false);
+            }
+            if (hasBridge() && typeof window.pywebview.api.start_window_drag === "function") {
+              window.pywebview.api.start_window_drag();
+            }
+          }
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", cleanup);
+        window.addEventListener("pointercancel", cleanup);
+        window.addEventListener("blur", cleanup);
+      });
+
+      appTopbar.addEventListener("dblclick", async (e) => {
+        if (!document.body.classList.contains("desktop-mode")) return;
+        if (isInteractiveTarget(e.target)) return;
+        if (hasBridge() && typeof window.pywebview.api.window_toggle_maximize === "function") {
+          const isMax = await window.pywebview.api.window_toggle_maximize();
+          setWindowMaximized(isMax);
+        }
+      });
+    }
+
+    document.querySelectorAll(".win-resize-handle").forEach((handle) => {
+      handle.addEventListener("pointerdown", (e) => {
+        if (
+          e.button !== 0 ||
+          !document.body.classList.contains("desktop-mode") ||
+          document.body.classList.contains("window-maximized")
+        ) {
+          return;
+        }
+        e.preventDefault();
+        const edge = handle.dataset.resize;
+        if (!edge || !hasBridge() || typeof window.pywebview.api.start_window_resize !== "function") {
+          return;
+        }
+
+        const pointerId = e.pointerId;
+        try {
+          handle.setPointerCapture(pointerId);
+        } catch (_err) {
+          // Ignore if unsupported
+        }
+        document.documentElement.classList.add("window-resizing");
+        document.documentElement.style.cursor = getComputedStyle(handle).cursor;
+
+        const cleanup = () => {
+          document.documentElement.classList.remove("window-resizing");
+          document.documentElement.style.cursor = "";
+          handle.removeEventListener("pointerup", cleanup);
+          handle.removeEventListener("pointercancel", cleanup);
+          handle.removeEventListener("lostpointercapture", cleanup);
+          window.removeEventListener("pointerup", cleanup);
+          window.removeEventListener("blur", cleanup);
+          try {
+            if (handle.hasPointerCapture && handle.hasPointerCapture(pointerId)) {
+              handle.releasePointerCapture(pointerId);
+            }
+          } catch (_err) {
+            // Already released
+          }
+        };
+
+        handle.addEventListener("pointerup", cleanup);
+        handle.addEventListener("pointercancel", cleanup);
+        handle.addEventListener("lostpointercapture", cleanup);
+        window.addEventListener("pointerup", cleanup);
+        window.addEventListener("blur", cleanup);
+        window.pywebview.api.start_window_resize(edge);
+      });
+    });
+
+    if (hasBridge()) {
+      enableDesktopChrome();
+    }
+
+    let maxSyncTimer = null;
+    window.addEventListener("resize", () => {
+      if (!document.body.classList.contains("desktop-mode")) return;
+      clearTimeout(maxSyncTimer);
+      maxSyncTimer = setTimeout(async () => {
+        if (hasBridge() && typeof window.pywebview.api.window_is_maximized === "function") {
+          try {
+            const isMax = await window.pywebview.api.window_is_maximized();
+            setWindowMaximized(isMax);
+          } catch (_err) {
+            // Non-fatal
+          }
+        }
+      }, 90);
+    });
+
     // Topbar navigation
     $("navConverterBtn").addEventListener("click", () => switchNav("converter"));
     $("navLibraryBtn").addEventListener("click", () => switchNav("library"));
@@ -4043,6 +4224,7 @@
     });
 
     window.addEventListener("pywebviewready", () => {
+      enableDesktopChrome();
       if (state.activeNav === "library") {
         $("openLibraryFolderBtn").classList.remove("hidden");
       }
