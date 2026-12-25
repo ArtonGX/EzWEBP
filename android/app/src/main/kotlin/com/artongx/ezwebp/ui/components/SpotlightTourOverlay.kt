@@ -59,8 +59,8 @@ val TOUR_STEPS = listOf(
     ),
     TourStepSpec(
         targetKey = "theme_btn",
-        title = "Hold for Pure Black OLED",
-        body = "Tap to switch Dark/Light, or press and hold the theme icon for a full-screen OLED eclipse.",
+        title = "Dark & Light theme",
+        body = "Tap the theme button anytime to switch between Dark and Light mode.",
     ),
     TourStepSpec(
         targetKey = "settings_btn",

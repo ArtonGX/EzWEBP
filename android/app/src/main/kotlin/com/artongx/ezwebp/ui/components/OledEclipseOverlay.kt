@@ -100,7 +100,7 @@ fun HoldForOledThemeButton(
             )
             .semantics {
                 role = Role.Button
-                contentDescription = "Theme toggle. Hold for Pure Black OLED mode."
+                contentDescription = "Toggle theme"
             }
             .pointerInput(themeMode) {
                 detectTapGestures(

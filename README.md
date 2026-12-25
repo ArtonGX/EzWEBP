@@ -37,7 +37,7 @@
 ### Option 3: Android App
 1. Download **`EzWEBP-vX.X.X-android.apk`** from the **[Releases](https://github.com/ArtonGX/EzWEBP/releases)** page.
 2. Open the APK on your Android phone (Android 9+) to install.
-3. Share any link, video, GIF, or image straight from other apps into **EzWEBP** — includes full Crop, Trim, sticky Resize slider, Optimize + Target KB, Boomerang, WebP/GIF export, folder Library with Favorites & bulk select, Pure Black OLED mode (hold the theme icon), and in-app GitHub update checking.
+3. Share any link, video, GIF, or image straight from other apps into **EzWEBP** — includes full Crop, Trim, sticky Resize slider, Optimize + Target KB, Boomerang, WebP/GIF export, folder Library with Favorites & bulk select, and in-app GitHub update checking.
 
 ### Option 4: Run Windows from Source
 Requires **Windows 10/11** and **Python 3.10+** *(check "Add Python to PATH" during installation)*.
