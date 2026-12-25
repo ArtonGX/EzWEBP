@@ -9,6 +9,16 @@ from typing import Optional
 
 from app.server import AppState
 
+OPEN_FILE_TYPES = (
+    "Media files (*.mp4;*.webm;*.mov;*.mkv;*.avi;*.m4v;*.gif;*.webp;*.png;*.jpg;*.jpeg;*.bmp)",
+    "Videos (*.mp4;*.webm;*.mov;*.mkv;*.avi;*.m4v)",
+    "GIF and WebP (*.gif;*.webp)",
+    "Images (*.png;*.jpg;*.jpeg;*.bmp)",
+    "All files (*.*)",
+)
+SAVE_WEBP_FILE_TYPES = ("WebP image (*.webp)", "All files (*.*)")
+SAVE_GIF_FILE_TYPES = ("GIF image (*.gif)", "All files (*.*)")
+
 
 class DesktopBridge:
     """Exposed to the frontend via `window.pywebview.api`."""
@@ -25,6 +35,41 @@ class DesktopBridge:
 
         return getattr(webview, "FileDialog", None)
 
+    def _default_dir(self, preferred: str = "") -> str:
+        if preferred and os.path.isdir(preferred):
+            return preferred
+        downloads = Path.home() / "Downloads"
+        if downloads.is_dir():
+            return str(downloads)
+        return str(Path.home())
+
+    def _invoke_file_dialog(self, *args, **kwargs):
+        """Marshal create_file_dialog onto the WinForms STA UI thread on Windows."""
+        if self._window is None:
+            return None
+        if os.name == "nt":
+            try:
+                import webview.platforms.winforms as wf
+                from System import Action
+
+                form = wf.BrowserView.instances.get(self._window.uid)
+                if form is not None and form.InvokeRequired:
+                    holder: dict = {"result": None, "error": None}
+
+                    def _run() -> None:
+                        try:
+                            holder["result"] = self._window.create_file_dialog(*args, **kwargs)
+                        except Exception as exc:
+                            holder["error"] = exc
+
+                    form.Invoke(Action(_run))
+                    if holder["error"] is not None:
+                        raise holder["error"]
+                    return holder["result"]
+            except ImportError:
+                pass
+        return self._window.create_file_dialog(*args, **kwargs)
+
     def open_files(self) -> list[str]:
         """Open native multi-file picker for videos, GIFs, WebP, and images."""
         if self._window is None:
@@ -33,17 +78,14 @@ class DesktopBridge:
 
         fd = self._get_file_dialog_enum()
         dialog_type = fd.OPEN if fd is not None else webview.OPEN_DIALOG
-        file_types = (
-            "Media files (*.mp4;*.webm;*.mov;*.mkv;*.avi;*.m4v;*.gif;*.webp;*.png;*.jpg;*.jpeg;*.bmp)",
-            "Videos (*.mp4;*.webm;*.mov;*.mkv;*.avi;*.m4v)",
-            "GIF & WebP (*.gif;*.webp)",
-            "Images (*.png;*.jpg;*.jpeg;*.bmp)",
-            "All files (*.*)",
-        )
-        result = self._window.create_file_dialog(
+        with self._state.lock:
+            start_dir = self._default_dir(self._state.settings.save_dir)
+
+        result = self._invoke_file_dialog(
             dialog_type,
+            directory=start_dir,
             allow_multiple=True,
-            file_types=file_types,
+            file_types=OPEN_FILE_TYPES,
         )
         if not result:
             return []
@@ -60,21 +102,17 @@ class DesktopBridge:
         fd = self._get_file_dialog_enum()
         dialog_type = fd.SAVE if fd is not None else webview.SAVE_DIALOG
         with self._state.lock:
-            start_dir = self._state.settings.save_dir
+            start_dir = self._default_dir(self._state.settings.save_dir)
             out_fmt = (self._state.output.output_format if self._state.output else "webp") or "webp"
 
         raw_name = Path(suggested_name or f"output.{out_fmt}").name
         ext = ".gif" if (raw_name.lower().endswith(".gif") or out_fmt == "gif") else ".webp"
         safe_name = raw_name if raw_name.lower().endswith(ext) else (Path(raw_name).stem + ext)
-        file_types = (
-            ("GIF image (*.gif)", "All files (*.*)")
-            if ext == ".gif"
-            else ("WebP image (*.webp)", "All files (*.*)")
-        )
+        file_types = SAVE_GIF_FILE_TYPES if ext == ".gif" else SAVE_WEBP_FILE_TYPES
 
-        result = self._window.create_file_dialog(
+        result = self._invoke_file_dialog(
             dialog_type,
-            directory=start_dir if os.path.isdir(start_dir) else "",
+            directory=start_dir,
             save_filename=safe_name,
             file_types=file_types,
         )
@@ -96,11 +134,11 @@ class DesktopBridge:
         fd = self._get_file_dialog_enum()
         dialog_type = fd.FOLDER if fd is not None else webview.FOLDER_DIALOG
         with self._state.lock:
-            start_dir = self._state.settings.save_dir
+            start_dir = self._default_dir(self._state.settings.save_dir)
 
-        result = self._window.create_file_dialog(
+        result = self._invoke_file_dialog(
             dialog_type,
-            directory=start_dir if os.path.isdir(start_dir) else "",
+            directory=start_dir,
         )
         if not result:
             return None
@@ -120,11 +158,11 @@ class DesktopBridge:
         fd = self._get_file_dialog_enum()
         dialog_type = fd.FOLDER if fd is not None else webview.FOLDER_DIALOG
         with self._state.lock:
-            start_dir = self._state.settings.library_dir
+            start_dir = self._default_dir(self._state.settings.library_dir)
 
-        result = self._window.create_file_dialog(
+        result = self._invoke_file_dialog(
             dialog_type,
-            directory=start_dir if os.path.isdir(start_dir) else "",
+            directory=start_dir,
         )
         if not result:
             return None
@@ -137,7 +175,7 @@ class DesktopBridge:
         return None
 
     def reveal_library_item(self, rel_path: str) -> bool:
-        """Select a saved Library WebP file in Windows Explorer."""
+        """Select a saved Library item in Windows Explorer."""
         try:
             target = self._state.library.resolve_item_path(rel_path)
             return self.reveal_in_explorer(str(target))
