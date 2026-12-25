@@ -448,12 +448,9 @@ def _ffmpeg_input_cmd(
     source: MediaInfo,
     start: Optional[float],
     trim_dur: Optional[float],
-    use_hwaccel: bool,
 ) -> list[str]:
     ffmpeg = get_ffmpeg_path()
     cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "0"]
-    if use_hwaccel:
-        cmd.extend(["-hwaccel", "auto"])
     if start is not None:
         cmd.extend(["-ss", f"{start:.3f}"])
     cmd.extend(["-i", source.path])
@@ -709,13 +706,11 @@ def _encode_video_ffmpeg(
         ]
     )
 
-    last_err = ""
-    for use_hw in (True, False):
-        cmd = _ffmpeg_input_cmd(source, start, trim_dur, use_hwaccel=use_hw) + tail
-        rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
-        if rc == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
-            return
-        last_err = (stderr_text or "").strip()
+    cmd = _ffmpeg_input_cmd(source, start, trim_dur) + tail
+    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+    if rc == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+        return
+    last_err = (stderr_text or "").strip()
     raise RuntimeError(f"ffmpeg WebP encoding failed: {last_err or 'unknown error'}")
 
 
@@ -774,13 +769,11 @@ def _encode_video_gif_ffmpeg(
         )
 
     tail = ["-filter_complex", fc, "-map", "[out]", "-an", "-loop", str(int(opts.loop)), output_path]
-    last_err = ""
-    for use_hw in (True, False):
-        cmd = _ffmpeg_input_cmd(source, start, trim_dur, use_hwaccel=use_hw) + tail
-        rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
-        if rc == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
-            return
-        last_err = (stderr_text or "").strip()
+    cmd = _ffmpeg_input_cmd(source, start, trim_dur) + tail
+    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+    if rc == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+        return
+    last_err = (stderr_text or "").strip()
     raise RuntimeError(f"ffmpeg GIF encoding failed: {last_err or 'unknown error'}")
 
 
@@ -817,14 +810,10 @@ def _extract_video_frames(
         filters.append("reverse")
 
     tail = ["-vf", ",".join(filters), "-an", os.path.join(frame_dir, "frame_%05d.png")]
-    last_err = ""
-    for use_hw in (True, False):
-        cmd = _ffmpeg_input_cmd(source, start, trim_dur, use_hwaccel=use_hw) + tail
-        rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
-        if rc == 0:
-            break
+    cmd = _ffmpeg_input_cmd(source, start, trim_dur) + tail
+    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+    if rc != 0:
         last_err = (stderr_text or "").strip()
-    else:
         raise RuntimeError(f"ffmpeg frame extraction failed: {last_err or 'unknown error'}")
 
     frame_paths = sorted(str(p) for p in Path(frame_dir).glob("frame_*.png"))
