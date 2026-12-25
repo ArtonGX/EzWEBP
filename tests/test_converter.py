@@ -1,0 +1,262 @@
+"""Tests for app.converter and app.media_info."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageDraw
+
+from app.converter import (
+    ConvertOptions,
+    compute_target_dimensions,
+    convert_to_webp,
+)
+from app.media_info import probe_media, probe_sequence
+from app.paths import SessionWorkspace, get_ffmpeg_path
+
+
+@pytest.fixture()
+def workspace():
+    ws = SessionWorkspace(register_atexit=False)
+    yield ws
+    ws.cleanup()
+
+
+def _make_test_mp4(dest: Path, duration: float = 2.0, width: int = 360, height: int = 240, fps: int = 15) -> str:
+    ffmpeg = get_ffmpeg_path()
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi",
+        "-i", f"testsrc2=size={width}x{height}:rate={fps}:duration={duration}",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        str(dest),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"ffmpeg failed to create test mp4: {proc.stderr}"
+    return str(dest)
+
+
+def _make_test_gif(dest: Path) -> str:
+    frames = []
+    durations = [80, 120, 100, 160, 90, 110]
+    for i in range(6):
+        img = Image.new("RGBA", (180, 120), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        x = 12 + i * 24
+        draw.ellipse((x, 20, x + 60, 90), fill=(255, 80 + i * 25, 40, 255))
+        draw.rectangle((10, 10, 40, 40), fill=(30, 140, 255, 180))
+        frames.append(img)
+    frames[0].save(
+        dest,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=durations,
+        loop=0,
+        disposal=2,
+        transparency=0,
+    )
+    for f in frames:
+        f.close()
+    return str(dest)
+
+
+def _make_png_sequence(folder: Path, count: int = 4) -> list[str]:
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    colors = [(220, 60, 60, 255), (60, 180, 90, 255), (60, 110, 230, 255), (240, 180, 40, 255)]
+    for i in range(count):
+        p = folder / f"frame_{i:02d}.png"
+        w = 160 if i % 2 == 0 else 120
+        h = 120 if i % 2 == 0 else 160
+        img = Image.new("RGBA", (w, h), colors[i % len(colors)])
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((10, 10, 40 + i * 10, 40 + i * 10), fill=(255, 255, 255, 220))
+        img.save(p, format="PNG")
+        img.close()
+        paths.append(str(p))
+    return paths
+
+
+def test_compute_target_dimensions():
+    assert compute_target_dimensions(640, 360, None, None, True) == (640, 360)
+    assert compute_target_dimensions(640, 360, 320, None, True) == (320, 180)
+    assert compute_target_dimensions(640, 360, None, 180, True) == (320, 180)
+    assert compute_target_dimensions(640, 360, 200, 200, True) == (200, 112)
+    assert compute_target_dimensions(640, 360, 200, 200, False) == (200, 200)
+    # Clamping
+    assert compute_target_dimensions(100, 100, 4, None, True) == (16, 16)
+
+
+def test_video_to_webp_basic_resize_fps_trim_and_reverse(tmp_path: Path, workspace: SessionWorkspace):
+    mp4_path = _make_test_mp4(tmp_path / "sample.mp4", duration=2.0, width=360, height=240, fps=15)
+    info = probe_media(mp4_path)
+    assert info.kind == "video"
+    assert info.width == 360
+    assert info.height == 240
+    assert info.duration is not None and 1.8 <= info.duration <= 2.2
+
+    opts = ConvertOptions(
+        width=240,
+        keep_aspect=True,
+        fps=8.0,
+        start_time=0.5,
+        end_time=1.5,
+        speed=1.25,
+        reverse=True,
+        quality=68,
+        effort=3,
+    )
+    result = convert_to_webp(info, opts, workspace)
+    assert os.path.isfile(result.output_path)
+    assert result.width == 240
+    assert result.height == 160
+    assert result.frame_count > 1
+
+    with Image.open(result.output_path) as im:
+        assert im.format == "WEBP"
+        assert getattr(im, "n_frames", 1) > 1
+        assert im.size == (240, 160)
+
+
+def test_video_to_webp_target_kb_optimizer(tmp_path: Path, workspace: SessionWorkspace):
+    mp4_path = _make_test_mp4(tmp_path / "heavy.mp4", duration=2.0, width=360, height=240, fps=15)
+    info = probe_media(mp4_path)
+
+    # First measure default high quality size to ensure target is strictly smaller
+    baseline = convert_to_webp(info, ConvertOptions(quality=95, effort=2), workspace)
+    target_kb = max(25, int((baseline.file_size / 1024) * 0.45))
+
+    result = convert_to_webp(
+        info,
+        ConvertOptions(quality=92, effort=4, target_kb=target_kb, auto_downscale=True),
+        workspace,
+    )
+    assert result.file_size <= target_kb * 1024
+    assert result.file_size < baseline.file_size
+
+
+def test_video_drop_every_uses_pillow_fallback(tmp_path: Path, workspace: SessionWorkspace):
+    mp4_path = _make_test_mp4(tmp_path / "drop.mp4", duration=1.2, width=200, height=120, fps=10)
+    info = probe_media(mp4_path)
+    result = convert_to_webp(info, ConvertOptions(drop_every=2, quality=65), workspace)
+    assert result.encoder_used == "ffmpeg+pillow/webp"
+    assert result.frame_count >= 2
+    assert result.frame_count <= 8
+
+
+def test_gif_to_webp_preserves_alpha_and_reoptimizes(tmp_path: Path, workspace: SessionWorkspace):
+    gif_path = _make_test_gif(tmp_path / "anim.gif")
+    info = probe_media(gif_path)
+    assert info.kind == "gif"
+    assert info.frame_count == 6
+    assert info.has_alpha is True
+
+    res = convert_to_webp(info, ConvertOptions(quality=72, effort=4, drop_every=0), workspace)
+    assert os.path.isfile(res.output_path)
+    with Image.open(res.output_path) as im:
+        assert im.format == "WEBP"
+        assert getattr(im, "n_frames", 1) == 6
+        im.seek(0)
+        rgba = im.convert("RGBA")
+        # Corner pixel should remain transparent
+        assert rgba.getpixel((0, 0))[3] == 0
+
+    # Re-optimize the generated animated WebP at lower width & quality
+    webp_info = probe_media(res.output_path)
+    assert webp_info.kind == "webp"
+    reopt = convert_to_webp(webp_info, ConvertOptions(width=96, keep_aspect=True, quality=35, effort=5), workspace)
+    assert reopt.width == 96
+    assert reopt.height == 64
+    assert reopt.file_size > 0
+
+
+def test_image_sequence_to_webp(tmp_path: Path, workspace: SessionWorkspace):
+    paths = _make_png_sequence(tmp_path / "seq", count=4)
+    info = probe_sequence(paths, default_delay_ms=120)
+    assert info.kind == "sequence"
+    assert info.frame_count == 4
+
+    res = convert_to_webp(
+        info,
+        ConvertOptions(
+            width=160,
+            height=160,
+            keep_aspect=False,
+            fit_mode="contain",
+            frame_order=[3, 2, 1, 0],
+            frame_delays=[100, 150, 200, 250],
+            quality=75,
+        ),
+        workspace,
+    )
+    assert res.width == 160
+    assert res.height == 160
+    assert res.frame_count == 4
+    assert res.duration is not None and 0.65 <= res.duration <= 0.75
+
+
+def test_video_speed_before_fps_filter(tmp_path: Path, workspace: SessionWorkspace):
+    mp4_path = _make_test_mp4(tmp_path / "speed.mp4", duration=2.0, width=240, height=160, fps=15)
+    info = probe_media(mp4_path)
+    res = convert_to_webp(
+        info,
+        ConvertOptions(speed=2.0, fps=10.0, quality=65, effort=3),
+        workspace,
+    )
+    # With setpts before fps: 2s / 2x = 1s timeline sampled at 10fps => ~10 frames
+    assert res.frame_count is not None and 8 <= res.frame_count <= 12
+    assert res.duration is not None and 0.75 <= res.duration <= 1.25
+
+
+def test_video_drop_every_with_speed_no_double_speed(tmp_path: Path, workspace: SessionWorkspace):
+    mp4_path = _make_test_mp4(tmp_path / "speed_drop.mp4", duration=2.0, width=200, height=120, fps=12)
+    info = probe_media(mp4_path)
+    res = convert_to_webp(
+        info,
+        ConvertOptions(speed=2.0, fps=10.0, drop_every=2, quality=60, effort=3),
+        workspace,
+    )
+    assert res.encoder_used == "ffmpeg+pillow/webp"
+    # Should stay ~1.0s (not 0.5s from double speed scaling)
+    assert res.duration is not None and 0.7 <= res.duration <= 1.3
+
+
+def test_static_png_to_webp_resize_and_lossless(tmp_path: Path, workspace: SessionWorkspace):
+    png_path = tmp_path / "still.png"
+    img = Image.new("RGBA", (300, 200), (40, 140, 220, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((50, 50, 250, 150), fill=(255, 255, 255, 160))
+    img.save(png_path, format="PNG")
+    img.close()
+
+    info = probe_media(str(png_path))
+    assert info.kind == "image"
+    assert info.is_animated is False
+
+    res = convert_to_webp(info, ConvertOptions(width=150, keep_aspect=True, lossless=True, effort=4), workspace)
+    assert res.width == 150
+    assert res.height == 100
+    assert res.frame_count == 1
+    with Image.open(res.output_path) as out_im:
+        assert out_im.format == "WEBP"
+        assert out_im.size == (150, 100)
+
+
+def test_gif_target_kb_and_custom_loop(tmp_path: Path, workspace: SessionWorkspace):
+    gif_path = _make_test_gif(tmp_path / "loop.gif")
+    info = probe_media(gif_path)
+    res = convert_to_webp(
+        info,
+        ConvertOptions(quality=85, effort=4, loop=2, target_kb=25, auto_downscale=True),
+        workspace,
+    )
+    assert os.path.isfile(res.output_path)
+    assert res.file_size <= 25 * 1024
+    with Image.open(res.output_path) as im:
+        assert im.format == "WEBP"
+        assert im.info.get("loop") == 2

@@ -1,0 +1,1094 @@
+"""Localhost-only threaded HTTP server providing UI assets, REST API, and Range media streaming."""
+
+from __future__ import annotations
+
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+import webbrowser
+from email import policy
+from email.parser import BytesParser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+from PIL import Image
+
+from app import __version__
+from app.clipboard import copy_file_to_clipboard
+from app.converter import ConvertOptions, ConvertResult, convert_to_webp
+from app.downloader import download_from_url
+from app.library import LibraryManager
+from app.media_info import (
+    IMAGE_EXTENSIONS,
+    MediaInfo,
+    is_image_ext,
+    probe_media,
+    probe_sequence,
+)
+from app.paths import (
+    AppSettings,
+    SessionWorkspace,
+    ffmpeg_supports_libwebp,
+    format_default_stem,
+    get_ffmpeg_path,
+    get_ui_dir,
+    make_unique_save_path,
+)
+from app.updater import apply_git_update, check_for_updates, detect_github_repo
+
+UI_DIR = get_ui_dir()
+
+_RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+_STATIC_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+}
+_MEDIA_MIME = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".bmp": "image/bmp",
+}
+
+
+class AppState:
+    """Thread-safe application state owned by LocalMediaServer."""
+
+    def __init__(
+        self,
+        workspace: Optional[SessionWorkspace] = None,
+        settings: Optional[AppSettings] = None,
+        desktop_mode: bool = False,
+    ) -> None:
+        self.lock = threading.RLock()
+        self.workspace = workspace or SessionWorkspace()
+        self.settings = settings or AppSettings.load()
+        self.library = LibraryManager(lambda: Path(self.settings.library_dir))
+        self.desktop_mode = desktop_mode
+        self.clips: list[dict] = []  # [{"path", "title", "source_url"}]
+        self.active_clip_index: int = 0
+        self.source: Optional[MediaInfo] = None
+        self.source_id: Optional[str] = None
+        self.source_version: int = 0
+        self.output: Optional[ConvertResult] = None
+        self.output_version: int = 0
+        self.jobs: dict[str, dict] = {}
+        self.thumb_cache: dict[tuple[str, int], bytes] = {}
+        self._capabilities: Optional[dict] = None
+
+    def get_capabilities(self) -> dict:
+        if self._capabilities is None:
+            ffmpeg_ok = False
+            libwebp_ok = False
+            libwebp_encoder = ""
+            try:
+                get_ffmpeg_path()
+                ffmpeg_ok = True
+                libwebp_ok, libwebp_encoder = ffmpeg_supports_libwebp()
+            except Exception:
+                pass
+            self._capabilities = {
+                "ffmpeg": ffmpeg_ok,
+                "libwebp": libwebp_ok,
+                "libwebp_encoder": libwebp_encoder,
+                "desktop_mode": self.desktop_mode,
+            }
+        return dict(self._capabilities)
+
+    def _suggest_output_stem(self) -> str:
+        with self.lock:
+            if not self.source:
+                raw_stem = "ezwebp"
+            elif self.source.kind == "sequence":
+                raw_stem = "animation"
+            else:
+                raw_stem = Path(self.source.filename).stem or "ezwebp"
+            return format_default_stem(raw_stem, self.settings)
+
+    def set_clips(self, clips: list[dict], active_index: int = 0) -> MediaInfo:
+        if not clips:
+            raise ValueError("No media items provided.")
+        active_index = max(0, min(active_index, len(clips) - 1))
+        info = probe_media(clips[active_index]["path"])
+        with self.lock:
+            self.clips = clips
+            self.active_clip_index = active_index
+            self.source = info
+            self.source_id = uuid.uuid4().hex
+            self.source_version += 1
+            self.output = None
+            self.output_version += 1
+            self.thumb_cache.clear()
+        return info
+
+    def select_clip(self, index: int) -> MediaInfo:
+        with self.lock:
+            if not self.clips:
+                raise ValueError("No clips available.")
+            if index < 0 or index >= len(self.clips):
+                raise IndexError("Clip index out of range.")
+            path = self.clips[index]["path"]
+        info = probe_media(path)
+        with self.lock:
+            self.active_clip_index = index
+            self.source = info
+            self.source_id = uuid.uuid4().hex
+            self.source_version += 1
+            self.output = None
+            self.output_version += 1
+        return info
+
+    def load_paths(self, paths: list[str], append: bool = False) -> MediaInfo:
+        valid = [p for p in paths if p and os.path.isfile(p)]
+        if not valid:
+            raise ValueError("No valid files were selected.")
+
+        # Appending frames to an existing sequence (or converting a single image into a sequence)
+        if append:
+            with self.lock:
+                existing_paths: list[str] = []
+                default_delay = 100
+                if self.source and self.source.kind == "sequence" and self.source.frames:
+                    existing_paths = [f["path"] for f in self.source.frames]
+                    default_delay = int(self.source.frames[0].get("delay_ms") or 100)
+                elif self.source and self.source.kind == "image":
+                    existing_paths = [self.source.path]
+            new_images = [p for p in valid if Path(p).suffix.lower() in IMAGE_EXTENSIONS]
+            if existing_paths and new_images:
+                seq = probe_sequence(existing_paths + new_images, default_delay_ms=default_delay)
+                with self.lock:
+                    self.clips = [{"path": seq.path, "title": seq.filename, "source_url": ""}]
+                    self.active_clip_index = 0
+                    self.source = seq
+                    if not self.source_id:
+                        self.source_id = uuid.uuid4().hex
+                    self.source_version += 1
+                    self.output = None
+                    self.output_version += 1
+                return seq
+
+        if len(valid) > 1 and all(is_image_ext(p) for p in valid):
+            seq = probe_sequence(valid, default_delay_ms=100)
+            with self.lock:
+                self.clips = [{"path": seq.path, "title": seq.filename, "source_url": ""}]
+                self.active_clip_index = 0
+                self.source = seq
+                self.source_id = uuid.uuid4().hex
+                self.source_version += 1
+                self.output = None
+                self.output_version += 1
+                self.thumb_cache.clear()
+            return seq
+
+        return self.set_clips(
+            [{"path": valid[0], "title": Path(valid[0]).stem, "source_url": ""}],
+            active_index=0,
+        )
+
+    def update_sequence(self, payload: dict) -> MediaInfo:
+        with self.lock:
+            if not self.source or self.source.kind != "sequence" or not self.source.frames:
+                raise ValueError("No active image sequence.")
+            frames = [dict(f) for f in self.source.frames]
+
+        if "order" in payload and isinstance(payload["order"], list):
+            order = [int(i) for i in payload["order"]]
+            reordered = [frames[i] for i in order if 0 <= i < len(frames)]
+            if reordered:
+                frames = reordered
+
+        if "remove_index" in payload and payload["remove_index"] is not None:
+            rem = int(payload["remove_index"])
+            if 0 <= rem < len(frames) and len(frames) > 1:
+                frames.pop(rem)
+
+        if "delay_ms" in payload and payload["delay_ms"] is not None:
+            d = max(10, min(10000, int(round(float(payload["delay_ms"])))))
+            for f in frames:
+                f["delay_ms"] = d
+
+        if "delays" in payload and isinstance(payload["delays"], list):
+            for idx, d in enumerate(payload["delays"]):
+                if idx < len(frames):
+                    frames[idx]["delay_ms"] = max(10, min(10000, int(round(float(d)))))
+
+        for idx, f in enumerate(frames):
+            f["index"] = idx
+
+        total_ms = sum(int(f.get("delay_ms") or 100) for f in frames)
+        duration = round(total_ms / 1000.0, 3) if total_ms > 0 else None
+        fps = round(len(frames) / (total_ms / 1000.0), 2) if total_ms > 0 else None
+        max_w = max(int(f["width"]) for f in frames)
+        max_h = max(int(f["height"]) for f in frames)
+        total_size = sum(os.path.getsize(f["path"]) for f in frames if os.path.isfile(f["path"]))
+
+        updated = MediaInfo(
+            path=frames[0]["path"],
+            filename=f"{len(frames)} images",
+            kind="sequence",
+            width=max_w,
+            height=max_h,
+            fps=fps,
+            duration=duration,
+            frame_count=len(frames),
+            file_size=total_size,
+            has_alpha=self.source.has_alpha,
+            is_animated=len(frames) > 1,
+            format_name="SEQ",
+            frames=frames,
+        )
+        with self.lock:
+            self.source = updated
+            self.source_version += 1
+            self.thumb_cache.clear()
+        return updated
+
+    def create_job(self, kind: str) -> str:
+        job_id = uuid.uuid4().hex[:12]
+        with self.lock:
+            self.jobs[job_id] = {
+                "job_id": job_id,
+                "kind": kind,
+                "status": "running",
+                "progress": 0.0,
+                "message": "Starting...",
+                "result": None,
+                "error": None,
+                "created_at": time.time(),
+            }
+        return job_id
+
+    def update_job(self, job_id: str, **kwargs) -> None:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is not None:
+                job.update(kwargs)
+
+    def get_job(self, job_id: str) -> Optional[dict]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            return dict(job) if job is not None else None
+
+    def get_thumbnail(self, index: int) -> Optional[bytes]:
+        with self.lock:
+            if not self.source or self.source.kind != "sequence" or not self.source.frames:
+                return None
+            if index < 0 or index >= len(self.source.frames):
+                return None
+            path = self.source.frames[index]["path"]
+            cache_key = (path, self.source_version)
+            cached = self.thumb_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        if not os.path.isfile(path):
+            return None
+        with Image.open(path) as im:
+            thumb = im.convert("RGBA")
+            thumb.thumbnail((160, 160), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            thumb.save(buf, format="WEBP", quality=75, method=2)
+            data = buf.getvalue()
+        with self.lock:
+            self.thumb_cache[(path, self.source_version)] = data
+        return data
+
+    def quick_save_output(
+        self,
+        custom_name: Optional[str] = None,
+        folder: Optional[str] = None,
+        destination: Optional[str] = None,
+    ) -> dict:
+        with self.lock:
+            if not self.output or not os.path.isfile(self.output.output_path):
+                raise ValueError("No converted WebP available to save yet.")
+            src_path = self.output.output_path
+            save_dir = self.settings.save_dir
+            default_stem = self._suggest_output_stem()
+            target = (destination or self.settings.default_save_target or "library").lower()
+            target_folder = self.settings.default_library_folder if folder is None else str(folder)
+
+        stem = (custom_name or "").strip()
+        if stem.lower().endswith(".webp"):
+            stem = stem[:-5].strip()
+        if not stem:
+            stem = default_stem
+
+        if target == "library":
+            saved = self.library.save_webp(src_path, stem, folder=target_folder)
+            return {
+                "saved_path": saved["saved_path"],
+                "destination": "library",
+                "folder": saved["item"]["folder"],
+                "item": saved["item"],
+            }
+
+        if not os.path.isdir(save_dir):
+            os.makedirs(save_dir, exist_ok=True)
+        dest_path = make_unique_save_path(save_dir, stem, ".webp")
+        shutil.copy2(src_path, dest_path)
+        return {"saved_path": dest_path, "destination": "custom"}
+
+    def copy_output_to(self, dest_path: str) -> str:
+        with self.lock:
+            if not self.output or not os.path.isfile(self.output.output_path):
+                raise ValueError("No converted WebP available to save yet.")
+            src_path = self.output.output_path
+        if not dest_path.lower().endswith(".webp"):
+            dest_path = dest_path + ".webp"
+        os.makedirs(Path(dest_path).parent, exist_ok=True)
+        shutil.copy2(src_path, dest_path)
+        return dest_path
+
+    def clear(self) -> None:
+        with self.lock:
+            self.clips = []
+            self.active_clip_index = 0
+            self.source = None
+            self.source_id = None
+            self.source_version += 1
+            self.output = None
+            self.output_version += 1
+            self.thumb_cache.clear()
+
+    def to_dict(self) -> dict:
+        with self.lock:
+            clips_summary = [
+                {
+                    "index": i,
+                    "title": c.get("title") or Path(c["path"]).stem,
+                    "filename": Path(c["path"]).name,
+                    "source_url": c.get("source_url") or "",
+                }
+                for i, c in enumerate(self.clips)
+            ]
+            source_dict = self.source.to_dict() if self.source else None
+            output_dict = self.output.to_dict() if self.output else None
+            try:
+                lib_summary = self.library.list_folders()
+                lib_folders = [f["name"] for f in lib_summary["folders"]]
+                lib_total = lib_summary["total_count"]
+            except Exception:
+                lib_folders = []
+                lib_total = 0
+            return {
+                "version": __version__,
+                "github_repo": detect_github_repo(),
+                "source": source_dict,
+                "source_id": self.source_id,
+                "source_version": self.source_version,
+                "source_url": f"/media/source?v={self.source_version}" if source_dict else None,
+                "clips": clips_summary,
+                "active_clip_index": self.active_clip_index,
+                "output": output_dict,
+                "output_version": self.output_version,
+                "output_url": f"/media/output?v={self.output_version}" if output_dict else None,
+                "suggested_name": f"{self._suggest_output_stem()}.webp",
+                "settings": self.settings.to_dict(),
+                "library_folders": lib_folders,
+                "library_total": lib_total,
+                "capabilities": self.get_capabilities(),
+            }
+
+
+def _parse_multipart(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
+    """Parse multipart/form-data file uploads using stdlib email.parser (Python 3.12+ clean)."""
+    raw_msg = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + body
+    msg = BytesParser(policy=policy.default).parsebytes(raw_msg)
+    files: list[tuple[str, bytes]] = []
+    if msg.is_multipart():
+        for part in msg.iter_parts():
+            filename = part.get_filename()
+            if filename:
+                payload = part.get_payload(decode=True) or b""
+                files.append((Path(filename).name, payload))
+    return files
+
+
+def _make_handler(state: AppState):
+    class WebPStudioHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            # Silence default per-request stderr noise
+            return
+
+        def _send_json(self, data: dict, status: int = 200) -> None:
+            raw = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+
+        def _send_error_json(self, message: str, status: int = 400) -> None:
+            self._send_json({"error": message}, status=status)
+
+        def _read_json_body(self) -> dict:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def _serve_file_with_range(
+            self, file_path: str, content_type: str, download_name: Optional[str] = None
+        ) -> None:
+            if not file_path or not os.path.isfile(file_path):
+                self._send_error_json("Media not found.", 404)
+                return
+
+            file_size = os.path.getsize(file_path)
+            range_header = self.headers.get("Range")
+            start, end = 0, max(0, file_size - 1)
+            status = HTTPStatus.OK
+
+            if range_header and file_size > 0:
+                match = _RANGE_RE.match(range_header.strip())
+                if match:
+                    s_raw, e_raw = match.group(1), match.group(2)
+                    if s_raw == "" and e_raw != "":
+                        suffix = int(e_raw)
+                        start = max(0, file_size - suffix)
+                        end = file_size - 1
+                    else:
+                        start = int(s_raw) if s_raw else 0
+                        end = int(e_raw) if e_raw else file_size - 1
+                    if start >= file_size or start > end:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    end = min(end, file_size - 1)
+                    status = HTTPStatus.PARTIAL_CONTENT
+
+            length = (end - start + 1) if file_size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            if download_name:
+                safe_name = download_name.replace('"', "_")
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            self.end_headers()
+
+            if self.command == "HEAD" or length == 0:
+                return
+
+            try:
+                with open(file_path, "rb") as fh:
+                    fh.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        def _serve_static(self, rel_path: str) -> None:
+            if not rel_path or rel_path == "/":
+                rel_path = "index.html"
+            else:
+                rel_path = rel_path.lstrip("/")
+            candidate = (UI_DIR / rel_path).resolve()
+            try:
+                candidate.relative_to(UI_DIR.resolve())
+            except ValueError:
+                self._send_error_json("Forbidden", 403)
+                return
+            if not candidate.is_file():
+                self._send_error_json("Not found", 404)
+                return
+            mime = _STATIC_MIME.get(candidate.suffix.lower()) or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
+            data = candidate.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.do_GET()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+
+            if path == "/api/state":
+                self._send_json(state.to_dict())
+                return
+
+            if path == "/api/update/check":
+                self._send_json(check_for_updates())
+                return
+
+            if path == "/api/library":
+                folder = qs.get("folder", ["__all__"])[0]
+                query = qs.get("q", [""])[0]
+                sort = qs.get("sort", ["newest"])[0]
+                try:
+                    meta = state.library.list_folders()
+                    items = state.library.list_items(folder=folder, query=query, sort=sort)
+                    self._send_json({**meta, "folder": folder, "items": items})
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                return
+
+            if path == "/api/library/items/frames":
+                rel_path = qs.get("rel_path", [""])[0]
+                try:
+                    data = state.library.inspect_item_frames(rel_path)
+                    self._send_json(data)
+                except FileNotFoundError:
+                    self._send_error_json("Library item not found.", 404)
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                return
+
+            if path.startswith("/media/library-frame/"):
+                raw_idx = path.split("/media/library-frame/", 1)[1].strip("/")
+                rel_path = qs.get("rel_path", [""])[0]
+                is_thumb = qs.get("thumb", ["0"])[0] == "1"
+                try:
+                    idx = int(raw_idx)
+                    data = state.library.render_item_frame(rel_path, idx, max_dim=180 if is_thumb else 960)
+                except FileNotFoundError:
+                    self._send_error_json("Library item not found.", 404)
+                    return
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                return
+
+            if path.startswith("/media/library/"):
+                rel_path = path.split("/media/library/", 1)[1]
+                try:
+                    file_path = state.library.resolve_item_path(rel_path)
+                    # Read bytes and immediately close handle so Windows never locks files on rename/delete
+                    data = file_path.read_bytes()
+                except FileNotFoundError:
+                    self._send_error_json("Library item not found.", 404)
+                    return
+                except ValueError as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                dl = qs.get("download", ["0"])[0] == "1"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                if dl:
+                    safe_name = file_path.name.replace('"', "_")
+                    self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+                self.end_headers()
+                if self.command != "HEAD":
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                return
+
+            if path.startswith("/api/job/"):
+                job_id = path.split("/api/job/", 1)[1].strip("/")
+                job = state.get_job(job_id)
+                if job is None:
+                    self._send_error_json("Job not found.", 404)
+                else:
+                    self._send_json(job)
+                return
+
+            if path == "/media/source":
+                with state.lock:
+                    src = state.source
+                if not src:
+                    self._send_error_json("No source loaded.", 404)
+                    return
+                ext = Path(src.path).suffix.lower()
+                ctype = _MEDIA_MIME.get(ext) or mimetypes.guess_type(src.path)[0] or "application/octet-stream"
+                self._serve_file_with_range(src.path, ctype)
+                return
+
+            if path == "/media/output":
+                with state.lock:
+                    out = state.output
+                    suggested = f"{state._suggest_output_stem()}.webp"
+                if not out or not os.path.isfile(out.output_path):
+                    self._send_error_json("No converted output yet.", 404)
+                    return
+                dl = qs.get("download", ["0"])[0] == "1"
+                custom_name = (qs.get("name", [""])[0] or "").strip()
+                if dl and custom_name:
+                    safe_stem = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in custom_name).strip(" .")
+                    if safe_stem.lower().endswith(".webp"):
+                        safe_stem = safe_stem[:-5].strip(" .")
+                    if safe_stem:
+                        suggested = f"{safe_stem[:80]}.webp"
+                self._serve_file_with_range(
+                    out.output_path,
+                    "image/webp",
+                    download_name=suggested if dl else None,
+                )
+                return
+
+            if path.startswith("/media/frame/"):
+                raw_idx = path.split("/media/frame/", 1)[1].strip("/")
+                try:
+                    idx = int(raw_idx)
+                except ValueError:
+                    self._send_error_json("Invalid frame index.", 400)
+                    return
+                with state.lock:
+                    src = state.source
+                    frame_path = (
+                        src.frames[idx]["path"]
+                        if (src and src.kind == "sequence" and src.frames and 0 <= idx < len(src.frames))
+                        else None
+                    )
+                if not frame_path or not os.path.isfile(frame_path):
+                    self._send_error_json("Frame not found.", 404)
+                    return
+                ext = Path(frame_path).suffix.lower()
+                ctype = _MEDIA_MIME.get(ext) or mimetypes.guess_type(frame_path)[0] or "application/octet-stream"
+                self._serve_file_with_range(frame_path, ctype)
+                return
+
+            if path.startswith("/media/thumb/"):
+                raw_idx = path.split("/media/thumb/", 1)[1].strip("/")
+                try:
+                    idx = int(raw_idx)
+                except ValueError:
+                    self._send_error_json("Invalid frame index.", 400)
+                    return
+                data = state.get_thumbnail(idx)
+                if data is None:
+                    self._send_error_json("Thumbnail not found.", 404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
+
+            self._serve_static(path)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+
+            try:
+                if path == "/api/download":
+                    body = self._read_json_body()
+                    url = str(body.get("url") or "").strip()
+                    if not url:
+                        self._send_error_json("Please paste a video or GIF URL.", 400)
+                        return
+                    cookies_browser = body.get("cookies_browser")
+                    if cookies_browser is None:
+                        with state.lock:
+                            cookies_browser = state.settings.cookies_browser
+                    job_id = state.create_job("download")
+
+                    def _run_download() -> None:
+                        try:
+                            dest_dir = state.workspace.new_download_subdir()
+                            items = download_from_url(
+                                url,
+                                dest_dir,
+                                cookies_browser=str(cookies_browser or ""),
+                                progress_cb=lambda pct, msg: state.update_job(
+                                    job_id, progress=round(pct, 1), message=msg
+                                ),
+                            )
+                            state.set_clips(items, active_index=0)
+                            state.update_job(
+                                job_id,
+                                status="done",
+                                progress=100.0,
+                                message="Ready",
+                                result=state.to_dict(),
+                            )
+                        except Exception as exc:
+                            state.update_job(
+                                job_id,
+                                status="error",
+                                progress=0.0,
+                                message="Download failed",
+                                error=str(exc),
+                            )
+
+                    threading.Thread(target=_run_download, daemon=True).start()
+                    self._send_json({"job_id": job_id}, 202)
+                    return
+
+                if path == "/api/load-local":
+                    body = self._read_json_body()
+                    paths = body.get("paths") or []
+                    append = bool(body.get("append", False))
+                    if not isinstance(paths, list):
+                        self._send_error_json("paths must be a list.", 400)
+                        return
+                    state.load_paths([str(p) for p in paths], append=append)
+                    self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/upload":
+                    ctype = self.headers.get("Content-Type") or ""
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if "multipart/form-data" not in ctype.lower() or length <= 0:
+                        self._send_error_json("Expected multipart/form-data upload.", 400)
+                        return
+                    raw_body = self.rfile.read(length)
+                    files = _parse_multipart(ctype, raw_body)
+                    if not files:
+                        self._send_error_json("No files received.", 400)
+                        return
+                    saved_paths: list[str] = []
+                    for orig_name, content in files:
+                        dest = state.workspace.safe_upload_path(orig_name)
+                        with open(dest, "wb") as fh:
+                            fh.write(content)
+                        saved_paths.append(dest)
+                    append = qs.get("append", ["0"])[0] == "1"
+                    state.load_paths(saved_paths, append=append)
+                    self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/select-clip":
+                    body = self._read_json_body()
+                    idx = int(body.get("index", 0))
+                    state.select_clip(idx)
+                    self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/sequence/update":
+                    body = self._read_json_body()
+                    state.update_sequence(body)
+                    self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/convert":
+                    body = self._read_json_body()
+                    with state.lock:
+                        source = state.source
+                    if source is None:
+                        self._send_error_json("Load a video, GIF, or image first.", 400)
+                        return
+                    opts = ConvertOptions.from_dict(body)
+                    job_id = state.create_job("convert")
+
+                    def _run_convert() -> None:
+                        try:
+                            result = convert_to_webp(
+                                source,
+                                opts,
+                                state.workspace,
+                                progress_cb=lambda pct, msg: state.update_job(
+                                    job_id, progress=round(pct, 1), message=msg
+                                ),
+                            )
+                            with state.lock:
+                                state.output = result
+                                state.output_version += 1
+                                auto_save = state.settings.auto_save_on_convert
+                            auto_saved = None
+                            if auto_save:
+                                try:
+                                    auto_saved = state.quick_save_output()
+                                except Exception:
+                                    auto_saved = None
+                            payload = state.to_dict()
+                            if auto_saved:
+                                payload["last_auto_saved"] = auto_saved
+                            state.update_job(
+                                job_id,
+                                status="done",
+                                progress=100.0,
+                                message="Done",
+                                result=payload,
+                            )
+                        except Exception as exc:
+                            state.update_job(
+                                job_id,
+                                status="error",
+                                progress=0.0,
+                                message="Conversion failed",
+                                error=str(exc),
+                            )
+
+                    threading.Thread(target=_run_convert, daemon=True).start()
+                    self._send_json({"job_id": job_id}, 202)
+                    return
+
+                if path == "/api/settings":
+                    body = self._read_json_body()
+                    with state.lock:
+                        state.settings.update(body)
+                    self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/output/copy":
+                    with state.lock:
+                        out = state.output
+                    if not out or not os.path.isfile(out.output_path):
+                        self._send_error_json("No converted WebP available to copy yet.", 400)
+                        return
+                    copy_file_to_clipboard(out.output_path)
+                    self._send_json({"copied": True})
+                    return
+
+                if path == "/api/quick-save":
+                    body = self._read_json_body()
+                    custom_name = body.get("filename") if isinstance(body, dict) else None
+                    folder = body.get("folder") if isinstance(body, dict) and "folder" in body else None
+                    destination = body.get("destination") if isinstance(body, dict) else None
+                    saved = state.quick_save_output(
+                        custom_name=str(custom_name) if custom_name else None,
+                        folder=str(folder) if folder is not None else None,
+                        destination=str(destination) if destination else None,
+                    )
+                    self._send_json({**saved, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/folders":
+                    body = self._read_json_body()
+                    created = state.library.create_folder(str(body.get("name") or ""))
+                    self._send_json({"folder": created, "state": state.to_dict()}, 201)
+                    return
+
+                if path == "/api/library/folders/rename":
+                    body = self._read_json_body()
+                    old_name = str(body.get("old_name") or "")
+                    new_name = str(body.get("new_name") or "")
+                    renamed = state.library.rename_folder(old_name, new_name)
+                    with state.lock:
+                        if state.settings.default_library_folder == old_name:
+                            state.settings.update({"default_library_folder": renamed["name"]})
+                    self._send_json({"folder": renamed, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/folders/delete":
+                    body = self._read_json_body()
+                    name = str(body.get("name") or "")
+                    keep_files = bool(body.get("keep_files", True))
+                    res = state.library.delete_folder(name, keep_files=keep_files)
+                    with state.lock:
+                        if state.settings.default_library_folder == name:
+                            state.settings.update({"default_library_folder": ""})
+                    self._send_json({**res, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/items/rename":
+                    body = self._read_json_body()
+                    item = state.library.rename_item(
+                        str(body.get("rel_path") or ""),
+                        str(body.get("new_name") or ""),
+                    )
+                    self._send_json({"item": item, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/items/move-batch":
+                    body = self._read_json_body()
+                    rel_paths = body.get("rel_paths") or []
+                    if not isinstance(rel_paths, list):
+                        self._send_error_json("rel_paths must be a list.", 400)
+                        return
+                    res = state.library.move_items(
+                        rel_paths=[str(p) for p in rel_paths],
+                        target_folder=str(body.get("target_folder") or ""),
+                        create_if_missing=bool(body.get("create_if_missing", False)),
+                    )
+                    self._send_json({**res, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/items/delete-batch":
+                    body = self._read_json_body()
+                    rel_paths = body.get("rel_paths") or []
+                    if not isinstance(rel_paths, list):
+                        self._send_error_json("rel_paths must be a list.", 400)
+                        return
+                    res = state.library.delete_items([str(p) for p in rel_paths])
+                    self._send_json({**res, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/items/move":
+                    body = self._read_json_body()
+                    item = state.library.move_item(
+                        str(body.get("rel_path") or ""),
+                        str(body.get("target_folder") or ""),
+                    )
+                    self._send_json({"item": item, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/items/delete":
+                    body = self._read_json_body()
+                    state.library.delete_item(str(body.get("rel_path") or ""))
+                    self._send_json({"deleted": True, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/items/copy":
+                    body = self._read_json_body()
+                    try:
+                        fp = state.library.resolve_item_path(str(body.get("rel_path") or ""))
+                    except FileNotFoundError as exc:
+                        self._send_error_json(str(exc), 404)
+                        return
+                    copy_file_to_clipboard(str(fp))
+                    self._send_json({"copied": True, "name": fp.name})
+                    return
+
+                if path == "/api/library/items/open":
+                    body = self._read_json_body()
+                    fp = state.library.resolve_item_path(str(body.get("rel_path") or ""))
+                    state.load_paths([str(fp)], append=False)
+                    self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/library/items/trim":
+                    body = self._read_json_body()
+                    res = state.library.trim_item(
+                        rel_path=str(body.get("rel_path") or ""),
+                        start_frame=int(body.get("start_frame", 0)),
+                        end_frame=int(body.get("end_frame", 0)),
+                        replace=bool(body.get("replace", False)),
+                        new_name=str(body["new_name"]) if body.get("new_name") else None,
+                    )
+                    self._send_json({**res, "state": state.to_dict()})
+                    return
+
+                if path == "/api/clear":
+                    state.clear()
+                    self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/update/apply":
+                    job_id = state.create_job("update")
+
+                    def _run_update() -> None:
+                        try:
+                            res = apply_git_update(
+                                progress_cb=lambda pct, msg: state.update_job(
+                                    job_id, progress=round(pct, 1), message=msg
+                                )
+                            )
+                            state.update_job(
+                                job_id,
+                                status="done",
+                                progress=100.0,
+                                message=res["message"],
+                                result=res,
+                            )
+                        except Exception as exc:
+                            state.update_job(
+                                job_id,
+                                status="error",
+                                progress=0.0,
+                                message="Update failed",
+                                error=str(exc),
+                            )
+
+                    threading.Thread(target=_run_update, daemon=True).start()
+                    self._send_json({"job_id": job_id}, 202)
+                    return
+
+                if path == "/api/open-external":
+                    body = self._read_json_body()
+                    url = str(body.get("url") or "").strip()
+                    if not url.startswith("https://"):
+                        self._send_error_json("Only HTTPS links can be opened externally.", 400)
+                        return
+                    webbrowser.open(url)
+                    self._send_json({"opened": True})
+                    return
+
+                self._send_error_json("Not found", 404)
+            except Exception as exc:
+                self._send_error_json(str(exc), 400)
+
+    return WebPStudioHandler
+
+
+class LocalMediaServer:
+    """Runs the local threaded HTTP server on 127.0.0.1."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        desktop_mode: bool = False,
+        workspace: Optional[SessionWorkspace] = None,
+        settings: Optional[AppSettings] = None,
+    ) -> None:
+        self.state = AppState(workspace=workspace, settings=settings, desktop_mode=desktop_mode)
+        self.host = host
+        self._httpd = ThreadingHTTPServer((host, port), _make_handler(self.state))
+        self.port = self._httpd.server_address[1]
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}/"
+
+    def start(self) -> str:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+            self._thread.start()
+        return self.url
+
+    def serve_forever(self) -> None:
+        self._httpd.serve_forever()
+
+    def stop(self) -> None:
+        try:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+        except Exception:
+            pass

@@ -1,0 +1,2755 @@
+(() => {
+  "use strict";
+
+  const state = {
+    app: null,
+    activeNav: "converter", // "converter" | "library"
+    viewMode: "source", // "source" | "output"
+    keepAspect: true,
+    fitMode: "contain",
+    effort: 4,
+    targetUnit: "MB",
+    busyDownload: false,
+    busyConvert: false,
+    lastSourceId: null,
+    selectedFrameIndex: 0,
+    hasConverted: false,
+    settingsDirty: false,
+    customNameDirty: false,
+    toastTimer: null,
+    toastActionFn: null,
+    dragDepth: 0,
+
+    // Library state
+    libFolder: "__all__", // "__all__" | "" | "<folder>"
+    libSearch: "",
+    libSort: "newest",
+    libData: null,
+    lightboxItem: null,
+    pendingDeleteFolder: null,
+    renamingFolder: null,
+    renamingItemPath: null,
+    draggingItemPath: null,
+    libSelectMode: false,
+    libSelected: new Set(),
+    searchDebounce: null,
+
+    // Trim editor state
+    trimMeta: null,
+    trimStart: 0,
+    trimEnd: 0,
+    trimPlaying: false,
+    trimPlayTimer: null,
+    trimPlayIdx: 0,
+
+    // Tutorial state
+    tutorialStep: 0,
+    tutorialAutoShown: false,
+
+    // Updater state
+    updateInfo: null,
+    updateCheckedSilent: false,
+    updateBusy: false,
+    pendingUpdateModal: false,
+  };
+
+  const PRESETS = {
+    crisp: { maxWidth: null, quality: 85, fps: "", effort: 4 },
+    balanced: { maxWidth: null, quality: 75, fps: "15", effort: 4 },
+    small: { maxWidth: 480, quality: 65, fps: "12", effort: 6 },
+    tiny: { maxWidth: 360, quality: 50, fps: "10", effort: 6 },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function hasBridge() {
+    return Boolean(window.pywebview && window.pywebview.api);
+  }
+
+  function encodeRelPath(relPath) {
+    return String(relPath || "")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+  }
+
+  function formatBytes(bytes) {
+    if (bytes == null || isNaN(bytes)) return "—";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatStats(info) {
+    if (!info) return "—";
+    const parts = [`${info.width}×${info.height}`];
+    if (info.fps) parts.push(`${Number(info.fps).toFixed(info.fps % 1 === 0 ? 0 : 1)} fps`);
+    if (info.duration) parts.push(`${Number(info.duration).toFixed(1)}s`);
+    parts.push(formatBytes(info.file_size));
+    return parts.join(" · ");
+  }
+
+  function showToast(message, actionLabel = null, actionFn = null) {
+    const toast = $("toast");
+    const text = $("toastText");
+    const btn = $("toastActionBtn");
+    text.textContent = message;
+    state.toastActionFn = actionFn;
+    if (actionLabel && actionFn) {
+      btn.textContent = actionLabel;
+      btn.classList.remove("hidden");
+    } else {
+      btn.classList.add("hidden");
+    }
+    toast.classList.remove("hidden");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      toast.classList.add("hidden");
+    }, actionLabel ? 5200 : 3000);
+  }
+
+  async function apiFetch(url, options = {}) {
+    const resp = await fetch(url, options);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `Request failed (${resp.status})`);
+    }
+    return data;
+  }
+
+  async function pollJob(jobId, onProgress) {
+    while (true) {
+      const job = await apiFetch(`/api/job/${jobId}`);
+      if (onProgress) onProgress(job.progress || 0, job.message || "");
+      if (job.status === "done") return job.result;
+      if (job.status === "error") throw new Error(job.error || "Operation failed.");
+      await new Promise((r) => setTimeout(r, 180));
+    }
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme === "light" ? "light" : "dark");
+  }
+
+  function setActivePill(container, matchFn) {
+    container.querySelectorAll(".pill").forEach((btn) => {
+      btn.classList.toggle("active", Boolean(matchFn(btn)));
+    });
+  }
+
+  function setActiveSeg(container, matchFn) {
+    container.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", Boolean(matchFn(btn)));
+    });
+  }
+
+  function switchNav(nav) {
+    state.activeNav = nav === "library" ? "library" : "converter";
+    const isLib = state.activeNav === "library";
+    $("navConverterBtn").classList.toggle("active", !isLib);
+    $("navConverterBtn").setAttribute("aria-selected", String(!isLib));
+    $("navLibraryBtn").classList.toggle("active", isLib);
+    $("navLibraryBtn").setAttribute("aria-selected", String(isLib));
+
+    if (isLib) {
+      $("landingView").classList.add("hidden");
+      $("editorView").classList.add("hidden");
+      $("headerUrlForm").classList.add("hidden");
+      $("libraryView").classList.remove("hidden");
+      loadLibrary();
+    } else {
+      $("libraryView").classList.add("hidden");
+      const hasSource = Boolean(state.app?.source);
+      $("landingView").classList.toggle("hidden", hasSource);
+      $("editorView").classList.toggle("hidden", !hasSource);
+      $("headerUrlForm").classList.toggle("hidden", !hasSource);
+    }
+  }
+
+  function populateFolderSelect(selectEl, folders, selectedValue) {
+    const current = selectedValue != null ? selectedValue : selectEl.value;
+    selectEl.innerHTML = "";
+    const unsorted = document.createElement("option");
+    unsorted.value = "";
+    unsorted.textContent = "Unsorted";
+    selectEl.appendChild(unsorted);
+    (folders || []).forEach((name) => {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      selectEl.appendChild(opt);
+    });
+    const exists = Array.from(selectEl.options).some((o) => o.value === current);
+    selectEl.value = exists ? current : "";
+  }
+
+  function updateScaleMeta() {
+    const src = state.app?.source;
+    if (!src) {
+      $("scaleMeta").textContent = "100%";
+      $("scaleRange").value = "100";
+      return;
+    }
+    const w = parseInt($("widthInput").value, 10) || src.width;
+    const h = parseInt($("heightInput").value, 10) || src.height;
+    const pct = Math.round(((w / src.width) + (h / src.height)) * 50);
+    $("scaleMeta").textContent = `${pct}%`;
+    $("scaleRange").value = String(Math.max(10, Math.min(100, pct)));
+  }
+
+  function updateFitModeVisibility() {
+    const src = state.app?.source;
+    const isSeq = src?.kind === "sequence";
+    $("fitModeField").classList.toggle("hidden", state.keepAspect && !isSeq);
+  }
+
+  function updateConvertButtonLabel() {
+    const btn = $("convertBtn");
+    if (state.busyConvert) return;
+    if (!state.hasConverted) {
+      btn.textContent = "Convert to WebP";
+      btn.classList.remove("dirty");
+    } else if (state.settingsDirty) {
+      btn.textContent = "Re-convert to WebP";
+      btn.classList.add("dirty");
+    } else {
+      btn.textContent = "Converted";
+      btn.classList.remove("dirty");
+    }
+  }
+
+  function markDirty(clearPreset = false) {
+    if (clearPreset) {
+      setActivePill($("presetPills"), () => false);
+    }
+    if (state.hasConverted && !state.settingsDirty) {
+      state.settingsDirty = true;
+      updateConvertButtonLabel();
+    }
+  }
+
+  function applyPreset(name) {
+    const p = PRESETS[name];
+    if (!p) return;
+    const src = state.app?.source;
+    if (p.maxWidth && src && src.width > p.maxWidth) {
+      $("widthInput").value = String(p.maxWidth);
+      if (state.keepAspect) {
+        $("heightInput").value = String(Math.max(16, Math.round((p.maxWidth * src.height) / src.width)));
+      }
+      setActivePill($("widthPills"), (b) => b.dataset.width === String(p.maxWidth));
+    } else if (p.maxWidth === null) {
+      $("widthInput").value = "";
+      $("heightInput").value = "";
+      setActivePill($("widthPills"), (b) => b.dataset.width === "");
+    }
+    updateScaleMeta();
+
+    $("qualityRange").value = String(p.quality);
+    $("qualityRange").disabled = false;
+    $("losslessToggle").checked = false;
+    $("qualityMeta").textContent = `Quality ${p.quality}`;
+
+    if (src && src.kind !== "sequence" && src.kind !== "image") {
+      $("fpsInput").value = p.fps;
+      setActivePill($("fpsPills"), (b) => b.dataset.fps === p.fps);
+    }
+
+    state.effort = p.effort;
+    setActiveSeg($("effortSeg"), (b) => parseInt(b.dataset.effort, 10) === p.effort);
+    setActivePill($("presetPills"), (b) => b.dataset.preset === name);
+    markDirty(false);
+  }
+
+  function updateTrimFill() {
+    const sRange = $("trimStartRange");
+    const eRange = $("trimEndRange");
+    const max = parseFloat(sRange.max) || 1;
+    const s = parseFloat(sRange.value) || 0;
+    const e = parseFloat(eRange.value) || max;
+    const leftPct = Math.max(0, Math.min(100, (s / max) * 100));
+    const rightPct = Math.max(0, Math.min(100, (e / max) * 100));
+    const fill = $("trimFill");
+    fill.style.left = `${leftPct}%`;
+    fill.style.width = `${Math.max(0, rightPct - leftPct)}%`;
+    if (s >= max * 0.85) {
+      sRange.style.zIndex = "3";
+      eRange.style.zIndex = "2";
+    } else {
+      sRange.style.zIndex = "2";
+      eRange.style.zIndex = "3";
+    }
+  }
+
+  function initDefaultsForSource(src) {
+    $("widthInput").value = "";
+    $("heightInput").value = "";
+    $("widthInput").placeholder = String(src.width);
+    $("heightInput").placeholder = String(src.height);
+    $("scaleRange").value = "100";
+    setActivePill($("widthPills"), (b) => b.dataset.width === "");
+    updateScaleMeta();
+
+    if (src.kind === "video" && src.duration && src.duration > 0.2) {
+      const dur = Number(src.duration.toFixed(2));
+      $("trimStartRange").max = String(dur);
+      $("trimEndRange").max = String(dur);
+      $("trimStartRange").value = "0";
+      $("trimEndRange").value = String(dur);
+      $("trimStartInput").value = "0";
+      $("trimEndInput").value = String(dur);
+      $("trimBar").classList.remove("hidden");
+      updateTrimFill();
+    } else {
+      $("trimBar").classList.add("hidden");
+    }
+
+    const isAnimImg = (src.kind === "gif" || src.kind === "webp") && src.is_animated && src.duration && src.duration > 0.2;
+    $("animTrimField").classList.toggle("hidden", !isAnimImg);
+    if (isAnimImg) {
+      $("animTrimStartInput").value = "0";
+      $("animTrimStartInput").max = String(Number(src.duration.toFixed(2)));
+      $("animTrimEndInput").value = "";
+      $("animTrimEndInput").placeholder = String(Number(src.duration.toFixed(2)));
+      $("animTrimEndInput").max = String(Number(src.duration.toFixed(2)));
+    }
+
+    const isSeq = src.kind === "sequence";
+    const isStatic = src.kind === "image";
+    $("fpsField").classList.toggle("hidden", isSeq || isStatic);
+    $("speedField").classList.toggle("hidden", isStatic);
+    $("dropFramesWrap").classList.toggle("hidden", isStatic);
+    $("frameDelayField").classList.toggle("hidden", !isSeq);
+    if (isSeq) {
+      $("frameDelayInput").value = String(src.frames?.[0]?.delay_ms || 100);
+      $("moreOptionsDetails").open = true;
+    }
+    state.selectedFrameIndex = 0;
+    state.hasConverted = false;
+    state.settingsDirty = false;
+    state.customNameDirty = false;
+    $("convertError").classList.add("hidden");
+    $("convertError").textContent = "";
+    $("convertProgress").classList.add("hidden");
+    hideDownloadStatus(true);
+    updateConvertButtonLabel();
+    updateFitModeVisibility();
+  }
+
+  function renderSequenceStrip(src) {
+    const bar = $("sequenceBar");
+    const strip = $("sequenceStrip");
+    if (!src || src.kind !== "sequence" || !src.frames?.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    strip.innerHTML = "";
+    const count = src.frames.length;
+    if (state.selectedFrameIndex >= count) {
+      state.selectedFrameIndex = Math.max(0, count - 1);
+    }
+    src.frames.forEach((frame, idx) => {
+      const card = document.createElement("div");
+      card.className = `seq-frame${idx === state.selectedFrameIndex ? " active" : ""}`;
+
+      const img = document.createElement("img");
+      img.className = "seq-thumb";
+      img.src = `/media/thumb/${idx}?v=${state.app.source_version}`;
+      img.alt = frame.filename;
+      img.title = `Preview frame ${idx + 1} (${frame.filename})`;
+      img.addEventListener("click", () => {
+        state.selectedFrameIndex = idx;
+        state.viewMode = "source";
+        renderSequenceStrip(src);
+        renderPreview();
+      });
+
+      const ctrls = document.createElement("div");
+      ctrls.className = "seq-controls";
+
+      const leftBtn = document.createElement("button");
+      leftBtn.type = "button";
+      leftBtn.className = "seq-btn";
+      leftBtn.textContent = "‹";
+      leftBtn.title = "Move left";
+      leftBtn.disabled = idx === 0;
+      leftBtn.addEventListener("click", () => reorderSequence(idx, idx - 1));
+
+      const label = document.createElement("span");
+      label.className = "seq-idx";
+      label.textContent = String(idx + 1);
+
+      const rightBtn = document.createElement("button");
+      rightBtn.type = "button";
+      rightBtn.className = "seq-btn";
+      rightBtn.textContent = "›";
+      rightBtn.title = "Move right";
+      rightBtn.disabled = idx === count - 1;
+      rightBtn.addEventListener("click", () => reorderSequence(idx, idx + 1));
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "seq-btn";
+      delBtn.textContent = "×";
+      delBtn.title = "Remove frame";
+      delBtn.disabled = count <= 1;
+      delBtn.addEventListener("click", () => removeSequenceFrame(idx));
+
+      ctrls.append(leftBtn, label, rightBtn, delBtn);
+      card.append(img, ctrls);
+      strip.appendChild(card);
+    });
+  }
+
+  async function reorderSequence(fromIdx, toIdx) {
+    const frames = state.app?.source?.frames || [];
+    if (toIdx < 0 || toIdx >= frames.length) return;
+    const order = frames.map((_, i) => i);
+    const [moved] = order.splice(fromIdx, 1);
+    order.splice(toIdx, 0, moved);
+    const data = await apiFetch("/api/sequence/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ order }),
+    });
+    if (state.selectedFrameIndex === fromIdx) {
+      state.selectedFrameIndex = toIdx;
+    }
+    markDirty(false);
+    renderApp(data);
+  }
+
+  async function removeSequenceFrame(idx) {
+    const data = await apiFetch("/api/sequence/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ remove_index: idx }),
+    });
+    if (state.selectedFrameIndex >= idx && state.selectedFrameIndex > 0) {
+      state.selectedFrameIndex -= 1;
+    }
+    markDirty(false);
+    renderApp(data);
+  }
+
+  function renderPreview() {
+    const src = state.app?.source;
+    const out = state.app?.output;
+    const video = $("previewVideo");
+    const img = $("previewImage");
+    const placeholder = $("previewPlaceholder");
+
+    if (!src) {
+      video.classList.add("hidden");
+      img.classList.add("hidden");
+      placeholder.classList.add("hidden");
+      return;
+    }
+
+    if (state.viewMode === "output" && out) {
+      video.pause();
+      video.classList.add("hidden");
+      placeholder.classList.add("hidden");
+      img.src = state.app.output_url;
+      img.classList.remove("hidden");
+      return;
+    }
+
+    if (src.kind === "video") {
+      img.classList.add("hidden");
+      placeholder.classList.add("hidden");
+      const targetSrc = state.app.source_url;
+      if (video.getAttribute("data-src") !== targetSrc) {
+        video.setAttribute("data-src", targetSrc);
+        video.src = targetSrc;
+      }
+      video.classList.remove("hidden");
+    } else if (src.kind === "sequence") {
+      video.pause();
+      video.classList.add("hidden");
+      placeholder.classList.add("hidden");
+      const safeIdx = Math.max(0, Math.min(state.selectedFrameIndex, (src.frames?.length || 1) - 1));
+      img.src = `/media/frame/${safeIdx}?v=${state.app.source_version}`;
+      img.classList.remove("hidden");
+    } else {
+      video.pause();
+      video.classList.add("hidden");
+      placeholder.classList.add("hidden");
+      img.src = state.app.source_url;
+      img.classList.remove("hidden");
+    }
+  }
+
+  function syncSettingsUI(appData) {
+    const settings = appData.settings || {};
+    const folders = appData.library_folders || [];
+    const theme = settings.theme || "dark";
+    applyTheme(theme);
+
+    $("cookiesSelect").value = settings.cookies_browser || "";
+    $("saveDirInput").value = settings.save_dir || "";
+    $("libraryDirInput").value = settings.library_dir || "";
+    $("autoSaveToggle").checked = Boolean(settings.auto_save_on_convert);
+    $("checkUpdatesStartupToggle").checked = settings.check_updates_on_startup !== false;
+    $("filenameModeSelect").value = settings.filename_mode || "original";
+    $("filenamePrefixInput").value = settings.filename_prefix || "ezwebp";
+    $("filenamePrefixField").classList.toggle("hidden", (settings.filename_mode || "original") !== "prefix");
+
+    const target = settings.default_save_target || "library";
+    setActiveSeg($("defaultSaveTargetSeg"), (b) => b.dataset.target === target);
+    setActiveSeg($("settingsThemeSeg"), (b) => b.dataset.theme === theme);
+    $("defaultLibFolderField").classList.toggle("hidden", target !== "library");
+    populateFolderSelect($("defaultLibFolderSelect"), folders, settings.default_library_folder || "");
+
+    // Converter footer save controls (always show all 3: Save to Library, Quick Save, Save As...)
+    populateFolderSelect(
+      $("saveFolderSelect"),
+      folders,
+      $("saveFolderSelect").dataset.userPicked === "1"
+        ? $("saveFolderSelect").value
+        : (settings.default_library_folder || "")
+    );
+
+    $("libraryCountBadge").textContent = String(appData.library_total || 0);
+
+    const ver = appData.version || "1.0.0";
+    $("settingsVersionBadge").textContent = `v${ver}`;
+    $("settingsCurrentVer").textContent = `EzWEBP v${ver}`;
+  }
+
+  function renderApp(appData) {
+    state.app = appData;
+    syncSettingsUI(appData);
+
+    const hasSource = Boolean(appData.source);
+    if (state.activeNav === "converter") {
+      $("landingView").classList.toggle("hidden", hasSource);
+      $("editorView").classList.toggle("hidden", !hasSource);
+      $("headerUrlForm").classList.toggle("hidden", !hasSource);
+    }
+
+    if (!hasSource) {
+      state.lastSourceId = null;
+      state.viewMode = "source";
+      state.hasConverted = false;
+      state.settingsDirty = false;
+      const v = $("previewVideo");
+      v.pause();
+      v.removeAttribute("data-src");
+      v.removeAttribute("src");
+      v.load();
+      return;
+    }
+
+    const src = appData.source;
+    const sourceId = appData.source_id || `${src.path}:${src.kind}`;
+    if (state.lastSourceId !== sourceId) {
+      state.lastSourceId = sourceId;
+      state.viewMode = "source";
+      delete $("saveFolderSelect").dataset.userPicked;
+      $("saveFolderSelect").value = appData.settings?.default_library_folder || "";
+      initDefaultsForSource(src);
+    } else if (src.kind === "sequence") {
+      $("widthInput").placeholder = String(src.width);
+      $("heightInput").placeholder = String(src.height);
+    }
+
+    const clipPills = $("clipPills");
+    const clips = appData.clips || [];
+    if (clips.length > 1) {
+      clipPills.innerHTML = "";
+      clips.forEach((clip) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `pill${clip.index === appData.active_clip_index ? " active" : ""}`;
+        btn.textContent = `Clip ${clip.index + 1}`;
+        btn.title = clip.title || clip.filename;
+        btn.addEventListener("click", async () => {
+          try {
+            const next = await apiFetch("/api/select-clip", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ index: clip.index }),
+            });
+            state.viewMode = "source";
+            renderApp(next);
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+        clipPills.appendChild(btn);
+      });
+      clipPills.classList.remove("hidden");
+    } else {
+      clipPills.classList.add("hidden");
+    }
+
+    const out = appData.output;
+    $("tabOutput").disabled = !out;
+    if (!out && state.viewMode === "output") {
+      state.viewMode = "source";
+    }
+    $("tabSource").classList.toggle("active", state.viewMode === "source");
+    $("tabSource").setAttribute("aria-selected", String(state.viewMode === "source"));
+    $("tabOutput").classList.toggle("active", state.viewMode === "output");
+    $("tabOutput").setAttribute("aria-selected", String(state.viewMode === "output"));
+
+    $("sourceStats").textContent = formatStats(src);
+    $("compareArrow").classList.toggle("hidden", !out);
+    $("outputCompareItem").classList.toggle("hidden", !out);
+    $("savingsPill").classList.toggle("hidden", !out);
+    $("saveActions").classList.toggle("hidden", !out);
+
+    if (out) {
+      if (!state.customNameDirty || !$("outputNameInput").value.trim()) {
+        const stem = (appData.suggested_name || "output.webp").replace(/\.webp$/i, "");
+        $("outputNameInput").value = stem;
+      }
+      $("outputStats").textContent = formatStats(out);
+      const pill = $("savingsPill");
+      if (out.savings_pct >= 0) {
+        pill.textContent = `-${out.savings_pct.toFixed(1)}%`;
+        pill.classList.remove("larger");
+      } else {
+        pill.textContent = `+${Math.abs(out.savings_pct).toFixed(1)}%`;
+        pill.classList.add("larger");
+      }
+      const warnEl = $("warningInline");
+      if (out.warnings && out.warnings.length) {
+        warnEl.textContent = out.warnings[0];
+        warnEl.title = out.warnings.join("\n");
+        warnEl.classList.remove("hidden");
+      } else if (out.used_scale_factor < 1 || out.final_quality !== parseInt($("qualityRange").value, 10)) {
+        warnEl.textContent = `Auto-opt q=${out.final_quality}${out.used_scale_factor < 1 ? ` · ${Math.round(out.used_scale_factor * 100)}%` : ""}`;
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.classList.add("hidden");
+      }
+    } else {
+      $("warningInline").classList.add("hidden");
+    }
+
+    renderSequenceStrip(src);
+    renderPreview();
+  }
+
+  function showDownloadStatus(onEditor, pct, msg, isError = false) {
+    const banner = onEditor ? $("stageStatus") : $("landingStatus");
+    const fill = onEditor ? $("stageProgressFill") : $("landingProgressFill");
+    const text = onEditor ? $("stageStatusText") : $("landingStatusText");
+    banner.classList.remove("hidden");
+    banner.classList.toggle("error", isError);
+    fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    text.textContent = msg;
+  }
+
+  function hideDownloadStatus(onEditor) {
+    const banner = onEditor ? $("stageStatus") : $("landingStatus");
+    banner.classList.add("hidden");
+    banner.classList.remove("error");
+  }
+
+  async function handleFetchUrl(rawUrl, fromEditor) {
+    const url = (rawUrl || "").trim();
+    if (!url || state.busyDownload) return;
+    state.busyDownload = true;
+    const btn = fromEditor ? $("headerFetchBtn") : $("heroFetchBtn");
+    btn.disabled = true;
+    showDownloadStatus(fromEditor, 6, "Starting download...");
+
+    try {
+      const { job_id } = await apiFetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+      const updated = await pollJob(job_id, (pct, msg) => {
+        showDownloadStatus(fromEditor, pct, msg);
+      });
+      hideDownloadStatus(false);
+      hideDownloadStatus(true);
+      $("heroUrlInput").value = "";
+      $("headerUrlInput").value = "";
+      state.viewMode = "source";
+      switchNav("converter");
+      renderApp(updated);
+      showToast("Media loaded");
+    } catch (err) {
+      showDownloadStatus(fromEditor, 0, err.message, true);
+    } finally {
+      state.busyDownload = false;
+      btn.disabled = false;
+    }
+  }
+
+  async function uploadFiles(fileList, append = false) {
+    if (!fileList || !fileList.length) return;
+    const form = new FormData();
+    Array.from(fileList).forEach((f) => form.append("files", f));
+    const onEditor = Boolean(state.app?.source);
+    if (state.activeNav === "library") switchNav("converter");
+    showDownloadStatus(onEditor, 50, append ? "Adding frames..." : "Loading files...");
+    try {
+      const data = await apiFetch(append ? "/api/upload?append=1" : "/api/upload", {
+        method: "POST",
+        body: form,
+      });
+      hideDownloadStatus(false);
+      hideDownloadStatus(true);
+      renderApp(data);
+    } catch (err) {
+      showDownloadStatus(onEditor, 0, err.message, true);
+    }
+  }
+
+  async function handleOpenFiles() {
+    if (hasBridge()) {
+      const paths = await window.pywebview.api.open_files();
+      if (!paths || !paths.length) return;
+      try {
+        const data = await apiFetch("/api/load-local", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paths }),
+        });
+        switchNav("converter");
+        renderApp(data);
+      } catch (err) {
+        showToast(err.message);
+      }
+    } else {
+      $("fileInput").value = "";
+      $("fileInput").click();
+    }
+  }
+
+  async function handleAddFrames() {
+    if (hasBridge()) {
+      const paths = await window.pywebview.api.open_files();
+      if (!paths || !paths.length) return;
+      try {
+        const data = await apiFetch("/api/load-local", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paths, append: true }),
+        });
+        renderApp(data);
+      } catch (err) {
+        showToast(err.message);
+      }
+    } else {
+      $("addFramesInput").value = "";
+      $("addFramesInput").click();
+    }
+  }
+
+  function gatherConvertOptions() {
+    const src = state.app?.source;
+    const wRaw = $("widthInput").value.trim();
+    const hRaw = $("heightInput").value.trim();
+    const fpsRaw = $("fpsInput").value.trim();
+    const activeSpeedBtn = $("speedPills").querySelector(".pill.active");
+    const speed = activeSpeedBtn ? parseFloat(activeSpeedBtn.dataset.speed) : 1.0;
+
+    let loop = 0;
+    const loopSel = $("loopSelect").value;
+    if (loopSel === "1") loop = 1;
+    else if (loopSel === "custom") loop = Math.max(1, parseInt($("loopCustomInput").value, 10) || 2);
+
+    let target_kb = null;
+    if ($("targetToggle").checked) {
+      const val = parseFloat($("targetValueInput").value);
+      if (val > 0) {
+        target_kb = Math.round(state.targetUnit === "MB" ? val * 1024 : val);
+      }
+    }
+
+    const opts = {
+      width: wRaw ? parseInt(wRaw, 10) : null,
+      height: hRaw ? parseInt(hRaw, 10) : null,
+      keep_aspect: state.keepAspect,
+      fit_mode: state.fitMode,
+      quality: parseInt($("qualityRange").value, 10) || 75,
+      effort: state.effort,
+      lossless: $("losslessToggle").checked,
+      fps: fpsRaw ? parseFloat(fpsRaw) : null,
+      drop_every: parseInt($("dropFramesSelect").value, 10) || 0,
+      target_kb,
+      auto_downscale: $("autoDownscaleToggle").checked,
+      speed,
+      loop,
+      reverse: $("reverseToggle").checked,
+      frame_delay_ms: parseInt($("frameDelayInput").value, 10) || 100,
+    };
+
+    if (src?.kind === "video" && !$("trimBar").classList.contains("hidden")) {
+      const st = parseFloat($("trimStartInput").value);
+      const en = parseFloat($("trimEndInput").value);
+      if (!isNaN(st) && st > 0) opts.start_time = st;
+      if (!isNaN(en) && en > 0 && src.duration && en < src.duration - 0.05) opts.end_time = en;
+    } else if ((src?.kind === "gif" || src?.kind === "webp") && !$("animTrimField").classList.contains("hidden")) {
+      const st = parseFloat($("animTrimStartInput").value);
+      const enRaw = $("animTrimEndInput").value.trim();
+      const en = enRaw ? parseFloat(enRaw) : NaN;
+      if (!isNaN(st) && st > 0) opts.start_time = st;
+      if (!isNaN(en) && en > 0 && (!src.duration || en < src.duration - 0.05)) opts.end_time = en;
+    }
+
+    return opts;
+  }
+
+  async function handleConvert() {
+    if (!state.app?.source || state.busyConvert) return;
+    state.busyConvert = true;
+    $("convertBtn").disabled = true;
+    $("convertError").classList.add("hidden");
+    $("convertProgress").classList.remove("hidden");
+    $("convertProgressFill").style.width = "8%";
+    $("convertStatusText").textContent = "Starting conversion...";
+
+    try {
+      const opts = gatherConvertOptions();
+      const { job_id } = await apiFetch("/api/convert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(opts),
+      });
+      const updated = await pollJob(job_id, (pct, msg) => {
+        $("convertProgressFill").style.width = `${Math.max(8, Math.min(100, pct))}%`;
+        $("convertStatusText").textContent = msg || "Encoding...";
+      });
+      state.viewMode = "output";
+      state.hasConverted = true;
+      state.settingsDirty = false;
+      renderApp(updated);
+      $("convertProgress").classList.add("hidden");
+      if (updated.last_auto_saved?.destination === "library") {
+        showToast(
+          `Converted & saved to Library · ${formatBytes(updated.output?.file_size)}`,
+          "View in Library",
+          () => switchNav("library")
+        );
+      } else if (updated.last_auto_saved?.saved_path) {
+        const sp = updated.last_auto_saved.saved_path;
+        showToast(
+          `Converted & auto-saved · ${formatBytes(updated.output?.file_size)}`,
+          hasBridge() ? "Show in Folder" : null,
+          hasBridge() ? () => window.pywebview.api.reveal_in_explorer(sp) : null
+        );
+      } else {
+        showToast(`Converted · ${formatBytes(updated.output?.file_size)}`);
+      }
+    } catch (err) {
+      $("convertProgress").classList.add("hidden");
+      $("convertError").textContent = err.message;
+      $("convertError").classList.remove("hidden");
+    } finally {
+      state.busyConvert = false;
+      $("convertBtn").disabled = false;
+      updateConvertButtonLabel();
+    }
+  }
+
+  function getDesiredFilename() {
+    const raw = $("outputNameInput").value.trim().replace(/\.webp$/i, "").trim();
+    if (raw) return `${raw}.webp`;
+    return state.app?.suggested_name || "output.webp";
+  }
+
+  async function handleSaveAs() {
+    if (!state.app?.output) return;
+    const suggested = getDesiredFilename();
+    if (hasBridge()) {
+      const res = await window.pywebview.api.save_output(suggested);
+      if (res?.cancelled) return;
+      if (res?.error) {
+        showToast(res.error);
+        return;
+      }
+      showToast("Saved WebP", "Show in Folder", () => window.pywebview.api.reveal_in_explorer(res.saved_path));
+    } else {
+      const a = document.createElement("a");
+      a.href = `/media/output?download=1&name=${encodeURIComponent(suggested)}&v=${state.app.output_version}`;
+      a.download = suggested;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast("Download started");
+    }
+  }
+
+  async function handleSaveToLibrary() {
+    if (!state.app?.output) return;
+    const payload = {
+      filename: getDesiredFilename(),
+      destination: "library",
+      folder: $("saveFolderSelect").value,
+    };
+    try {
+      const res = await apiFetch("/api/quick-save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      const label = res.folder ? `Saved to ${res.folder}` : "Saved to Library";
+      showToast(label, "View in Library", () => {
+        state.libFolder = res.folder || "__all__";
+        switchNav("library");
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function handleCopyOutput() {
+    if (!state.app?.output) return;
+    const btn = $("copyOutputBtn");
+    try {
+      await apiFetch("/api/output/copy", { method: "POST" });
+      btn.textContent = "Copied!";
+      btn.classList.add("copied");
+      setTimeout(() => {
+        btn.textContent = "Copy";
+        btn.classList.remove("copied");
+      }, 1400);
+      showToast("Copied — paste into Discord or any app (Ctrl+V)");
+    } catch (err) {
+      showToast(`Copy failed: ${err.message}`);
+    }
+  }
+
+  async function handleQuickSave() {
+    if (!state.app?.output) return;
+    const payload = {
+      filename: getDesiredFilename(),
+      destination: "custom",
+    };
+    try {
+      const res = await apiFetch("/api/quick-save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      showToast(
+        "Quick saved to folder",
+        hasBridge() ? "Show in Folder" : null,
+        hasBridge() ? () => window.pywebview.api.reveal_in_explorer(res.saved_path) : null
+      );
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function patchSettings(patch) {
+    try {
+      const updated = await apiFetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      state.app = updated;
+      syncSettingsUI(updated);
+      if (state.activeNav === "library" && "library_dir" in patch) {
+        loadLibrary();
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  // ---------------- Library ----------------
+
+  async function loadLibrary() {
+    try {
+      const params = new URLSearchParams({
+        folder: state.libFolder,
+        q: state.libSearch,
+        sort: state.libSort,
+      });
+      const data = await apiFetch(`/api/library?${params.toString()}`);
+      state.libData = data;
+      $("libraryCountBadge").textContent = String(data.total_count || 0);
+      renderLibrary(data);
+    } catch (err) {
+      showToast(`Library error: ${err.message}`);
+    }
+  }
+
+  function updateBulkBar() {
+    const visibleItems = state.libData?.items || [];
+    if (visibleItems.length === 0 && state.libSelectMode) {
+      state.libSelectMode = false;
+      state.libSelected.clear();
+    }
+    const on = state.libSelectMode;
+    $("libraryBulkBar").classList.toggle("hidden", !on);
+    $("librarySelectBtn").classList.toggle("active", on);
+    $("librarySelectBtn").textContent = on ? "Done" : "Select";
+    $("librarySelectBtn").disabled = visibleItems.length === 0 && !on;
+
+    const visibleSet = new Set(visibleItems.map((it) => it.rel_path));
+    // Prune any selections no longer in view
+    for (const p of Array.from(state.libSelected)) {
+      if (!visibleSet.has(p)) state.libSelected.delete(p);
+    }
+
+    const count = state.libSelected.size;
+    $("bulkCountLabel").textContent = `${count} selected`;
+    $("bulkMoveBtn").disabled = count === 0;
+    $("bulkDeleteBtn").disabled = count === 0;
+
+    const allSelected = visibleItems.length > 0 && count === visibleItems.length;
+    $("bulkSelectAllBtn").textContent = allSelected ? "Clear" : "Select All";
+  }
+
+  function setSelectMode(enabled) {
+    state.libSelectMode = Boolean(enabled);
+    if (!state.libSelectMode) {
+      state.libSelected.clear();
+    }
+    state.renamingItemPath = null;
+    updateBulkBar();
+    if (state.libData) renderLibrary(state.libData);
+  }
+
+  function toggleItemSelection(relPath) {
+    if (state.libSelected.has(relPath)) state.libSelected.delete(relPath);
+    else state.libSelected.add(relPath);
+    updateBulkBar();
+    if (state.libData) renderLibrary(state.libData);
+  }
+
+  function openMoveModal() {
+    const count = state.libSelected.size;
+    if (!count || !state.libData) return;
+    $("moveModalTitle").textContent = `Move ${count} WebP${count === 1 ? "" : "s"}`;
+    const list = $("moveFolderList");
+    list.innerHTML = "";
+
+    const makeOption = (label, folderVal, itemCount) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "move-folder-option";
+      const lbl = document.createElement("span");
+      lbl.textContent = label;
+      const cnt = document.createElement("span");
+      cnt.className = "move-folder-count";
+      cnt.textContent = String(itemCount);
+      btn.append(lbl, cnt);
+      btn.addEventListener("click", async () => {
+        await moveSelectedItems(folderVal, false);
+      });
+      return btn;
+    };
+
+    list.appendChild(makeOption("Unsorted", "", state.libData.root_count || 0));
+    (state.libData.folders || []).forEach((f) => {
+      list.appendChild(makeOption(f.name, f.name, f.count || 0));
+    });
+
+    $("moveNewFolderInput").value = "";
+    $("moveModal").classList.remove("hidden");
+  }
+
+  function closeMoveModal() {
+    $("moveModal").classList.add("hidden");
+  }
+
+  async function moveSelectedItems(targetFolder, createIfMissing = false) {
+    const relPaths = Array.from(state.libSelected);
+    if (!relPaths.length) return;
+    try {
+      const res = await apiFetch("/api/library/items/move-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rel_paths: relPaths,
+          target_folder: targetFolder,
+          create_if_missing: createIfMissing,
+        }),
+      });
+      closeMoveModal();
+      state.libSelected.clear();
+      state.libSelectMode = false;
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      await loadLibrary();
+      const destLabel = res.target_folder || "Unsorted";
+      showToast(`Moved ${res.moved_count} WebP${res.moved_count === 1 ? "" : "s"} to ${destLabel}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function deleteSelectedItems() {
+    const relPaths = Array.from(state.libSelected);
+    if (!relPaths.length) return;
+    try {
+      const res = await apiFetch("/api/library/items/delete-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_paths: relPaths }),
+      });
+      state.libSelected.clear();
+      state.libSelectMode = false;
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      await loadLibrary();
+      showToast(`Deleted ${res.deleted_count} WebP${res.deleted_count === 1 ? "" : "s"}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function renderLibrary(data) {
+    const folders = data.folders || [];
+    const items = data.items || [];
+
+    // Update rail counts & active states
+    $("railAllCount").textContent = String(data.total_count || 0);
+    $("railUnsortedCount").textContent = String(data.root_count || 0);
+    $("railAllBtn").classList.toggle("active", state.libFolder === "__all__");
+    $("railUnsortedBtn").classList.toggle("active", state.libFolder === "");
+
+    // Folder list
+    const list = $("railFoldersList");
+    list.innerHTML = "";
+    folders.forEach((f) => {
+      const row = document.createElement("div");
+      row.className = `rail-folder-row${state.libFolder === f.name ? " active" : ""}`;
+
+      if (state.renamingFolder === f.name) {
+        const form = document.createElement("form");
+        form.className = "new-folder-form";
+        form.style.width = "100%";
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "input input-xs new-folder-input";
+        input.value = f.name;
+        input.maxLength = 64;
+        const okBtn = document.createElement("button");
+        okBtn.type = "submit";
+        okBtn.className = "btn btn-primary btn-xs";
+        okBtn.textContent = "OK";
+        form.append(input, okBtn);
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const newName = input.value.trim();
+          state.renamingFolder = null;
+          if (!newName || newName === f.name) {
+            renderLibrary(data);
+            return;
+          }
+          try {
+            const res = await apiFetch("/api/library/folders/rename", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ old_name: f.name, new_name: newName }),
+            });
+            if (state.libFolder === f.name) state.libFolder = res.folder.name;
+            if (res.state) {
+              state.app = res.state;
+              syncSettingsUI(res.state);
+            }
+            loadLibrary();
+          } catch (err) {
+            showToast(err.message);
+            loadLibrary();
+          }
+        });
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Escape") {
+            state.renamingFolder = null;
+            renderLibrary(data);
+          }
+        });
+        row.appendChild(form);
+        list.appendChild(row);
+        setTimeout(() => { input.focus(); input.select(); }, 0);
+        return;
+      }
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "rail-item";
+      const lbl = document.createElement("span");
+      lbl.className = "rail-item-label";
+      lbl.textContent = f.name;
+      const cnt = document.createElement("span");
+      cnt.className = "rail-count";
+      cnt.textContent = String(f.count || 0);
+      btn.append(lbl, cnt);
+      btn.addEventListener("click", () => {
+        state.libFolder = f.name;
+        loadLibrary();
+      });
+
+      const actions = document.createElement("div");
+      actions.className = "rail-folder-actions";
+      const renBtn = document.createElement("button");
+      renBtn.type = "button";
+      renBtn.className = "rail-action-btn";
+      renBtn.title = "Rename folder";
+      renBtn.textContent = "✎";
+      renBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.renamingFolder = f.name;
+        renderLibrary(data);
+      });
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "rail-action-btn danger";
+      delBtn.title = "Delete folder";
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openDeleteFolderModal(f);
+      });
+      actions.append(renBtn, delBtn);
+
+      row.append(btn, actions);
+
+      // Drag-to-folder drop target
+      row.addEventListener("dragover", (e) => {
+        if (!state.draggingItemPath) return;
+        e.preventDefault();
+        row.classList.add("drop-target");
+      });
+      row.addEventListener("dragleave", () => row.classList.remove("drop-target"));
+      row.addEventListener("drop", async (e) => {
+        row.classList.remove("drop-target");
+        if (!state.draggingItemPath) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const itemPath = state.draggingItemPath;
+        state.draggingItemPath = null;
+        if (state.libSelectMode && state.libSelected.has(itemPath) && state.libSelected.size > 1) {
+          await moveSelectedItems(f.name, false);
+        } else {
+          await moveLibraryItem(itemPath, f.name);
+        }
+      });
+
+      list.appendChild(row);
+    });
+
+    // Title
+    if (state.libFolder === "__all__") $("libraryTitle").textContent = "All WebPs";
+    else if (state.libFolder === "") $("libraryTitle").textContent = "Unsorted";
+    else $("libraryTitle").textContent = state.libFolder;
+
+    // Open in explorer button visibility (desktop only)
+    $("openLibraryFolderBtn").classList.toggle("hidden", !hasBridge());
+
+    // Cards
+    const grid = $("libraryGrid");
+    const empty = $("libraryEmpty");
+    grid.innerHTML = "";
+    if (!items.length) {
+      empty.classList.remove("hidden");
+      $("libraryEmptyTitle").textContent = state.libSearch
+        ? "No matching WebPs found"
+        : "No saved WebPs here yet";
+      return;
+    }
+    empty.classList.add("hidden");
+
+    const cacheBust = Date.now();
+    updateBulkBar();
+
+    items.forEach((item) => {
+      const isSelected = state.libSelected.has(item.rel_path);
+      const card = document.createElement("article");
+      card.className = `lib-card${state.libSelectMode ? " selectable" : ""}${isSelected ? " selected" : ""}`;
+      card.draggable = true;
+      card.addEventListener("dragstart", (e) => {
+        state.draggingItemPath = item.rel_path;
+        card.classList.add("dragging");
+        try {
+          e.dataTransfer.setData("text/x-ezwebp-item", item.rel_path);
+          e.dataTransfer.effectAllowed = "move";
+        } catch (_) {}
+      });
+      card.addEventListener("dragend", () => {
+        state.draggingItemPath = null;
+        card.classList.remove("dragging");
+        document.querySelectorAll(".drop-target").forEach((el) => el.classList.remove("drop-target"));
+      });
+
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "lib-thumb-wrap";
+      const img = document.createElement("img");
+      img.className = "lib-thumb";
+      img.loading = "lazy";
+      img.alt = item.name;
+      img.src = `/media/library/${encodeRelPath(item.rel_path)}?t=${cacheBust}`;
+      thumbWrap.appendChild(img);
+
+      if (state.libFolder === "__all__" && item.folder) {
+        const tag = document.createElement("span");
+        tag.className = "lib-folder-tag";
+        tag.textContent = item.folder;
+        thumbWrap.appendChild(tag);
+      }
+
+      if (state.libSelectMode) {
+        const check = document.createElement("span");
+        check.className = "lib-select-check";
+        check.textContent = "✓";
+        thumbWrap.appendChild(check);
+      }
+
+      thumbWrap.addEventListener("click", () => {
+        if (state.libSelectMode) {
+          toggleItemSelection(item.rel_path);
+        } else {
+          openLightbox(item);
+        }
+      });
+
+      const body = document.createElement("div");
+      body.className = "lib-card-body";
+
+      // Inline renameable filename (disabled while in Select mode so clicking selects)
+      if (!state.libSelectMode && state.renamingItemPath === item.rel_path) {
+        const rInput = document.createElement("input");
+        rInput.type = "text";
+        rInput.className = "input lib-card-rename-input";
+        rInput.value = item.stem;
+        rInput.spellcheck = false;
+        let committed = false;
+        const commitRename = async () => {
+          if (committed) return;
+          committed = true;
+          const nextStem = rInput.value.trim();
+          state.renamingItemPath = null;
+          if (!nextStem || nextStem === item.stem) {
+            renderLibrary(data);
+            return;
+          }
+          await renameLibraryItem(item.rel_path, nextStem);
+        };
+        rInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitRename();
+          } else if (e.key === "Escape") {
+            committed = true;
+            state.renamingItemPath = null;
+            renderLibrary(data);
+          }
+        });
+        rInput.addEventListener("blur", commitRename);
+        body.appendChild(rInput);
+        setTimeout(() => { rInput.focus(); rInput.select(); }, 0);
+      } else {
+        const nameEl = document.createElement("div");
+        nameEl.className = "lib-card-name";
+        nameEl.textContent = item.name;
+        nameEl.title = state.libSelectMode ? item.name : `${item.name} — click to rename`;
+        nameEl.addEventListener("click", () => {
+          if (state.libSelectMode) {
+            toggleItemSelection(item.rel_path);
+          } else {
+            state.renamingItemPath = item.rel_path;
+            renderLibrary(data);
+          }
+        });
+        body.appendChild(nameEl);
+      }
+
+      // Full-width metadata line (never clipped by action buttons)
+      const metaEl = document.createElement("div");
+      metaEl.className = "lib-card-meta";
+      const dimTxt = item.width && item.height ? `${item.width}×${item.height} · ` : "";
+      const framesTxt = (item.frame_count || 1) > 1 ? ` · ${item.frame_count}f` : "";
+      metaEl.textContent = `${dimTxt}${formatBytes(item.file_size)}${framesTxt}`;
+      body.appendChild(metaEl);
+
+      // Dedicated toolbar row (hidden in Select mode to keep multi-select clean)
+      if (!state.libSelectMode) {
+        const toolbar = document.createElement("div");
+        toolbar.className = "lib-card-toolbar";
+
+        const leftGroup = document.createElement("div");
+        leftGroup.className = "lib-card-toolbar-left";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "lib-copy-btn";
+        copyBtn.title = "Copy WebP file to clipboard (paste in Discord, etc.)";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", () => copyLibraryItem(item.rel_path, copyBtn));
+        leftGroup.appendChild(copyBtn);
+
+        if ((item.frame_count || 1) > 1) {
+          const trimBtn = document.createElement("button");
+          trimBtn.type = "button";
+          trimBtn.className = "btn btn-ghost btn-xs";
+          trimBtn.title = "Trim animation frames";
+          trimBtn.textContent = "Trim";
+          trimBtn.addEventListener("click", () => openTrimModal(item.rel_path));
+          leftGroup.appendChild(trimBtn);
+        }
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-ghost btn-xs";
+        editBtn.title = "Open in Converter";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => openLibraryItemInConverter(item.rel_path));
+        leftGroup.appendChild(editBtn);
+
+        const rightGroup = document.createElement("div");
+        rightGroup.className = "lib-card-toolbar-right";
+
+        const renBtn = document.createElement("button");
+        renBtn.type = "button";
+        renBtn.className = "btn btn-ghost btn-xs";
+        renBtn.title = "Rename";
+        renBtn.textContent = "✎";
+        renBtn.addEventListener("click", () => {
+          state.renamingItemPath = item.rel_path;
+          renderLibrary(data);
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-ghost btn-xs";
+        delBtn.title = "Delete";
+        delBtn.textContent = "×";
+        delBtn.addEventListener("click", () => deleteLibraryItem(item.rel_path));
+
+        rightGroup.append(renBtn, delBtn);
+        toolbar.append(leftGroup, rightGroup);
+        body.appendChild(toolbar);
+      }
+
+      card.append(thumbWrap, body);
+      grid.appendChild(card);
+    });
+  }
+
+  async function copyLibraryItem(relPath, btnEl = null) {
+    try {
+      await apiFetch("/api/library/items/copy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath }),
+      });
+      if (btnEl) {
+        const orig = btnEl.textContent;
+        btnEl.textContent = "Copied!";
+        btnEl.classList.add("copied");
+        setTimeout(() => {
+          btnEl.textContent = orig;
+          btnEl.classList.remove("copied");
+        }, 1400);
+      }
+      showToast("Copied — paste into Discord or any app (Ctrl+V)");
+    } catch (err) {
+      showToast(`Copy failed: ${err.message}`);
+    }
+  }
+
+  async function renameLibraryItem(relPath, newStem) {
+    try {
+      const res = await apiFetch("/api/library/items/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath, new_name: newStem }),
+      });
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      loadLibrary();
+      showToast(`Renamed to ${res.item.name}`);
+    } catch (err) {
+      showToast(err.message);
+      loadLibrary();
+    }
+  }
+
+  async function moveLibraryItem(relPath, targetFolder) {
+    try {
+      const res = await apiFetch("/api/library/items/move", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath, target_folder: targetFolder }),
+      });
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      loadLibrary();
+      showToast(targetFolder ? `Moved to ${targetFolder}` : "Moved to Unsorted");
+    } catch (err) {
+      showToast(err.message);
+      loadLibrary();
+    }
+  }
+
+  // ---------------- Library Trim Editor ----------------
+
+  function stopTrimPlayback() {
+    state.trimPlaying = false;
+    clearTimeout(state.trimPlayTimer);
+    state.trimPlayTimer = null;
+    $("trimPlayBtn").textContent = "Play";
+  }
+
+  function showTrimFrame(idx) {
+    const meta = state.trimMeta;
+    if (!meta) return;
+    const safeIdx = Math.max(0, Math.min(meta.frame_count - 1, idx));
+    $("trimPreviewImg").src =
+      `/media/library-frame/${safeIdx}?rel_path=${encodeURIComponent(meta.rel_path)}&t=${meta.cache_key}`;
+  }
+
+  function updateTrimModalUI(scrubFrame = null) {
+    const meta = state.trimMeta;
+    if (!meta) return;
+    const maxIdx = Math.max(0, meta.frame_count - 1);
+    const s = state.trimStart;
+    const e = state.trimEnd;
+
+    $("trimModalStartRange").value = String(s);
+    $("trimModalEndRange").value = String(e);
+    if (maxIdx > 0 && s >= maxIdx * 0.85) {
+      $("trimModalStartRange").style.zIndex = "3";
+      $("trimModalEndRange").style.zIndex = "2";
+    } else {
+      $("trimModalStartRange").style.zIndex = "2";
+      $("trimModalEndRange").style.zIndex = "3";
+    }
+
+    const leftPct = maxIdx > 0 ? (s / maxIdx) * 100 : 0;
+    const rightPct = maxIdx > 0 ? (e / maxIdx) * 100 : 100;
+    $("trimModalFill").style.left = `${leftPct}%`;
+    $("trimModalFill").style.width = `${Math.max(0, rightPct - leftPct)}%`;
+    $("trimMaskLeft").style.width = `${leftPct}%`;
+    $("trimMaskRight").style.width = `${Math.max(0, 100 - rightPct)}%`;
+
+    const durs = meta.durations_ms;
+    const startMs = durs.slice(0, s).reduce((a, b) => a + b, 0);
+    const endMs = durs.slice(0, e + 1).reduce((a, b) => a + b, 0);
+    const keptMs = endMs - startMs;
+    const keptCount = e - s + 1;
+
+    $("trimStartLabel").textContent = `Start #${s + 1} (${(startMs / 1000).toFixed(1)}s)`;
+    $("trimEndLabel").textContent = `End #${e + 1} (${(endMs / 1000).toFixed(1)}s)`;
+    $("trimModalSummary").textContent = `Keeping ${keptCount} of ${meta.frame_count} frames · ${(keptMs / 1000).toFixed(2)}s`;
+
+    if (scrubFrame !== null) {
+      showTrimFrame(scrubFrame);
+    }
+  }
+
+  function stepTrimPlayback() {
+    if (!state.trimPlaying || !state.trimMeta) return;
+    const meta = state.trimMeta;
+    let idx = state.trimPlayIdx;
+    if (idx < state.trimStart || idx > state.trimEnd) {
+      idx = state.trimStart;
+    }
+    showTrimFrame(idx);
+    const delay = Math.max(20, meta.durations_ms[idx] || 100);
+    state.trimPlayIdx = idx >= state.trimEnd ? state.trimStart : idx + 1;
+    state.trimPlayTimer = setTimeout(stepTrimPlayback, delay);
+  }
+
+  async function openTrimModal(relPath) {
+    try {
+      stopTrimPlayback();
+      const meta = await apiFetch(`/api/library/items/frames?rel_path=${encodeURIComponent(relPath)}`);
+      meta.cache_key = Date.now();
+      state.trimMeta = meta;
+      state.trimStart = 0;
+      state.trimEnd = Math.max(0, meta.frame_count - 1);
+      state.trimPlayIdx = 0;
+
+      $("trimModalTitle").textContent = `Trim ${meta.name}`;
+      $("trimModalStartRange").max = String(state.trimEnd);
+      $("trimModalEndRange").max = String(state.trimEnd);
+      $("trimCopyNameInput").value = `${meta.stem}_trimmed`;
+
+      // Populate filmstrip thumbnails
+      const strip = $("trimFilmstrip");
+      strip.innerHTML = "";
+      (meta.filmstrip_indices || []).forEach((fIdx) => {
+        const img = document.createElement("img");
+        img.className = "trim-film-thumb";
+        img.alt = "";
+        img.src = `/media/library-frame/${fIdx}?rel_path=${encodeURIComponent(meta.rel_path)}&thumb=1&t=${meta.cache_key}`;
+        strip.appendChild(img);
+      });
+
+      closeLightbox();
+      $("trimModal").classList.remove("hidden");
+      updateTrimModalUI(0);
+    } catch (err) {
+      showToast(`Could not open trim editor: ${err.message}`);
+    }
+  }
+
+  function closeTrimModal() {
+    stopTrimPlayback();
+    $("trimModal").classList.add("hidden");
+    $("trimPreviewImg").src = "";
+    state.trimMeta = null;
+  }
+
+  async function applyTrimModal(replace) {
+    const meta = state.trimMeta;
+    if (!meta) return;
+    stopTrimPlayback();
+    const copyName = $("trimCopyNameInput").value.trim() || `${meta.stem}_trimmed`;
+    try {
+      $("trimPreviewImg").src = "";
+      $("trimSaveCopyBtn").disabled = true;
+      $("trimReplaceBtn").disabled = true;
+      const res = await apiFetch("/api/library/items/trim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rel_path: meta.rel_path,
+          start_frame: state.trimStart,
+          end_frame: state.trimEnd,
+          replace,
+          new_name: replace ? undefined : copyName,
+        }),
+      });
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      closeTrimModal();
+      loadLibrary();
+      showToast(replace ? `Trimmed ${res.item.name}` : `Saved ${res.item.name}`);
+    } catch (err) {
+      showToast(err.message);
+      showTrimFrame(state.trimStart);
+    } finally {
+      $("trimSaveCopyBtn").disabled = false;
+      $("trimReplaceBtn").disabled = false;
+    }
+  }
+
+  // ---------------- First-Startup Tutorial ----------------
+
+  function renderTutorialStep() {
+    const step = state.tutorialStep;
+    document.querySelectorAll(".tutorial-step").forEach((el) => {
+      el.classList.toggle("hidden", Number(el.dataset.step) !== step);
+    });
+    document.querySelectorAll("#tutorialDots .tut-dot").forEach((dot, idx) => {
+      dot.classList.toggle("active", idx === step);
+    });
+    $("tutorialBackBtn").classList.toggle("hidden", step === 0);
+    $("tutorialNextBtn").textContent = step >= 3 ? "Get Started" : "Next";
+  }
+
+  function openTutorialModal() {
+    state.tutorialStep = 0;
+    renderTutorialStep();
+    $("tutorialModal").classList.remove("hidden");
+  }
+
+  async function closeTutorialModal(persist = true) {
+    $("tutorialModal").classList.add("hidden");
+    if (persist && state.app?.settings && !state.app.settings.has_seen_tutorial) {
+      await patchSettings({ has_seen_tutorial: true });
+    }
+    if (state.pendingUpdateModal) {
+      state.pendingUpdateModal = false;
+      openUpdateModal();
+    }
+  }
+
+  function openLightbox(item) {
+    state.lightboxItem = item;
+    $("lightboxTitle").textContent = item.name;
+    $("lightboxStats").textContent = formatStats(item);
+    $("lightboxImage").src = `/media/library/${encodeRelPath(item.rel_path)}?t=${Date.now()}`;
+    $("lightboxRenameInput").value = item.stem;
+    const folderNames = (state.libData?.folders || []).map((f) => f.name);
+    populateFolderSelect($("lightboxMoveSelect"), folderNames, item.folder || "");
+    $("lightboxTrimBtn").classList.toggle("hidden", (item.frame_count || 1) <= 1);
+    $("lightboxRevealBtn").textContent = hasBridge() ? "Show in Folder" : "Download";
+    $("lightboxModal").classList.remove("hidden");
+  }
+
+  function closeLightbox() {
+    $("lightboxModal").classList.add("hidden");
+    $("lightboxImage").src = "";
+    state.lightboxItem = null;
+  }
+
+  async function openLibraryItemInConverter(relPath) {
+    try {
+      const updated = await apiFetch("/api/library/items/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath }),
+      });
+      closeLightbox();
+      state.viewMode = "source";
+      switchNav("converter");
+      renderApp(updated);
+      showToast("Loaded into Converter");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function deleteLibraryItem(relPath) {
+    try {
+      if (state.lightboxItem?.rel_path === relPath) {
+        closeLightbox();
+      }
+      const res = await apiFetch("/api/library/items/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath }),
+      });
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      loadLibrary();
+      showToast("Deleted from Library");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function openDeleteFolderModal(folder) {
+    state.pendingDeleteFolder = folder.name;
+    $("deleteFolderTitle").textContent = `Delete "${folder.name}"?`;
+    $("deleteFolderCopy").textContent = folder.count > 0
+      ? `This folder contains ${folder.count} saved WebP${folder.count === 1 ? "" : "s"}. Choose what to do with them.`
+      : "This folder is empty.";
+    $("deleteFolderModal").classList.remove("hidden");
+  }
+
+  function closeDeleteFolderModal() {
+    $("deleteFolderModal").classList.add("hidden");
+    state.pendingDeleteFolder = null;
+  }
+
+  async function confirmDeleteFolder(keepFiles) {
+    const name = state.pendingDeleteFolder;
+    if (!name) return;
+    closeDeleteFolderModal();
+    try {
+      const res = await apiFetch("/api/library/folders/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, keep_files: keepFiles }),
+      });
+      if (state.libFolder === name) state.libFolder = "__all__";
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      loadLibrary();
+      showToast(keepFiles ? "Folder removed (WebPs kept in Unsorted)" : "Folder deleted");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function openUpdateModal() {
+    const info = state.updateInfo;
+    if (!info || !info.update_available) {
+      openSettingsModal();
+      return;
+    }
+    $("updateModalVersions").textContent = `v${info.current_version} → v${info.latest_version}`;
+    $("updateModalMessage").textContent = info.message || `Version v${info.latest_version} is available on GitHub.`;
+    const notesEl = $("updateModalNotes");
+    if (info.notes) {
+      notesEl.textContent = info.notes;
+      notesEl.classList.remove("hidden");
+    } else {
+      notesEl.classList.add("hidden");
+    }
+    $("updateModalProgress").classList.add("hidden");
+    $("updateModalApplyBtn").textContent = info.can_git_update ? "Update now" : "Download update";
+    $("updateModalApplyBtn").disabled = false;
+    $("updateModalApplyBtn").classList.remove("hidden");
+    $("updateModal").classList.remove("hidden");
+  }
+
+  function closeUpdateModal() {
+    $("updateModal").classList.add("hidden");
+  }
+
+  async function handleCheckUpdates(silent = false, promptOnStartup = false) {
+    if (state.updateBusy) return;
+    const checkBtn = $("checkUpdatesBtn");
+    const statusEl = $("updateStatusText");
+    const applyBtn = $("applyUpdateBtn");
+    const pill = $("updateNoticePill");
+
+    if (!silent) {
+      checkBtn.disabled = true;
+      statusEl.textContent = "Checking GitHub for updates...";
+      statusEl.classList.remove("available");
+    }
+
+    try {
+      const info = await apiFetch("/api/update/check");
+      state.updateInfo = info;
+      if (info.update_available) {
+        pill.textContent = `Update v${info.latest_version}`;
+        pill.classList.remove("hidden");
+        statusEl.textContent = info.message;
+        statusEl.classList.add("available");
+        applyBtn.textContent = info.can_git_update ? "Update now" : "Download update";
+        applyBtn.classList.remove("hidden");
+
+        const skipped = (state.app?.settings?.skipped_update_version || "").trim();
+        if (promptOnStartup && info.latest_version !== skipped) {
+          if (!$("tutorialModal").classList.contains("hidden")) {
+            state.pendingUpdateModal = true;
+          } else {
+            openUpdateModal();
+          }
+        }
+      } else {
+        pill.classList.add("hidden");
+        applyBtn.classList.add("hidden");
+        if (!silent) {
+          statusEl.textContent = info.message || "You're up to date.";
+          statusEl.classList.remove("available");
+        }
+      }
+    } catch (err) {
+      if (!silent) {
+        statusEl.textContent = `Could not check for updates: ${err.message}`;
+        statusEl.classList.remove("available");
+      }
+    } finally {
+      if (!silent) {
+        checkBtn.disabled = false;
+      }
+    }
+  }
+
+  async function handleApplyUpdate() {
+    const info = state.updateInfo;
+    if (!info || state.updateBusy) return;
+
+    if (!info.can_git_update) {
+      const url = info.download_url || info.release_url;
+      if (!url) return;
+      try {
+        await apiFetch("/api/open-external", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+        });
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    state.updateBusy = true;
+    const applyBtn = $("applyUpdateBtn");
+    const checkBtn = $("checkUpdatesBtn");
+    const statusEl = $("updateStatusText");
+    const mApplyBtn = $("updateModalApplyBtn");
+    const mProgress = $("updateModalProgress");
+    const mFill = $("updateModalProgressFill");
+    const mStatus = $("updateModalStatus");
+
+    applyBtn.disabled = true;
+    checkBtn.disabled = true;
+    mApplyBtn.disabled = true;
+    statusEl.textContent = "Starting update...";
+    if (!$("updateModal").classList.contains("hidden")) {
+      mProgress.classList.remove("hidden");
+      mFill.style.width = "10%";
+      mStatus.textContent = "Starting update...";
+    }
+
+    try {
+      const { job_id } = await apiFetch("/api/update/apply", { method: "POST" });
+      const res = await pollJob(job_id, (pct, msg) => {
+        const text = msg || `Updating... ${Math.round(pct)}%`;
+        statusEl.textContent = text;
+        mFill.style.width = `${Math.max(10, Math.min(100, pct))}%`;
+        mStatus.textContent = text;
+      });
+      const doneMsg = res.message || "Updated! Restart EzWEBP to finish.";
+      statusEl.textContent = doneMsg;
+      statusEl.classList.add("available");
+      applyBtn.classList.add("hidden");
+      $("updateNoticePill").classList.add("hidden");
+      mStatus.textContent = doneMsg;
+      mApplyBtn.classList.add("hidden");
+      showToast("Updated! Close and reopen EzWEBP to finish.");
+    } catch (err) {
+      statusEl.textContent = err.message;
+      statusEl.classList.remove("available");
+      mStatus.textContent = err.message;
+      showToast(`Update failed: ${err.message}`);
+    } finally {
+      state.updateBusy = false;
+      applyBtn.disabled = false;
+      checkBtn.disabled = false;
+      mApplyBtn.disabled = false;
+    }
+  }
+
+  function openSettingsModal() {
+    if (state.app) syncSettingsUI(state.app);
+    $("settingsModal").classList.remove("hidden");
+  }
+
+  function closeSettingsModal() {
+    $("settingsModal").classList.add("hidden");
+  }
+
+  // ---------------- Event Wiring ----------------
+
+  function wireEvents() {
+    // Topbar navigation
+    $("navConverterBtn").addEventListener("click", () => switchNav("converter"));
+    $("navLibraryBtn").addEventListener("click", () => switchNav("library"));
+
+    // URL forms
+    $("heroUrlForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      handleFetchUrl($("heroUrlInput").value, false);
+    });
+    $("headerUrlForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      handleFetchUrl($("headerUrlInput").value, true);
+    });
+
+    // File open & dropzone
+    $("openBtn").addEventListener("click", handleOpenFiles);
+    $("landingDropzone").addEventListener("click", handleOpenFiles);
+    $("addFramesBtn").addEventListener("click", handleAddFrames);
+    $("fileInput").addEventListener("change", (e) => uploadFiles(e.target.files, false));
+    $("addFramesInput").addEventListener("change", (e) => uploadFiles(e.target.files, true));
+
+    // Settings modal & Help tutorial
+    $("helpBtn").addEventListener("click", openTutorialModal);
+    $("tutorialSkipBtn").addEventListener("click", () => closeTutorialModal(true));
+    $("tutorialModal").addEventListener("click", (e) => {
+      if (e.target === $("tutorialModal")) closeTutorialModal(true);
+    });
+    $("tutorialBackBtn").addEventListener("click", () => {
+      if (state.tutorialStep > 0) {
+        state.tutorialStep -= 1;
+        renderTutorialStep();
+      }
+    });
+    $("tutorialNextBtn").addEventListener("click", () => {
+      if (state.tutorialStep >= 3) {
+        closeTutorialModal(true);
+      } else {
+        state.tutorialStep += 1;
+        renderTutorialStep();
+      }
+    });
+
+    $("settingsBtn").addEventListener("click", openSettingsModal);
+    $("updateNoticePill").addEventListener("click", openUpdateModal);
+    $("checkUpdatesBtn").addEventListener("click", () => handleCheckUpdates(false, false));
+    $("applyUpdateBtn").addEventListener("click", handleApplyUpdate);
+    $("closeUpdateModalBtn").addEventListener("click", closeUpdateModal);
+    $("updateModalLaterBtn").addEventListener("click", closeUpdateModal);
+    $("updateModal").addEventListener("click", (e) => {
+      if (e.target === $("updateModal")) closeUpdateModal();
+    });
+    $("updateModalApplyBtn").addEventListener("click", handleApplyUpdate);
+    $("updateModalSkipBtn").addEventListener("click", async () => {
+      const ver = state.updateInfo?.latest_version || "";
+      if (ver) {
+        await patchSettings({ skipped_update_version: ver });
+      }
+      closeUpdateModal();
+      showToast(`Skipped update v${ver}`);
+    });
+    $("checkUpdatesStartupToggle").addEventListener("change", (e) => {
+      patchSettings({ check_updates_on_startup: e.target.checked });
+    });
+    $("closeSettingsBtn").addEventListener("click", closeSettingsModal);
+    $("settingsModal").addEventListener("click", (e) => {
+      if (e.target === $("settingsModal")) closeSettingsModal();
+    });
+
+    $("defaultSaveTargetSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      patchSettings({ default_save_target: btn.dataset.target });
+    });
+    $("defaultLibFolderSelect").addEventListener("change", (e) => {
+      patchSettings({ default_library_folder: e.target.value });
+    });
+    $("autoSaveToggle").addEventListener("change", (e) => {
+      patchSettings({ auto_save_on_convert: e.target.checked });
+    });
+    $("filenameModeSelect").addEventListener("change", (e) => {
+      patchSettings({ filename_mode: e.target.value });
+    });
+    $("filenamePrefixInput").addEventListener("change", (e) => {
+      patchSettings({ filename_prefix: e.target.value });
+    });
+    $("cookiesSelect").addEventListener("change", (e) => {
+      patchSettings({ cookies_browser: e.target.value });
+    });
+    $("settingsThemeSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      patchSettings({ theme: btn.dataset.theme });
+    });
+    $("settingsReplayTutBtn").addEventListener("click", () => {
+      closeSettingsModal();
+      openTutorialModal();
+    });
+    $("chooseFolderBtn").addEventListener("click", async () => {
+      if (!hasBridge()) {
+        showToast("Folder picker is available in desktop mode.");
+        return;
+      }
+      const folder = await window.pywebview.api.choose_save_folder();
+      if (folder) {
+        const refreshed = await apiFetch("/api/state");
+        renderApp(refreshed);
+        showToast("Custom save folder updated");
+      }
+    });
+    $("chooseLibraryDirBtn").addEventListener("click", async () => {
+      if (!hasBridge()) {
+        showToast("Folder picker is available in desktop mode.");
+        return;
+      }
+      const folder = await window.pywebview.api.choose_library_folder();
+      if (folder) {
+        const refreshed = await apiFetch("/api/state");
+        renderApp(refreshed);
+        if (state.activeNav === "library") loadLibrary();
+        showToast("Library folder updated");
+      }
+    });
+
+    // Theme toggle
+    $("themeBtn").addEventListener("click", () => {
+      const current = document.documentElement.getAttribute("data-theme") || "dark";
+      const next = current === "dark" ? "light" : "dark";
+      patchSettings({ theme: next });
+    });
+
+    // Stage controls
+    $("tabSource").addEventListener("click", () => {
+      state.viewMode = "source";
+      renderApp(state.app);
+    });
+    $("tabOutput").addEventListener("click", () => {
+      if (!state.app?.output) return;
+      state.viewMode = "output";
+      renderApp(state.app);
+    });
+
+    $("checkerBtn").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const active = btn.getAttribute("aria-pressed") === "true";
+      btn.setAttribute("aria-pressed", String(!active));
+      $("previewCanvas").classList.toggle("checker", !active);
+    });
+
+    $("clearBtn").addEventListener("click", async () => {
+      const data = await apiFetch("/api/clear", { method: "POST" });
+      renderApp(data);
+    });
+
+    // Preset pills
+    $("presetPills").addEventListener("click", (e) => {
+      const pill = e.target.closest(".pill");
+      if (!pill) return;
+      applyPreset(pill.dataset.preset);
+    });
+
+    // Resize controls
+    $("scaleRange").addEventListener("input", (e) => {
+      const pct = parseInt(e.target.value, 10) || 100;
+      const src = state.app?.source;
+      if (pct >= 100) {
+        $("widthInput").value = "";
+        $("heightInput").value = "";
+        setActivePill($("widthPills"), (b) => b.dataset.width === "");
+        $("scaleMeta").textContent = "100%";
+      } else if (src) {
+        const w = Math.max(16, Math.round((src.width * pct) / 100));
+        const h = Math.max(16, Math.round((src.height * pct) / 100));
+        $("widthInput").value = String(w);
+        $("heightInput").value = String(h);
+        setActivePill($("widthPills"), (b) => b.dataset.width === String(w));
+        $("scaleMeta").textContent = `${pct}%`;
+      }
+      markDirty(true);
+    });
+
+    $("widthPills").addEventListener("click", (e) => {
+      const pill = e.target.closest(".pill");
+      if (!pill) return;
+      const w = pill.dataset.width;
+      $("widthInput").value = w;
+      if (!w) {
+        $("heightInput").value = "";
+      } else if (state.keepAspect && state.app?.source) {
+        const src = state.app.source;
+        $("heightInput").value = String(Math.max(16, Math.round((parseInt(w, 10) * src.height) / src.width)));
+      }
+      setActivePill($("widthPills"), (b) => b === pill);
+      updateScaleMeta();
+      markDirty(true);
+    });
+
+    $("widthInput").addEventListener("input", () => {
+      const val = parseInt($("widthInput").value, 10);
+      setActivePill($("widthPills"), (b) => b.dataset.width === ($("widthInput").value.trim() || ""));
+      if (state.keepAspect && val > 0 && state.app?.source) {
+        const src = state.app.source;
+        $("heightInput").value = String(Math.max(16, Math.round((val * src.height) / src.width)));
+      } else if (!$("widthInput").value.trim() && state.keepAspect) {
+        $("heightInput").value = "";
+      }
+      updateScaleMeta();
+      markDirty(true);
+    });
+
+    $("heightInput").addEventListener("input", () => {
+      const val = parseInt($("heightInput").value, 10);
+      if (state.keepAspect && val > 0 && state.app?.source) {
+        const src = state.app.source;
+        const w = Math.max(16, Math.round((val * src.width) / src.height));
+        $("widthInput").value = String(w);
+        setActivePill($("widthPills"), (b) => b.dataset.width === String(w));
+      } else if (!$("heightInput").value.trim() && state.keepAspect) {
+        $("widthInput").value = "";
+        setActivePill($("widthPills"), (b) => b.dataset.width === "");
+      }
+      updateScaleMeta();
+      markDirty(true);
+    });
+
+    $("aspectLockBtn").addEventListener("click", (e) => {
+      state.keepAspect = !state.keepAspect;
+      e.currentTarget.classList.toggle("active", state.keepAspect);
+      e.currentTarget.setAttribute("aria-pressed", String(state.keepAspect));
+      updateFitModeVisibility();
+      markDirty(false);
+    });
+
+    $("fitModeSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      state.fitMode = btn.dataset.fit;
+      setActiveSeg($("fitModeSeg"), (b) => b === btn);
+      markDirty(false);
+    });
+
+    // Optimize controls
+    $("qualityRange").addEventListener("input", (e) => {
+      $("qualityMeta").textContent = `Quality ${e.target.value}`;
+      markDirty(true);
+    });
+    $("losslessToggle").addEventListener("change", (e) => {
+      $("qualityRange").disabled = e.target.checked;
+      $("qualityMeta").textContent = e.target.checked
+        ? "Lossless"
+        : `Quality ${$("qualityRange").value}`;
+      markDirty(true);
+    });
+    $("dropFramesSelect").addEventListener("change", () => markDirty(false));
+
+    $("fpsPills").addEventListener("click", (e) => {
+      const pill = e.target.closest(".pill");
+      if (!pill) return;
+      $("fpsInput").value = pill.dataset.fps;
+      setActivePill($("fpsPills"), (b) => b === pill);
+      markDirty(true);
+    });
+    $("fpsInput").addEventListener("input", () => {
+      const val = $("fpsInput").value.trim();
+      setActivePill($("fpsPills"), (b) => b.dataset.fps === val);
+      markDirty(true);
+    });
+    $("effortSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      state.effort = parseInt(btn.dataset.effort, 10);
+      setActiveSeg($("effortSeg"), (b) => b === btn);
+      markDirty(true);
+    });
+
+    // Target file size controls
+    $("targetToggle").addEventListener("change", (e) => {
+      $("targetControls").classList.toggle("hidden", !e.target.checked);
+      markDirty(false);
+    });
+    $("targetValueInput").addEventListener("input", () => markDirty(false));
+    $("autoDownscaleToggle").addEventListener("change", () => markDirty(false));
+    $("targetUnitSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      const newUnit = btn.dataset.unit;
+      if (newUnit !== state.targetUnit) {
+        const cur = parseFloat($("targetValueInput").value) || 0;
+        if (cur > 0) {
+          $("targetValueInput").value = newUnit === "KB"
+            ? String(Math.round(cur * 1024))
+            : String(Number((cur / 1024).toFixed(2)));
+        }
+        state.targetUnit = newUnit;
+        setActiveSeg($("targetUnitSeg"), (b) => b === btn);
+        markDirty(false);
+      }
+    });
+    document.querySelectorAll(".preset-target").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.dataset.val;
+        const unit = btn.dataset.unit;
+        state.targetUnit = unit;
+        $("targetValueInput").value = val;
+        setActiveSeg($("targetUnitSeg"), (b) => b.dataset.unit === unit);
+        markDirty(false);
+      });
+    });
+
+    // More options
+    $("speedPills").addEventListener("click", (e) => {
+      const pill = e.target.closest(".pill");
+      if (!pill) return;
+      setActivePill($("speedPills"), (b) => b === pill);
+      markDirty(false);
+    });
+    $("loopSelect").addEventListener("change", (e) => {
+      $("loopCustomInput").classList.toggle("hidden", e.target.value !== "custom");
+      markDirty(false);
+    });
+    $("loopCustomInput").addEventListener("input", () => markDirty(false));
+    $("reverseToggle").addEventListener("change", () => markDirty(false));
+    $("animTrimStartInput").addEventListener("input", () => markDirty(false));
+    $("animTrimEndInput").addEventListener("input", () => markDirty(false));
+
+    $("frameDelayInput").addEventListener("change", async (e) => {
+      if (state.app?.source?.kind !== "sequence") return;
+      const val = Math.max(10, Math.min(10000, parseInt(e.target.value, 10) || 100));
+      const data = await apiFetch("/api/sequence/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ delay_ms: val }),
+      });
+      markDirty(false);
+      renderApp(data);
+    });
+
+    // Trim bar events
+    const videoEl = $("previewVideo");
+    const syncTrimFromRanges = (seekTarget = null) => {
+      let s = parseFloat($("trimStartRange").value) || 0;
+      let e = parseFloat($("trimEndRange").value) || 0;
+      if (s > e - 0.1) s = Math.max(0, e - 0.1);
+      $("trimStartRange").value = String(s.toFixed(2));
+      $("trimEndRange").value = String(e.toFixed(2));
+      $("trimStartInput").value = String(Number(s.toFixed(2)));
+      $("trimEndInput").value = String(Number(e.toFixed(2)));
+      updateTrimFill();
+      if (seekTarget !== null && isFinite(videoEl.duration)) {
+        videoEl.currentTime = Math.max(0, Math.min(videoEl.duration, seekTarget));
+      }
+      markDirty(false);
+    };
+    $("trimStartRange").addEventListener("input", (e) => syncTrimFromRanges(parseFloat(e.target.value)));
+    $("trimEndRange").addEventListener("input", (e) => syncTrimFromRanges(parseFloat(e.target.value)));
+
+    videoEl.addEventListener("timeupdate", () => {
+      if ($("trimBar").classList.contains("hidden") || !isFinite(videoEl.duration)) return;
+      const st = parseFloat($("trimStartInput").value) || 0;
+      const en = parseFloat($("trimEndInput").value) || videoEl.duration;
+      if (en < videoEl.duration - 0.05 && videoEl.currentTime >= en) {
+        videoEl.currentTime = st;
+      }
+    });
+
+    const syncTrimFromInputs = () => {
+      const max = parseFloat($("trimStartRange").max) || 0;
+      let s = Math.max(0, Math.min(max, parseFloat($("trimStartInput").value) || 0));
+      let e = Math.max(s + 0.1, Math.min(max, parseFloat($("trimEndInput").value) || max));
+      $("trimStartRange").value = String(s);
+      $("trimEndRange").value = String(e);
+      updateTrimFill();
+      markDirty(false);
+    };
+    $("trimStartInput").addEventListener("change", syncTrimFromInputs);
+    $("trimEndInput").addEventListener("change", syncTrimFromInputs);
+
+    $("useStartBtn").addEventListener("click", () => {
+      const t = videoEl.currentTime || 0;
+      $("trimStartInput").value = String(Number(t.toFixed(2)));
+      syncTrimFromInputs();
+    });
+    $("useEndBtn").addEventListener("click", () => {
+      const t = videoEl.currentTime || 0;
+      $("trimEndInput").value = String(Number(t.toFixed(2)));
+      syncTrimFromInputs();
+    });
+    $("trimResetBtn").addEventListener("click", () => {
+      const max = parseFloat($("trimEndRange").max) || 0;
+      $("trimStartInput").value = "0";
+      $("trimEndInput").value = String(Number(max.toFixed(2)));
+      syncTrimFromInputs();
+    });
+
+    // Convert & Save
+    $("convertBtn").addEventListener("click", handleConvert);
+    $("outputNameInput").addEventListener("input", () => {
+      state.customNameDirty = true;
+    });
+    $("saveFolderSelect").addEventListener("change", () => {
+      $("saveFolderSelect").dataset.userPicked = "1";
+    });
+    $("saveAsBtn").addEventListener("click", handleSaveAs);
+    $("saveLibraryBtn").addEventListener("click", handleSaveToLibrary);
+    $("copyOutputBtn").addEventListener("click", handleCopyOutput);
+    $("quickSaveBtn").addEventListener("click", handleQuickSave);
+
+    // Toast action button
+    $("toastActionBtn").addEventListener("click", () => {
+      if (state.toastActionFn) state.toastActionFn();
+      $("toast").classList.add("hidden");
+    });
+
+    // Library controls
+    $("railAllBtn").addEventListener("click", () => {
+      state.libFolder = "__all__";
+      loadLibrary();
+    });
+    $("railUnsortedBtn").addEventListener("click", () => {
+      state.libFolder = "";
+      loadLibrary();
+    });
+    $("railUnsortedBtn").addEventListener("dragover", (e) => {
+      if (!state.draggingItemPath) return;
+      e.preventDefault();
+      $("railUnsortedBtn").classList.add("drop-target");
+    });
+    $("railUnsortedBtn").addEventListener("dragleave", () => {
+      $("railUnsortedBtn").classList.remove("drop-target");
+    });
+    $("railUnsortedBtn").addEventListener("drop", async (e) => {
+      $("railUnsortedBtn").classList.remove("drop-target");
+      if (!state.draggingItemPath) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const itemPath = state.draggingItemPath;
+      state.draggingItemPath = null;
+      if (state.libSelectMode && state.libSelected.has(itemPath) && state.libSelected.size > 1) {
+        await moveSelectedItems("", false);
+      } else {
+        await moveLibraryItem(itemPath, "");
+      }
+    });
+
+    // Selection mode & bulk action bar
+    $("librarySelectBtn").addEventListener("click", () => setSelectMode(!state.libSelectMode));
+    $("bulkDoneBtn").addEventListener("click", () => setSelectMode(false));
+    $("bulkSelectAllBtn").addEventListener("click", () => {
+      const visibleItems = state.libData?.items || [];
+      if (visibleItems.length && state.libSelected.size === visibleItems.length) {
+        state.libSelected.clear();
+      } else {
+        visibleItems.forEach((it) => state.libSelected.add(it.rel_path));
+      }
+      updateBulkBar();
+      if (state.libData) renderLibrary(state.libData);
+    });
+    $("bulkMoveBtn").addEventListener("click", openMoveModal);
+    $("bulkDeleteBtn").addEventListener("click", deleteSelectedItems);
+
+    // Move modal events
+    $("closeMoveModalBtn").addEventListener("click", closeMoveModal);
+    $("moveModal").addEventListener("click", (e) => {
+      if (e.target === $("moveModal")) closeMoveModal();
+    });
+    $("moveNewFolderForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("moveNewFolderInput").value.trim();
+      if (!name) return;
+      await moveSelectedItems(name, true);
+    });
+    $("newFolderBtn").addEventListener("click", () => {
+      const form = $("newFolderForm");
+      form.classList.toggle("hidden");
+      if (!form.classList.contains("hidden")) {
+        $("newFolderInput").value = "";
+        $("newFolderInput").focus();
+      }
+    });
+    $("newFolderForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("newFolderInput").value.trim();
+      if (!name) return;
+      try {
+        const res = await apiFetch("/api/library/folders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        $("newFolderForm").classList.add("hidden");
+        $("newFolderInput").value = "";
+        if (res.state) {
+          state.app = res.state;
+          syncSettingsUI(res.state);
+        }
+        state.libFolder = res.folder.name;
+        loadLibrary();
+        showToast(`Created folder "${res.folder.name}"`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    $("librarySearchInput").addEventListener("input", (e) => {
+      clearTimeout(state.searchDebounce);
+      state.searchDebounce = setTimeout(() => {
+        state.libSearch = e.target.value;
+        loadLibrary();
+      }, 150);
+    });
+    $("librarySortSelect").addEventListener("change", (e) => {
+      state.libSort = e.target.value;
+      loadLibrary();
+    });
+    $("libraryRefreshBtn").addEventListener("click", loadLibrary);
+    $("openLibraryFolderBtn").addEventListener("click", () => {
+      if (hasBridge()) window.pywebview.api.open_library_folder();
+    });
+
+    // Lightbox events
+    $("closeLightboxBtn").addEventListener("click", closeLightbox);
+    $("lightboxModal").addEventListener("click", (e) => {
+      if (e.target === $("lightboxModal")) closeLightbox();
+    });
+    $("lightboxCheckerBtn").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const active = btn.getAttribute("aria-pressed") === "true";
+      btn.setAttribute("aria-pressed", String(!active));
+      $("lightboxStage").classList.toggle("checker", !active);
+    });
+    $("lightboxRenameBtn").addEventListener("click", async () => {
+      const item = state.lightboxItem;
+      if (!item) return;
+      const newName = $("lightboxRenameInput").value.trim();
+      if (!newName || newName === item.stem) return;
+      try {
+        // Release image handle before renaming on Windows
+        $("lightboxImage").src = "";
+        const res = await apiFetch("/api/library/items/rename", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rel_path: item.rel_path, new_name: newName }),
+        });
+        if (res.state) {
+          state.app = res.state;
+          syncSettingsUI(res.state);
+        }
+        openLightbox(res.item);
+        loadLibrary();
+        showToast("Renamed WebP");
+      } catch (err) {
+        $("lightboxImage").src = `/media/library/${encodeRelPath(item.rel_path)}?t=${Date.now()}`;
+        showToast(err.message);
+      }
+    });
+    $("lightboxRenameInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("lightboxRenameBtn").click();
+      }
+    });
+    $("lightboxMoveSelect").addEventListener("change", async (e) => {
+      const item = state.lightboxItem;
+      if (!item) return;
+      const targetFolder = e.target.value;
+      try {
+        $("lightboxImage").src = "";
+        const res = await apiFetch("/api/library/items/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rel_path: item.rel_path, target_folder: targetFolder }),
+        });
+        if (res.state) {
+          state.app = res.state;
+          syncSettingsUI(res.state);
+        }
+        openLightbox(res.item);
+        loadLibrary();
+        showToast(targetFolder ? `Moved to ${targetFolder}` : "Moved to Unsorted");
+      } catch (err) {
+        $("lightboxImage").src = `/media/library/${encodeRelPath(item.rel_path)}?t=${Date.now()}`;
+        showToast(err.message);
+      }
+    });
+    $("lightboxCopyBtn").addEventListener("click", () => {
+      if (state.lightboxItem) copyLibraryItem(state.lightboxItem.rel_path, $("lightboxCopyBtn"));
+    });
+    $("lightboxTrimBtn").addEventListener("click", () => {
+      if (state.lightboxItem) openTrimModal(state.lightboxItem.rel_path);
+    });
+    $("lightboxEditBtn").addEventListener("click", () => {
+      if (state.lightboxItem) openLibraryItemInConverter(state.lightboxItem.rel_path);
+    });
+
+    // Trim modal events
+    $("closeTrimModalBtn").addEventListener("click", closeTrimModal);
+    $("trimCancelBtn").addEventListener("click", closeTrimModal);
+    $("trimModal").addEventListener("click", (e) => {
+      if (e.target === $("trimModal")) closeTrimModal();
+    });
+    $("trimModalCheckerBtn").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const active = btn.getAttribute("aria-pressed") === "true";
+      btn.setAttribute("aria-pressed", String(!active));
+      $("trimModalStage").classList.toggle("checker", !active);
+    });
+    $("trimModalStartRange").addEventListener("input", (e) => {
+      stopTrimPlayback();
+      let s = parseInt(e.target.value, 10) || 0;
+      if (s > state.trimEnd) s = state.trimEnd;
+      state.trimStart = s;
+      updateTrimModalUI(s);
+    });
+    $("trimModalEndRange").addEventListener("input", (e) => {
+      stopTrimPlayback();
+      let end = parseInt(e.target.value, 10) || 0;
+      if (end < state.trimStart) end = state.trimStart;
+      state.trimEnd = end;
+      updateTrimModalUI(end);
+    });
+    $("trimStartDecBtn").addEventListener("click", () => {
+      stopTrimPlayback();
+      state.trimStart = Math.max(0, state.trimStart - 1);
+      updateTrimModalUI(state.trimStart);
+    });
+    $("trimStartIncBtn").addEventListener("click", () => {
+      stopTrimPlayback();
+      state.trimStart = Math.min(state.trimEnd, state.trimStart + 1);
+      updateTrimModalUI(state.trimStart);
+    });
+    $("trimEndDecBtn").addEventListener("click", () => {
+      stopTrimPlayback();
+      state.trimEnd = Math.max(state.trimStart, state.trimEnd - 1);
+      updateTrimModalUI(state.trimEnd);
+    });
+    $("trimEndIncBtn").addEventListener("click", () => {
+      stopTrimPlayback();
+      const maxIdx = Math.max(0, (state.trimMeta?.frame_count || 1) - 1);
+      state.trimEnd = Math.min(maxIdx, state.trimEnd + 1);
+      updateTrimModalUI(state.trimEnd);
+    });
+    $("trimPlayBtn").addEventListener("click", () => {
+      if (state.trimPlaying) {
+        stopTrimPlayback();
+      } else {
+        state.trimPlaying = true;
+        state.trimPlayIdx = state.trimStart;
+        $("trimPlayBtn").textContent = "Pause";
+        stepTrimPlayback();
+      }
+    });
+    $("trimSaveCopyBtn").addEventListener("click", () => applyTrimModal(false));
+    $("trimReplaceBtn").addEventListener("click", () => applyTrimModal(true));
+    $("lightboxRevealBtn").addEventListener("click", () => {
+      const item = state.lightboxItem;
+      if (!item) return;
+      if (hasBridge()) {
+        window.pywebview.api.reveal_library_item(item.rel_path);
+      } else {
+        const a = document.createElement("a");
+        a.href = `/media/library/${encodeRelPath(item.rel_path)}?download=1`;
+        a.download = item.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    });
+    $("lightboxDeleteBtn").addEventListener("click", () => {
+      if (state.lightboxItem) deleteLibraryItem(state.lightboxItem.rel_path);
+    });
+
+    // Delete folder confirmation modal
+    $("closeDeleteFolderBtn").addEventListener("click", closeDeleteFolderModal);
+    $("deleteFolderCancelBtn").addEventListener("click", closeDeleteFolderModal);
+    $("deleteFolderModal").addEventListener("click", (e) => {
+      if (e.target === $("deleteFolderModal")) closeDeleteFolderModal();
+    });
+    $("deleteFolderKeepBtn").addEventListener("click", () => confirmDeleteFolder(true));
+    $("deleteFolderAllBtn").addEventListener("click", () => confirmDeleteFolder(false));
+
+    // Full-window Drag & Drop (ignore internal Library card drags)
+    window.addEventListener("dragenter", (e) => {
+      if (state.draggingItemPath || !e.dataTransfer?.types?.includes("Files")) return;
+      e.preventDefault();
+      state.dragDepth += 1;
+      $("dragOverlay").classList.remove("hidden");
+    });
+    window.addEventListener("dragover", (e) => {
+      if (state.draggingItemPath || !e.dataTransfer?.types?.includes("Files")) return;
+      e.preventDefault();
+    });
+    window.addEventListener("dragleave", () => {
+      if (state.draggingItemPath) return;
+      state.dragDepth = Math.max(0, state.dragDepth - 1);
+      if (state.dragDepth === 0) {
+        $("dragOverlay").classList.add("hidden");
+      }
+    });
+    window.addEventListener("drop", (e) => {
+      if (state.draggingItemPath || !e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      state.dragDepth = 0;
+      $("dragOverlay").classList.add("hidden");
+      uploadFiles(e.dataTransfer.files, false);
+    });
+
+    // Keyboard shortcuts
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!$("updateModal").classList.contains("hidden")) {
+          closeUpdateModal();
+          return;
+        }
+        if (!$("moveModal").classList.contains("hidden")) {
+          closeMoveModal();
+          return;
+        }
+        if (!$("trimModal").classList.contains("hidden")) {
+          closeTrimModal();
+          return;
+        }
+        if (!$("tutorialModal").classList.contains("hidden")) {
+          closeTutorialModal(true);
+          return;
+        }
+        if (!$("deleteFolderModal").classList.contains("hidden")) {
+          closeDeleteFolderModal();
+          return;
+        }
+        if (!$("lightboxModal").classList.contains("hidden")) {
+          closeLightbox();
+          return;
+        }
+        if (!$("settingsModal").classList.contains("hidden")) {
+          closeSettingsModal();
+          return;
+        }
+        if (!$("newFolderForm").classList.contains("hidden")) {
+          $("newFolderForm").classList.add("hidden");
+          return;
+        }
+        if (state.libSelectMode) {
+          setSelectMode(false);
+          return;
+        }
+        return;
+      }
+      const tag = document.activeElement?.tagName;
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (!typing && !$("lightboxModal").classList.contains("hidden") && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        const items = state.libData?.items || [];
+        const curIdx = items.findIndex((it) => it.rel_path === state.lightboxItem?.rel_path);
+        if (curIdx >= 0 && items.length > 1) {
+          e.preventDefault();
+          const nextIdx = e.key === "ArrowRight"
+            ? (curIdx + 1) % items.length
+            : (curIdx - 1 + items.length) % items.length;
+          openLightbox(items[nextIdx]);
+        }
+        return;
+      }
+      if (!typing && !$("trimModal").classList.contains("hidden") && e.code === "Space") {
+        e.preventDefault();
+        $("trimPlayBtn").click();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        if (state.activeNav === "converter" && state.app?.source) {
+          e.preventDefault();
+          handleConvert();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        if (state.activeNav === "converter" && state.app?.output) {
+          e.preventDefault();
+          handleSaveAs();
+        }
+      }
+    });
+
+    document.addEventListener("paste", (e) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const text = e.clipboardData?.getData("text/plain")?.trim();
+      if (!text || (!/^https?:\/\//i.test(text) && !/\.(com|org|net|io|tv|gg|be|me)\//i.test(text))) return;
+      e.preventDefault();
+      switchNav("converter");
+      if (state.app?.source) {
+        $("headerUrlInput").value = text;
+        $("headerUrlInput").focus();
+      } else {
+        $("heroUrlInput").value = text;
+        $("heroUrlInput").focus();
+      }
+      showToast("URL pasted — press Enter to fetch");
+    });
+
+    window.addEventListener("pywebviewready", () => {
+      if (state.activeNav === "library") {
+        $("openLibraryFolderBtn").classList.remove("hidden");
+      }
+    });
+  }
+
+  async function init() {
+    wireEvents();
+    try {
+      const data = await apiFetch("/api/state");
+      renderApp(data);
+      if (data.settings && !data.settings.has_seen_tutorial && !state.tutorialAutoShown) {
+        state.tutorialAutoShown = true;
+        openTutorialModal();
+      }
+      if (data.github_repo && data.settings?.check_updates_on_startup !== false && !state.updateCheckedSilent) {
+        state.updateCheckedSilent = true;
+        handleCheckUpdates(true, true);
+      }
+    } catch (err) {
+      showToast(`Failed to initialize: ${err.message}`);
+    }
+  }
+
+  init();
+})();

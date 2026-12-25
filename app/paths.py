@@ -1,0 +1,332 @@
+"""Paths, ffmpeg discovery, session workspace, and persistent app settings."""
+
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+_ffmpeg_lock = threading.RLock()
+_cached_ffmpeg: Optional[str] = None
+_cached_ffprobe: Optional[str] = None
+_ffprobe_checked = False
+_cached_libwebp: Optional[tuple[bool, str]] = None
+
+
+def _subprocess_kwargs() -> dict:
+    """Suppress console windows on Windows when invoking helper binaries."""
+    kwargs: dict = {}
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            kwargs["creationflags"] = creationflags
+    return kwargs
+
+
+def get_ffmpeg_path() -> str:
+    """Return path to an ffmpeg executable (system PATH first, then imageio-ffmpeg)."""
+    global _cached_ffmpeg
+    with _ffmpeg_lock:
+        if _cached_ffmpeg and os.path.isfile(_cached_ffmpeg):
+            return _cached_ffmpeg
+        system_ffmpeg = shutil.which("ffmpeg")
+        if system_ffmpeg:
+            _cached_ffmpeg = system_ffmpeg
+            return _cached_ffmpeg
+        try:
+            import imageio_ffmpeg
+
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+            if exe and os.path.isfile(exe):
+                _cached_ffmpeg = exe
+                return _cached_ffmpeg
+        except Exception as exc:
+            raise RuntimeError(
+                "ffmpeg was not found on PATH and imageio-ffmpeg failed to provide it."
+            ) from exc
+        raise RuntimeError("No usable ffmpeg executable found.")
+
+
+def get_ffprobe_path() -> Optional[str]:
+    """Return path to ffprobe if installed on PATH, otherwise None."""
+    global _cached_ffprobe, _ffprobe_checked
+    with _ffmpeg_lock:
+        if not _ffprobe_checked:
+            _cached_ffprobe = shutil.which("ffprobe")
+            _ffprobe_checked = True
+        return _cached_ffprobe
+
+
+def ffmpeg_supports_libwebp() -> tuple[bool, str]:
+    """Detect whether ffmpeg supports libwebp_anim (preferred) or libwebp."""
+    global _cached_libwebp
+    with _ffmpeg_lock:
+        if _cached_libwebp is not None:
+            return _cached_libwebp
+        try:
+            ffmpeg = get_ffmpeg_path()
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                **_subprocess_kwargs(),
+            )
+            out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if "libwebp_anim" in out:
+                _cached_libwebp = (True, "libwebp_anim")
+            elif "libwebp" in out:
+                _cached_libwebp = (True, "libwebp")
+            else:
+                _cached_libwebp = (False, "")
+        except Exception:
+            _cached_libwebp = (False, "")
+        return _cached_libwebp
+
+
+def default_save_dir() -> str:
+    """Return the user's Downloads folder if it exists, else home directory."""
+    downloads = Path.home() / "Downloads"
+    if downloads.is_dir():
+        return str(downloads)
+    return str(Path.home())
+
+
+def default_library_dir() -> str:
+    """Return default Library root folder (~/Pictures/EzWEBP)."""
+    pictures = Path.home() / "Pictures"
+    if pictures.is_dir():
+        return str(pictures / "EzWEBP")
+    return str(Path.home() / "EzWEBP")
+
+
+def get_settings_path() -> Path:
+    """Return path to settings.json in %APPDATA%\\EzWEBP (or fallback)."""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "EzWEBP" / "settings.json"
+    return Path.home() / ".ezwebp" / "settings.json"
+
+
+def get_webview_storage_dir() -> str:
+    """Return persistent WebView2 user data directory under %LOCALAPPDATA%\\EzWEBP\\WebView2."""
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "EzWEBP" / "WebView2"
+    base.mkdir(parents=True, exist_ok=True)
+    return str(base)
+
+
+def _get_legacy_settings_path() -> Path:
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "WebPStudio" / "settings.json"
+    return Path.home() / ".webp_studio" / "settings.json"
+
+
+VALID_THEMES = ("light", "dark")
+VALID_COOKIES_BROWSERS = ("", "chrome", "edge", "firefox", "brave")
+VALID_SAVE_TARGETS = ("library", "custom")
+VALID_FILENAME_MODES = ("original", "timestamp", "prefix")
+
+
+def format_default_stem(source_stem: str, settings: "AppSettings") -> str:
+    """Apply configured default filename pattern to a source stem."""
+    base = (source_stem or "ezwebp").strip()
+    mode = settings.filename_mode
+    if mode == "timestamp":
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return f"{base}_{stamp}"
+    if mode == "prefix":
+        prefix = (settings.filename_prefix or "ezwebp").strip() or "ezwebp"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return f"{prefix}_{stamp}"
+    return base
+
+
+@dataclass
+class AppSettings:
+    """Lightweight persisted user preferences."""
+
+    theme: str = "dark"
+    cookies_browser: str = ""
+    save_dir: str = field(default_factory=default_save_dir)
+    library_dir: str = field(default_factory=default_library_dir)
+    default_save_target: str = "library"  # "library" | "custom"
+    default_library_folder: str = ""  # "" = Unsorted root
+    auto_save_on_convert: bool = False
+    filename_mode: str = "original"  # "original" | "timestamp" | "prefix"
+    filename_prefix: str = "ezwebp"
+    has_seen_tutorial: bool = False
+    check_updates_on_startup: bool = True
+    skipped_update_version: str = ""
+    _config_path: Optional[Path] = field(default=None, repr=False, compare=False)
+
+    @classmethod
+    def load(cls, path: Optional[Path] = None) -> "AppSettings":
+        cfg_path = path or get_settings_path()
+        settings = cls(_config_path=cfg_path)
+        read_path = cfg_path
+        migrated_legacy = False
+        if not read_path.is_file() and path is None:
+            legacy = _get_legacy_settings_path()
+            if legacy.is_file():
+                read_path = legacy
+                migrated_legacy = True
+        try:
+            if read_path.is_file():
+                data = json.loads(read_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if migrated_legacy and str(data.get("theme", "")).lower().strip() == "light":
+                        data = {**data, "theme": "dark"}
+                    settings._apply_dict(data)
+        except Exception:
+            pass
+        return settings
+
+    def _apply_dict(self, patch: dict) -> None:
+        if "theme" in patch:
+            theme = str(patch["theme"]).lower().strip()
+            if theme in VALID_THEMES:
+                self.theme = theme
+        if "cookies_browser" in patch:
+            browser = str(patch["cookies_browser"]).lower().strip()
+            if browser in VALID_COOKIES_BROWSERS:
+                self.cookies_browser = browser
+        if "save_dir" in patch:
+            save_dir = str(patch["save_dir"]).strip()
+            if save_dir and os.path.isdir(save_dir):
+                self.save_dir = save_dir
+        if "library_dir" in patch:
+            lib_dir = str(patch["library_dir"]).strip()
+            if lib_dir:
+                try:
+                    Path(lib_dir).mkdir(parents=True, exist_ok=True)
+                    self.library_dir = lib_dir
+                except Exception:
+                    pass
+        if "default_save_target" in patch:
+            target = str(patch["default_save_target"]).lower().strip()
+            if target in VALID_SAVE_TARGETS:
+                self.default_save_target = target
+        if "default_library_folder" in patch:
+            folder = str(patch["default_library_folder"] or "").strip()
+            if folder in (".", "..") or "/" in folder or "\\" in folder:
+                folder = ""
+            self.default_library_folder = folder
+        if "auto_save_on_convert" in patch:
+            self.auto_save_on_convert = bool(patch["auto_save_on_convert"])
+        if "filename_mode" in patch:
+            mode = str(patch["filename_mode"]).lower().strip()
+            if mode in VALID_FILENAME_MODES:
+                self.filename_mode = mode
+        if "filename_prefix" in patch:
+            prefix = "".join(
+                ch if ch not in '<>:"/\\|?*' else "_"
+                for ch in str(patch["filename_prefix"] or "").strip()
+            ).strip(" .")
+            self.filename_prefix = prefix[:40] or "ezwebp"
+        if "has_seen_tutorial" in patch:
+            self.has_seen_tutorial = bool(patch["has_seen_tutorial"])
+        if "check_updates_on_startup" in patch:
+            self.check_updates_on_startup = bool(patch["check_updates_on_startup"])
+        if "skipped_update_version" in patch:
+            self.skipped_update_version = str(patch["skipped_update_version"] or "").strip()[:32]
+
+    def update(self, patch: dict) -> None:
+        self._apply_dict(patch)
+        self.save()
+
+    def save(self, path: Optional[Path] = None) -> None:
+        cfg_path = path or self._config_path or get_settings_path()
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data.pop("_config_path", None)
+        return data
+
+
+def get_ui_dir() -> Path:
+    """Return path to the bundled UI assets directory (supports PyInstaller frozen builds)."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(getattr(sys, "_MEIPASS")) / "app" / "ui"
+    return Path(__file__).resolve().parent / "ui"
+
+
+def make_unique_save_path(directory: str, base_name: str, ext: str = ".webp") -> str:
+    """Return a non-colliding file path in `directory`."""
+    safe_base = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in base_name).strip(" .")
+    if len(safe_base) > 80:
+        safe_base = safe_base[:80].rstrip(" ._")
+    if not safe_base:
+        safe_base = "webp_output"
+    if not ext.startswith("."):
+        ext = f".{ext}"
+    candidate = Path(directory) / f"{safe_base}{ext}"
+    if not candidate.exists():
+        return str(candidate)
+    for i in range(1, 10000):
+        numbered = Path(directory) / f"{safe_base}_{i}{ext}"
+        if not numbered.exists():
+            return str(numbered)
+    return str(Path(directory) / f"{safe_base}_{uuid.uuid4().hex[:8]}{ext}")
+
+
+class SessionWorkspace:
+    """Manages a per-session temporary directory with automatic cleanup."""
+
+    def __init__(self, register_atexit: bool = True) -> None:
+        token = f"webp_studio_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        self.root = Path(tempfile.gettempdir()) / token
+        self.downloads_dir = self.root / "downloads"
+        self.uploads_dir = self.root / "uploads"
+        self.outputs_dir = self.root / "outputs"
+        self.frames_dir = self.root / "frames"
+        for sub in (self.downloads_dir, self.uploads_dir, self.outputs_dir, self.frames_dir):
+            sub.mkdir(parents=True, exist_ok=True)
+        self._cleaned = False
+        if register_atexit:
+            atexit.register(self.cleanup)
+
+    def new_output_path(self, prefix: str = "output") -> str:
+        self.outputs_dir.mkdir(parents=True, exist_ok=True)
+        return str(self.outputs_dir / f"{prefix}_{uuid.uuid4().hex[:10]}.webp")
+
+    def new_frame_dir(self, prefix: str = "frames") -> str:
+        frame_dir = self.frames_dir / f"{prefix}_{uuid.uuid4().hex[:10]}"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        return str(frame_dir)
+
+    def new_download_subdir(self) -> str:
+        sub = self.downloads_dir / f"dl_{uuid.uuid4().hex[:8]}"
+        sub.mkdir(parents=True, exist_ok=True)
+        return str(sub)
+
+    def safe_upload_path(self, filename: str) -> str:
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(filename).stem or "upload"
+        ext = Path(filename).suffix.lower()
+        safe_stem = "".join(ch if ch.isalnum() or ch in "-_ " else "_" for ch in stem).strip() or "upload"
+        return str(self.uploads_dir / f"{safe_stem}_{uuid.uuid4().hex[:8]}{ext}")
+
+    def cleanup(self) -> None:
+        if self._cleaned:
+            return
+        self._cleaned = True
+        try:
+            shutil.rmtree(self.root, ignore_errors=True)
+        except Exception:
+            pass
