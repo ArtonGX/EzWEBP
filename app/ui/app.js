@@ -57,6 +57,9 @@
     // Tutorial state
     tutorialStep: 0,
     tutorialAutoShown: false,
+    tourSteps: [],
+    tourReturnNav: null,
+    tourRepositionTimer: null,
 
     // Updater state
     updateInfo: null,
@@ -2233,28 +2236,229 @@
     }
   }
 
-  // ---------------- First-Startup Tutorial ----------------
+  // ---------------- Interactive Spotlight Guided Tour ----------------
+
+  function buildTourSteps() {
+    if (state.app?.source) {
+      return [
+        {
+          nav: "converter",
+          target: "#headerUrlForm",
+          title: "Fetch a new link anytime",
+          copy: "Paste any X / Twitter, video, or GIF link right here to load a new clip without leaving the editor.",
+          tip: "Tip: Press Ctrl+V anywhere in the app to paste a link.",
+        },
+        {
+          nav: "converter",
+          target: "#cropBtn",
+          title: "Visual Crop & inline Trim",
+          copy: "Click Crop to drag a rule-of-thirds frame with aspect-ratio presets, and use the Trim slider right below the preview for videos, GIFs, and animated WebPs.",
+          tip: "",
+        },
+        {
+          nav: "converter",
+          target: "#scaleRange",
+          scroll: true,
+          title: "Sticky Resize & Optimize",
+          copy: "Drag the Resize slider — it magnetically snaps to 25%, 50%, and 75% (hold Shift for free drag). Pair with presets or Target file size to hit an exact cap.",
+          tip: "",
+        },
+        {
+          nav: "converter",
+          target: "#moreOptionsDetails",
+          scroll: true,
+          title: "Boomerang loop & GIF export",
+          copy: "Expand More options for Boomerang (ping-pong) loop, playback speed, reverse, and switching output format between WebP and GIF.",
+          tip: "",
+        },
+        {
+          nav: "library",
+          target: "#newFolderBtn",
+          title: "Your built-in Library",
+          copy: "We switched to Library! Hover animated cards to play, organize into folders, click Trim for frame-by-frame cutting, or click Edit to Open in Editor and Save Changes in place.",
+          tip: "",
+        },
+        {
+          nav: "library",
+          target: "#settingsBtn",
+          title: "Settings & 1-click updates",
+          copy: "Customize auto-save, hover-to-play, browser cookies for login-gated X posts, theme, and automatic GitHub updates.",
+          tip: "Click ? anytime in the top bar to replay this tour.",
+        },
+      ];
+    }
+
+    return [
+      {
+        nav: "converter",
+        target: "#heroUrlForm",
+        title: "Paste a link & fetch",
+        copy: "Drop in any X / Twitter, Reddit, YouTube, TikTok, Giphy, Tenor, or direct media URL and click Fetch.",
+        tip: "Tip: Press Ctrl+V anywhere in the app to paste a link.",
+      },
+      {
+        nav: "converter",
+        target: "#landingDropzone",
+        title: "Or drop local files",
+        copy: "Drag and drop videos, GIFs, WebPs, or multiple PNG/JPG images to build an animated sequence.",
+        tip: "",
+      },
+      {
+        nav: "converter",
+        target: "#openBtn",
+        title: "Open files from anywhere",
+        copy: "Click Open anytime to pick files from your PC. Once a clip loads, you unlock Crop, inline Trim, sticky Resize snapping, Boomerang loop, and GIF export.",
+        tip: "",
+      },
+      {
+        nav: "library",
+        target: "#newFolderBtn",
+        title: "Organize in your Library",
+        copy: "We switched to Library! Create real folders, hover animated cards to preview them, click Copy for your clipboard, or click Edit to Open in Editor and Save Changes in place.",
+        tip: "",
+      },
+      {
+        nav: "library",
+        target: "#librarySelectBtn",
+        title: "Bulk select & move",
+        copy: "Click Select to pick multiple items and move them into a folder (or create a new one) all at once — or drag cards onto folders on the left.",
+        tip: "",
+      },
+      {
+        nav: "library",
+        target: "#settingsBtn",
+        title: "Settings & 1-click updates",
+        copy: "Set your default save folder, auto-save, hover-to-play, browser cookies for login-gated X posts, and automatic GitHub updates.",
+        tip: "Click ? anytime to replay this tour (try it with a clip open for an editor walkthrough!).",
+      },
+    ];
+  }
+
+  function positionTourStep() {
+    if ($("tutorialModal").classList.contains("hidden")) return;
+    const step = state.tourSteps[state.tutorialStep];
+    const spotlight = $("tourSpotlight");
+    const card = $("tourCard");
+    if (!step) return;
+
+    const el = step.target ? document.querySelector(step.target) : null;
+    if (el && step.scroll) {
+      try { el.scrollIntoView({ block: "center", behavior: "instant" }); } catch (_) {}
+    }
+
+    const rect = el ? el.getBoundingClientRect() : null;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const cardW = card.offsetWidth || 350;
+    const cardH = card.offsetHeight || 190;
+    const margin = 12;
+    const gap = 14;
+
+    if (!rect || rect.width < 2 || rect.height < 2) {
+      spotlight.classList.add("hidden");
+      card.style.left = `${Math.max(margin, (vw - cardW) / 2)}px`;
+      card.style.top = `${Math.max(margin, (vh - cardH) / 2)}px`;
+      return;
+    }
+
+    const pad = 6;
+    const sLeft = Math.max(4, rect.left - pad);
+    const sTop = Math.max(4, rect.top - pad);
+    const sRight = Math.min(vw - 4, rect.right + pad);
+    const sBottom = Math.min(vh - 4, rect.bottom + pad);
+    const sW = Math.max(24, sRight - sLeft);
+    const sH = Math.max(24, sBottom - sTop);
+
+    spotlight.style.left = `${sLeft}px`;
+    spotlight.style.top = `${sTop}px`;
+    spotlight.style.width = `${sW}px`;
+    spotlight.style.height = `${sH}px`;
+    spotlight.classList.remove("hidden");
+
+    // Pick best non-overlapping placement: below -> above -> left -> right -> clamped center
+    let left = sLeft;
+    let top = sBottom + gap;
+
+    if (sBottom + gap + cardH <= vh - margin) {
+      top = sBottom + gap;
+      left = sLeft + (sW - cardW) / 2;
+    } else if (sTop - gap - cardH >= margin) {
+      top = sTop - gap - cardH;
+      left = sLeft + (sW - cardW) / 2;
+    } else if (sLeft - gap - cardW >= margin) {
+      left = sLeft - gap - cardW;
+      top = sTop + (sH - cardH) / 2;
+    } else if (sRight + gap + cardW <= vw - margin) {
+      left = sRight + gap;
+      top = sTop + (sH - cardH) / 2;
+    } else {
+      left = (vw - cardW) / 2;
+      top = vh - cardH - margin;
+    }
+
+    left = Math.max(margin, Math.min(vw - cardW - margin, left));
+    top = Math.max(margin, Math.min(vh - cardH - margin, top));
+    card.style.left = `${left}px`;
+    card.style.top = `${top}px`;
+  }
 
   function renderTutorialStep() {
-    const step = state.tutorialStep;
-    document.querySelectorAll(".tutorial-step").forEach((el) => {
-      el.classList.toggle("hidden", Number(el.dataset.step) !== step);
+    const steps = state.tourSteps;
+    if (!steps.length) return;
+    const idx = Math.max(0, Math.min(steps.length - 1, state.tutorialStep));
+    state.tutorialStep = idx;
+    const step = steps[idx];
+
+    const switched = Boolean(step.nav && state.activeNav !== step.nav);
+    if (switched) {
+      switchNav(step.nav);
+    }
+
+    $("tourStepBadge").textContent = `Step ${idx + 1} of ${steps.length}`;
+    $("tutorialTitle").textContent = step.title;
+    $("tourCopy").textContent = step.copy;
+    const tipEl = $("tourTip");
+    if (step.tip) {
+      tipEl.textContent = step.tip;
+      tipEl.classList.remove("hidden");
+    } else {
+      tipEl.classList.add("hidden");
+    }
+
+    const dotsWrap = $("tutorialDots");
+    dotsWrap.innerHTML = "";
+    steps.forEach((_, i) => {
+      const dot = document.createElement("span");
+      dot.className = `tut-dot${i === idx ? " active" : ""}`;
+      dotsWrap.appendChild(dot);
     });
-    document.querySelectorAll("#tutorialDots .tut-dot").forEach((dot, idx) => {
-      dot.classList.toggle("active", idx === step);
-    });
-    $("tutorialBackBtn").classList.toggle("hidden", step === 0);
-    $("tutorialNextBtn").textContent = step >= 3 ? "Get Started" : "Next";
+
+    $("tutorialBackBtn").classList.toggle("hidden", idx === 0);
+    $("tutorialNextBtn").textContent = idx >= steps.length - 1 ? "Done" : "Next";
+
+    clearTimeout(state.tourRepositionTimer);
+    requestAnimationFrame(() => positionTourStep());
+    if (switched) {
+      state.tourRepositionTimer = setTimeout(() => positionTourStep(), 90);
+    }
   }
 
   function openTutorialModal() {
+    state.tourReturnNav = state.activeNav;
+    state.tourSteps = buildTourSteps();
     state.tutorialStep = 0;
-    renderTutorialStep();
     $("tutorialModal").classList.remove("hidden");
+    renderTutorialStep();
   }
 
   async function closeTutorialModal(persist = true) {
+    clearTimeout(state.tourRepositionTimer);
     $("tutorialModal").classList.add("hidden");
+    $("tourSpotlight").classList.add("hidden");
+    if (state.tourReturnNav && state.activeNav !== state.tourReturnNav) {
+      switchNav(state.tourReturnNav);
+    }
+    state.tourReturnNav = null;
     if (persist && state.app?.settings && !state.app.settings.has_seen_tutorial) {
       await patchSettings({ has_seen_tutorial: true });
     }
@@ -2543,9 +2747,7 @@
     // Settings modal & Help tutorial
     $("helpBtn").addEventListener("click", openTutorialModal);
     $("tutorialSkipBtn").addEventListener("click", () => closeTutorialModal(true));
-    $("tutorialModal").addEventListener("click", (e) => {
-      if (e.target === $("tutorialModal")) closeTutorialModal(true);
-    });
+    $("tourBackdrop").addEventListener("click", () => closeTutorialModal(true));
     $("tutorialBackBtn").addEventListener("click", () => {
       if (state.tutorialStep > 0) {
         state.tutorialStep -= 1;
@@ -2553,7 +2755,7 @@
       }
     });
     $("tutorialNextBtn").addEventListener("click", () => {
-      if (state.tutorialStep >= 3) {
+      if (state.tutorialStep >= state.tourSteps.length - 1) {
         closeTutorialModal(true);
       } else {
         state.tutorialStep += 1;
@@ -2832,6 +3034,7 @@
 
     window.addEventListener("resize", () => {
       if (state.cropMode) syncCropOverlayBounds();
+      if (!$("tutorialModal").classList.contains("hidden")) positionTourStep();
     });
     $("previewVideo").addEventListener("loadedmetadata", () => {
       if (state.cropMode) syncCropOverlayBounds();
@@ -3489,6 +3692,18 @@
       }
       const tag = document.activeElement?.tagName;
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (!typing && !$("tutorialModal").classList.contains("hidden")) {
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          $("tutorialNextBtn").click();
+          return;
+        }
+        if (e.key === "ArrowLeft" && state.tutorialStep > 0) {
+          e.preventDefault();
+          $("tutorialBackBtn").click();
+          return;
+        }
+      }
       if (!typing && !$("lightboxModal").classList.contains("hidden") && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         const items = state.libData?.items || [];
         const curIdx = items.findIndex((it) => it.rel_path === state.lightboxItem?.rel_path);
