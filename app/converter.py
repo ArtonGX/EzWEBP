@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import io
 import os
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -362,12 +365,110 @@ def _quality_to_gif_colors(quality: int) -> int:
     return 32
 
 
+def _write_u24le(value: int) -> bytes:
+    return bytes((value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF))
+
+
+def _write_riff_chunk(fourcc: bytes, payload: bytes) -> bytes:
+    pad = b"\x00" if (len(payload) & 1) else b""
+    return fourcc + struct.pack("<I", len(payload)) + payload + pad
+
+
+def _extract_webp_frame_chunks(blob: bytes) -> tuple[Optional[bytes], bytes, bytes, bool]:
+    """Return (alph_payload_or_None, bitstream_fourcc, bitstream_payload, has_alpha)."""
+    if len(blob) < 12 or blob[:4] != b"RIFF" or blob[8:12] != b"WEBP":
+        raise ValueError("Invalid single-frame WebP blob")
+    alph: Optional[bytes] = None
+    bs_cc: Optional[bytes] = None
+    bs_data: Optional[bytes] = None
+    vp8x_alpha = False
+    off = 12
+    n = len(blob)
+    while off + 8 <= n:
+        fourcc = blob[off:off + 4]
+        sz = struct.unpack_from("<I", blob, off + 4)[0]
+        start = off + 8
+        end = min(n, start + sz)
+        if fourcc == b"VP8X" and (end - start) >= 1:
+            vp8x_alpha = bool(blob[start] & 0x10)
+        elif fourcc == b"ALPH":
+            alph = blob[start:end]
+        elif fourcc in (b"VP8 ", b"VP8L"):
+            bs_cc = fourcc
+            bs_data = blob[start:end]
+        off = start + sz + (sz & 1)
+    if bs_cc is None or bs_data is None:
+        raise ValueError("WebP blob missing VP8/VP8L bitstream")
+    vp8l_alpha = bs_cc == b"VP8L" and len(bs_data) >= 5 and bool(bs_data[4] & 0x10)
+    return alph, bs_cc, bs_data, bool(alph is not None or vp8x_alpha or vp8l_alpha)
+
+
+def _mux_animated_webp(
+    canvas_w: int,
+    canvas_h: int,
+    encoded_frames: list[bytes],
+    durations: list[int],
+    loop: int,
+) -> bytes:
+    """Mux independent single-frame WebP blobs into a valid animated RIFF WebP."""
+    parsed = [_extract_webp_frame_chunks(b) for b in encoded_frames]
+    any_alpha = any(p[3] for p in parsed)
+
+    body = bytearray()
+    vp8x_flags = 0x02 | (0x10 if any_alpha else 0x00)
+    vp8x_payload = bytes([vp8x_flags, 0, 0, 0]) + _write_u24le(canvas_w - 1) + _write_u24le(canvas_h - 1)
+    body.extend(_write_riff_chunk(b"VP8X", vp8x_payload))
+
+    anim_payload = b"\x00\x00\x00\x00" + struct.pack("<H", max(0, min(65535, int(loop))))
+    body.extend(_write_riff_chunk(b"ANIM", anim_payload))
+
+    for (alph, bs_cc, bs_data, _), dur in zip(parsed, durations):
+        header = (
+            _write_u24le(0)
+            + _write_u24le(0)
+            + _write_u24le(canvas_w - 1)
+            + _write_u24le(canvas_h - 1)
+            + _write_u24le(max(10, int(round(dur))))
+            + bytes([0x03])  # dispose-to-background + do-not-blend (no ghosting)
+        )
+        anmf_payload = bytearray(header)
+        if alph is not None:
+            anmf_payload.extend(_write_riff_chunk(b"ALPH", alph))
+        anmf_payload.extend(_write_riff_chunk(bs_cc, bs_data))
+        body.extend(_write_riff_chunk(b"ANMF", bytes(anmf_payload)))
+
+    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + bytes(body)
+
+
+def _parallel_workers() -> int:
+    return max(2, min(os.cpu_count() or 4, 8))
+
+
+def _ffmpeg_input_cmd(
+    source: MediaInfo,
+    start: Optional[float],
+    trim_dur: Optional[float],
+    use_hwaccel: bool,
+) -> list[str]:
+    ffmpeg = get_ffmpeg_path()
+    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "0"]
+    if use_hwaccel:
+        cmd.extend(["-hwaccel", "auto"])
+    if start is not None:
+        cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend(["-i", source.path])
+    if trim_dur is not None:
+        cmd.extend(["-t", f"{trim_dur:.3f}"])
+    return cmd
+
+
 def _save_pillow_gif(
     frames: list[Image.Image],
     durations: list[int],
     output_path: str,
     quality: int,
     loop: int,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     if not frames:
         raise ValueError("No frames to encode.")
@@ -375,40 +476,56 @@ def _save_pillow_gif(
     os.makedirs(Path(output_path).parent, exist_ok=True)
     max_colors = _quality_to_gif_colors(int(quality))
     dither = Image.Dither.FLOYDSTEINBERG if int(quality) >= 40 else Image.Dither.NONE
-    has_transparency = False
-    p_frames: list[Image.Image] = []
 
-    try:
-        for frame in frames:
-            rgba = frame.convert("RGBA") if frame.mode != "RGBA" else frame
-            alpha = rgba.getchannel("A")
-            min_alpha = alpha.getextrema()[0]
-            if min_alpha < 128:
-                has_transparency = True
-                rgb = rgba.convert("RGB")
-                q_img = rgb.quantize(
-                    colors=max(2, min(max_colors - 1, 255)),
-                    method=Image.Quantize.MEDIANCUT,
-                    dither=dither,
-                )
-                rgb.close()
-                mask = alpha.point(lambda a: 255 if a < 128 else 0)
-                q_img.paste(255, mask)
-                mask.close()
-                q_img.info["transparency"] = 255
-                p_frames.append(q_img)
-            else:
-                rgb = rgba.convert("RGB")
-                q_img = rgb.quantize(
-                    colors=max_colors,
-                    method=Image.Quantize.MEDIANCUT,
-                    dither=dither,
-                )
-                rgb.close()
-                p_frames.append(q_img)
+    def _quantize_one(frame: Image.Image) -> tuple[Image.Image, bool]:
+        _check_cancel(cancel_event)
+        rgba = frame.convert("RGBA") if frame.mode != "RGBA" else frame
+        alpha = rgba.getchannel("A")
+        min_alpha = alpha.getextrema()[0]
+        if min_alpha < 128:
+            rgb = rgba.convert("RGB")
+            q_img = rgb.quantize(
+                colors=max(2, min(max_colors - 1, 255)),
+                method=Image.Quantize.MEDIANCUT,
+                dither=dither,
+            )
+            rgb.close()
+            mask = alpha.point(lambda a: 255 if a < 128 else 0)
+            q_img.paste(255, mask)
+            mask.close()
+            q_img.info["transparency"] = 255
             if rgba is not frame:
                 rgba.close()
+            return q_img, True
+        rgb = rgba.convert("RGB")
+        q_img = rgb.quantize(
+            colors=max_colors,
+            method=Image.Quantize.MEDIANCUT,
+            dither=dither,
+        )
+        rgb.close()
+        if rgba is not frame:
+            rgba.close()
+        return q_img, False
 
+    has_transparency = False
+    p_frames: list[Image.Image] = []
+    try:
+        if len(frames) >= 4:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=_parallel_workers()) as pool:
+                results = list(pool.map(_quantize_one, frames))
+            for q_img, trans in results:
+                p_frames.append(q_img)
+                if trans:
+                    has_transparency = True
+        else:
+            for frame in frames:
+                q_img, trans = _quantize_one(frame)
+                p_frames.append(q_img)
+                if trans:
+                    has_transparency = True
+
+        _check_cancel(cancel_event)
         if len(p_frames) == 1:
             save_kwargs = {"format": "GIF", "optimize": True}
             if has_transparency:
@@ -443,6 +560,7 @@ def _save_pillow_webp(
     effort: int,
     lossless: bool,
     loop: int,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     if not frames:
         raise ValueError("No frames to encode.")
@@ -459,6 +577,35 @@ def _save_pillow_webp(
         return
 
     safe_durations = [max(10, int(round(d))) for d in durations]
+
+    # Multi-core parallel single-frame WebP encode + pure-Python RIFF muxing.
+    # Pillow's C libwebp encoder releases the GIL, giving ~4x-8x speedups on multi-core CPUs.
+    if len(frames) >= 4 and int(effort) < 6:
+        canvas_w, canvas_h = frames[0].size
+
+        def _encode_one(frame: Image.Image) -> bytes:
+            _check_cancel(cancel_event)
+            img = frame if frame.size == (canvas_w, canvas_h) else frame.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(
+                buf,
+                format="WEBP",
+                quality=int(quality),
+                method=int(effort),
+                lossless=bool(lossless),
+            )
+            if img is not frame:
+                img.close()
+            return buf.getvalue()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_parallel_workers()) as pool:
+            encoded_blobs = list(pool.map(_encode_one, frames))
+        _check_cancel(cancel_event)
+        muxed = _mux_animated_webp(canvas_w, canvas_h, encoded_blobs, safe_durations, int(loop))
+        with open(output_path, "wb") as fh:
+            fh.write(muxed)
+        return
+
     save_kwargs = {
         "format": "WEBP",
         "save_all": True,
@@ -504,16 +651,9 @@ def _encode_video_ffmpeg(
     encoder: str,
     cancel_event: Optional[threading.Event] = None,
 ) -> None:
-    ffmpeg = get_ffmpeg_path()
     start, trim_dur = _trim_args(source, opts)
 
-    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
-    if start is not None:
-        cmd.extend(["-ss", f"{start:.3f}"])
-    cmd.extend(["-i", source.path])
-    if trim_dur is not None:
-        cmd.extend(["-t", f"{trim_dur:.3f}"])
-
+    tail: list[str] = []
     crop_box = normalize_crop(
         source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
     )
@@ -552,11 +692,11 @@ def _encode_video_ffmpeg(
                 "[rev]reverse,trim=start_frame=1,setpts=PTS-STARTPTS[revt];"
                 "[fwd][revt]concat=n=2:v=1:a=0[out]"
             )
-        cmd.extend(["-filter_complex", fc, "-map", "[out]"])
+        tail.extend(["-filter_complex", fc, "-map", "[out]"])
     elif filters:
-        cmd.extend(["-vf", ",".join(filters)])
+        tail.extend(["-vf", ",".join(filters)])
 
-    cmd.extend(
+    tail.extend(
         [
             "-an",
             "-vcodec", encoder,
@@ -569,10 +709,14 @@ def _encode_video_ffmpeg(
         ]
     )
 
-    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
-    if rc != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
-        err = (stderr_text or "").strip()
-        raise RuntimeError(f"ffmpeg WebP encoding failed: {err or 'unknown error'}")
+    last_err = ""
+    for use_hw in (True, False):
+        cmd = _ffmpeg_input_cmd(source, start, trim_dur, use_hwaccel=use_hw) + tail
+        rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+        if rc == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+            return
+        last_err = (stderr_text or "").strip()
+    raise RuntimeError(f"ffmpeg WebP encoding failed: {last_err or 'unknown error'}")
 
 
 def _encode_video_gif_ffmpeg(
@@ -584,15 +728,7 @@ def _encode_video_gif_ffmpeg(
     quality: int,
     cancel_event: Optional[threading.Event] = None,
 ) -> None:
-    ffmpeg = get_ffmpeg_path()
     start, trim_dur = _trim_args(source, opts)
-
-    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
-    if start is not None:
-        cmd.extend(["-ss", f"{start:.3f}"])
-    cmd.extend(["-i", source.path])
-    if trim_dur is not None:
-        cmd.extend(["-t", f"{trim_dur:.3f}"])
 
     crop_box = normalize_crop(
         source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
@@ -637,12 +773,15 @@ def _encode_video_gif_ffmpeg(
             f"[s1][p]paletteuse=dither={dither}[out]"
         )
 
-    cmd.extend(["-filter_complex", fc, "-map", "[out]", "-an", "-loop", str(int(opts.loop)), output_path])
-
-    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
-    if rc != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
-        err = (stderr_text or "").strip()
-        raise RuntimeError(f"ffmpeg GIF encoding failed: {err or 'unknown error'}")
+    tail = ["-filter_complex", fc, "-map", "[out]", "-an", "-loop", str(int(opts.loop)), output_path]
+    last_err = ""
+    for use_hw in (True, False):
+        cmd = _ffmpeg_input_cmd(source, start, trim_dur, use_hwaccel=use_hw) + tail
+        rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+        if rc == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+            return
+        last_err = (stderr_text or "").strip()
+    raise RuntimeError(f"ffmpeg GIF encoding failed: {last_err or 'unknown error'}")
 
 
 def _extract_video_frames(
@@ -653,17 +792,9 @@ def _extract_video_frames(
     target_h: int,
     cancel_event: Optional[threading.Event] = None,
 ) -> tuple[list[str], float]:
-    ffmpeg = get_ffmpeg_path()
     start, trim_dur = _trim_args(source, opts)
     effective_fps = float(opts.fps or source.fps or 15.0)
     effective_fps = max(1.0, min(60.0, effective_fps))
-
-    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
-    if start is not None:
-        cmd.extend(["-ss", f"{start:.3f}"])
-    cmd.extend(["-i", source.path])
-    if trim_dur is not None:
-        cmd.extend(["-t", f"{trim_dur:.3f}"])
 
     crop_box = normalize_crop(
         source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
@@ -685,12 +816,16 @@ def _extract_video_frames(
     if opts.reverse:
         filters.append("reverse")
 
-    cmd.extend(["-vf", ",".join(filters), "-an", os.path.join(frame_dir, "frame_%05d.png")])
-
-    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
-    if rc != 0:
-        err = (stderr_text or "").strip()
-        raise RuntimeError(f"ffmpeg frame extraction failed: {err or 'unknown error'}")
+    tail = ["-vf", ",".join(filters), "-an", os.path.join(frame_dir, "frame_%05d.png")]
+    last_err = ""
+    for use_hw in (True, False):
+        cmd = _ffmpeg_input_cmd(source, start, trim_dur, use_hwaccel=use_hw) + tail
+        rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+        if rc == 0:
+            break
+        last_err = (stderr_text or "").strip()
+    else:
+        raise RuntimeError(f"ffmpeg frame extraction failed: {last_err or 'unknown error'}")
 
     frame_paths = sorted(str(p) for p in Path(frame_dir).glob("frame_*.png"))
     if not frame_paths:
@@ -731,9 +866,9 @@ def _encode_video_via_pillow(
                 frames, durations = _apply_boomerang(frames, durations)
             _check_cancel(cancel_event)
             if opts.output_format == "gif":
-                _save_pillow_gif(frames, durations, output_path, quality, opts.loop)
+                _save_pillow_gif(frames, durations, output_path, quality, opts.loop, cancel_event=cancel_event)
             else:
-                _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
+                _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop, cancel_event=cancel_event)
         finally:
             for im in frames:
                 im.close()
@@ -828,12 +963,12 @@ def _load_animated_pillow_frames(
     if opts.boomerang:
         frames, durations = _apply_boomerang(frames, durations)
 
-    # Crop & Resize
+    # Crop & Resize (parallel across CPU cores when >= 8 frames)
     if progress_cb:
         progress_cb(45.0, f"Cropping & resizing {len(frames)} frames...")
     fit_mode = opts.fit_mode if not opts.keep_aspect else "stretch"
-    resized_frames: list[Image.Image] = []
-    for f in frames:
+
+    def _crop_resize_one(f: Image.Image) -> Image.Image:
         _check_cancel(cancel_event)
         if crop_box:
             cx, cy, cw, ch = crop_box
@@ -843,9 +978,14 @@ def _load_animated_pillow_frames(
         if f.size != (target_w, target_h):
             r = _fit_frame(f, target_w, target_h, fit_mode)
             f.close()
-            resized_frames.append(r)
-        else:
-            resized_frames.append(f)
+            return r
+        return f
+
+    if len(frames) >= 8:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_parallel_workers()) as pool:
+            resized_frames = list(pool.map(_crop_resize_one, frames))
+    else:
+        resized_frames = [_crop_resize_one(f) for f in frames]
 
     if progress_cb:
         fmt_label = "GIF" if opts.output_format == "gif" else "WebP"
@@ -959,9 +1099,9 @@ def _run_single_pass(
             progress_cb(70.0, f"Encoding {'GIF' if fmt == 'gif' else 'WebP'} ({len(frames)} frames)...")
         try:
             if fmt == "gif":
-                _save_pillow_gif(frames, durations, output_path, quality, opts.loop)
+                _save_pillow_gif(frames, durations, output_path, quality, opts.loop, cancel_event=cancel_event)
             else:
-                _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
+                _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop, cancel_event=cancel_event)
         finally:
             for f in frames:
                 f.close()

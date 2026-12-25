@@ -10,11 +10,18 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
@@ -422,31 +429,70 @@ object MediaConverter {
         )
 
         val speed = options.speed.coerceIn(0.25, 4.0)
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val prepared = mutableListOf<DecodedBitmapFrame>()
         try {
-            for (idx in orderedIndices) {
-                coroutineContext.ensureActive()
-                val src = rawFrames[idx]
-                val cropped = if (crop != null) {
-                    Bitmap.createBitmap(
-                        src.bitmap,
-                        crop.x.coerceIn(0, src.bitmap.width - 1),
-                        crop.y.coerceIn(0, src.bitmap.height - 1),
-                        crop.width.coerceIn(1, src.bitmap.width - crop.x.coerceIn(0, src.bitmap.width - 1)),
-                        crop.height.coerceIn(1, src.bitmap.height - crop.y.coerceIn(0, src.bitmap.height - 1)),
-                    )
-                } else {
-                    src.bitmap
+            if (orderedIndices.size >= 4) {
+                val sem = Semaphore(workers)
+                val slots = arrayOfNulls<DecodedBitmapFrame>(orderedIndices.size)
+                coroutineScope {
+                    orderedIndices.mapIndexed { outIdx, srcIdx ->
+                        async(Dispatchers.Default) {
+                            sem.withPermit {
+                                coroutineContext.ensureActive()
+                                val src = rawFrames[srcIdx]
+                                val cropped = if (crop != null) {
+                                    Bitmap.createBitmap(
+                                        src.bitmap,
+                                        crop.x.coerceIn(0, src.bitmap.width - 1),
+                                        crop.y.coerceIn(0, src.bitmap.height - 1),
+                                        crop.width.coerceIn(1, src.bitmap.width - crop.x.coerceIn(0, src.bitmap.width - 1)),
+                                        crop.height.coerceIn(1, src.bitmap.height - crop.y.coerceIn(0, src.bitmap.height - 1)),
+                                    )
+                                } else {
+                                    src.bitmap
+                                }
+                                val scaled = if (cropped.width != targetW || cropped.height != targetH) {
+                                    Bitmap.createScaledBitmap(cropped, targetW, targetH, true).also {
+                                        if (cropped !== src.bitmap) cropped.recycle()
+                                    }
+                                } else {
+                                    cropped
+                                }
+                                val dur = max(20, (src.durationMs / speed).roundToInt())
+                                slots[outIdx] = DecodedBitmapFrame(scaled, dur)
+                            }
+                        }
+                    }.awaitAll()
                 }
-                val scaled = if (cropped.width != targetW || cropped.height != targetH) {
-                    Bitmap.createScaledBitmap(cropped, targetW, targetH, true).also {
-                        if (cropped !== src.bitmap) cropped.recycle()
+                for (slot in slots) {
+                    if (slot != null) prepared += slot
+                }
+            } else {
+                for (idx in orderedIndices) {
+                    coroutineContext.ensureActive()
+                    val src = rawFrames[idx]
+                    val cropped = if (crop != null) {
+                        Bitmap.createBitmap(
+                            src.bitmap,
+                            crop.x.coerceIn(0, src.bitmap.width - 1),
+                            crop.y.coerceIn(0, src.bitmap.height - 1),
+                            crop.width.coerceIn(1, src.bitmap.width - crop.x.coerceIn(0, src.bitmap.width - 1)),
+                            crop.height.coerceIn(1, src.bitmap.height - crop.y.coerceIn(0, src.bitmap.height - 1)),
+                        )
+                    } else {
+                        src.bitmap
                     }
-                } else {
-                    cropped
+                    val scaled = if (cropped.width != targetW || cropped.height != targetH) {
+                        Bitmap.createScaledBitmap(cropped, targetW, targetH, true).also {
+                            if (cropped !== src.bitmap) cropped.recycle()
+                        }
+                    } else {
+                        cropped
+                    }
+                    val dur = max(20, (src.durationMs / speed).roundToInt())
+                    prepared += DecodedBitmapFrame(scaled, dur)
                 }
-                val dur = max(20, (src.durationMs / speed).roundToInt())
-                prepared += DecodedBitmapFrame(scaled, dur)
             }
         } catch (t: Throwable) {
             rawFrames.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
@@ -592,16 +638,35 @@ object MediaConverter {
         options: ConvertOptions,
         onProgress: (ConvertProgress) -> Unit,
     ): List<DecodedBitmapFrame> {
+        val startSec = options.trimStartSec.coerceIn(0.0, max(0.0, info.durationSec - 0.1))
+        val endSec = (options.trimEndSec ?: info.durationSec).coerceIn(startSec + 0.1, max(startSec + 0.1, info.durationSec))
+        val desiredFps = (options.fps?.toDouble() ?: info.fps).coerceIn(1.0, 30.0)
+        val maxAllowedFrames = 180
+
+        // Try hardware-accelerated single-pass MediaCodec streaming decoder first
+        try {
+            val hwFrames = HardwareVideoDecoder.decodeFramesStreaming(
+                file = file,
+                startSec = startSec,
+                endSec = endSec,
+                desiredFps = desiredFps,
+                maxFrames = maxAllowedFrames,
+                onProgress = onProgress,
+            )
+            if (hwFrames.isNotEmpty()) {
+                return hwFrames.map { (bmp, durMs) -> DecodedBitmapFrame(bmp, durMs) }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Fall back safely to MediaMetadataRetriever for exotic codecs/formats
+        }
+
         val retriever = MediaMetadataRetriever()
         val frames = mutableListOf<DecodedBitmapFrame>()
         try {
             retriever.setDataSource(file.absolutePath)
-            val startSec = options.trimStartSec.coerceIn(0.0, max(0.0, info.durationSec - 0.1))
-            val endSec = (options.trimEndSec ?: info.durationSec).coerceIn(startSec + 0.1, max(startSec + 0.1, info.durationSec))
             val clipSec = endSec - startSec
-
-            val desiredFps = (options.fps?.toDouble() ?: info.fps).coerceIn(1.0, 30.0)
-            val maxAllowedFrames = 180
             val effectiveFps = min(desiredFps, maxAllowedFrames / max(0.5, clipSec))
             val count = max(1, (clipSec * effectiveFps).roundToInt().coerceAtMost(maxAllowedFrames))
             val stepUs = ((clipSec * 1_000_000.0) / count).toLong().coerceAtLeast(16_666L)
@@ -727,38 +792,71 @@ object MediaConverter {
     ): ByteArray {
         val w = frames.first().bitmap.width
         val h = frames.first().bitmap.height
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         return when (options.outputFormat) {
             OutputFormat.WEBP -> {
-                val inputs = frames.mapIndexed { idx, f ->
-                    coroutineContext.ensureActive()
-                    val bytes = compressSingleWebp(f.bitmap, quality, options.lossless)
-                    onProgress(
-                        ConvertProgress(
-                            "Encoding WebP…",
-                            idx + 1,
-                            frames.size,
-                            0.5f + 0.48f * (idx + 1) / frames.size,
-                        ),
-                    )
-                    WebpMuxer.FrameInput(bytes, f.durationMs, f.bitmap.width, f.bitmap.height)
+                val total = frames.size
+                val done = AtomicInteger(0)
+                val inputs = arrayOfNulls<WebpMuxer.FrameInput>(total)
+                if (total >= 4) {
+                    val sem = Semaphore(workers)
+                    coroutineScope {
+                        frames.mapIndexed { idx, f ->
+                            async(Dispatchers.Default) {
+                                sem.withPermit {
+                                    coroutineContext.ensureActive()
+                                    val bytes = compressSingleWebp(f.bitmap, quality, options.lossless)
+                                    val cur = done.incrementAndGet()
+                                    onProgress(
+                                        ConvertProgress(
+                                            "Encoding WebP…",
+                                            cur,
+                                            total,
+                                            0.5f + 0.48f * cur / total,
+                                        ),
+                                    )
+                                    inputs[idx] = WebpMuxer.FrameInput(bytes, f.durationMs, f.bitmap.width, f.bitmap.height)
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                } else {
+                    for ((idx, f) in frames.withIndex()) {
+                        coroutineContext.ensureActive()
+                        val bytes = compressSingleWebp(f.bitmap, quality, options.lossless)
+                        val cur = idx + 1
+                        onProgress(ConvertProgress("Encoding WebP…", cur, total, 0.5f + 0.48f * cur / total))
+                        inputs[idx] = WebpMuxer.FrameInput(bytes, f.durationMs, f.bitmap.width, f.bitmap.height)
+                    }
                 }
                 coroutineContext.ensureActive()
-                WebpMuxer.muxAnimatedWebp(w, h, inputs, loopCount = options.loopCount)
+                WebpMuxer.muxAnimatedWebp(w, h, inputs.filterNotNull(), loopCount = options.loopCount)
             }
             OutputFormat.GIF -> {
-                val gifFrames = frames.mapIndexed { idx, f ->
-                    coroutineContext.ensureActive()
-                    val pixels = IntArray(w * h)
-                    f.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-                    onProgress(
-                        ConvertProgress(
-                            "Encoding GIF…",
-                            idx + 1,
-                            frames.size,
-                            0.5f + 0.25f * (idx + 1) / frames.size,
-                        ),
-                    )
-                    GifEncoder.Frame(pixels, f.durationMs)
+                val total = frames.size
+                val done = AtomicInteger(0)
+                val gifSlots = arrayOfNulls<GifEncoder.Frame>(total)
+                val sem = Semaphore(workers)
+                coroutineScope {
+                    frames.mapIndexed { idx, f ->
+                        async(Dispatchers.Default) {
+                            sem.withPermit {
+                                coroutineContext.ensureActive()
+                                val pixels = IntArray(w * h)
+                                f.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                                val cur = done.incrementAndGet()
+                                onProgress(
+                                    ConvertProgress(
+                                        "Encoding GIF…",
+                                        cur,
+                                        total,
+                                        0.5f + 0.25f * cur / total,
+                                    ),
+                                )
+                                gifSlots[idx] = GifEncoder.Frame(pixels, f.durationMs)
+                            }
+                        }
+                    }.awaitAll()
                 }
                 coroutineContext.ensureActive()
                 val colorBudget = when {
@@ -767,8 +865,8 @@ object MediaConverter {
                     quality >= 45 -> 96
                     else -> 64
                 }
-                onProgress(ConvertProgress("Compressing GIF palette…", frames.size, frames.size, 0.85f))
-                GifEncoder.encode(w, h, gifFrames, loopCount = options.loopCount, maxColors = colorBudget)
+                onProgress(ConvertProgress("Compressing GIF palette…", total, total, 0.85f))
+                GifEncoder.encode(w, h, gifSlots.filterNotNull(), loopCount = options.loopCount, maxColors = colorBudget)
             }
         }
     }
