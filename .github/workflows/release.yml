@@ -17,6 +17,9 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    outputs:
+      release_tag: ${{ steps.ver.outputs.release_tag }}
+      release_ver: ${{ steps.ver.outputs.release_ver }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,12 +39,15 @@ jobs:
         run: python -m pytest -v
 
       - name: Resolve release version
+        id: ver
         shell: pwsh
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $ver = $tag.TrimStart("v", "V")
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building $tag (version $ver)"
 
       - name: Build standalone EXE and portable ZIP
@@ -85,10 +91,67 @@ jobs:
             Move-Item -Force $built $tagged
           }
 
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/EzWEBP-Setup-${{ env.RELEASE_TAG }}.exe
+            dist/EzWEBP-${{ env.RELEASE_TAG }}-win64.zip
+
+  build-android:
+    runs-on: ubuntu-latest
+    needs: [build-windows]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 37 platform & build tools
+        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" || sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and test Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk "EzWEBP-${{ needs.build-windows.outputs.release_tag }}-android.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: android/EzWEBP-${{ needs.build-windows.outputs.release_tag }}-android.apk
+
+  publish-release:
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Extract release notes from CHANGELOG.md
+        id: notes
         shell: pwsh
         run: |
-          $tag = $env:RELEASE_TAG
+          $tag = "${{ needs.build-windows.outputs.release_tag }}"
           $hasNotes = "false"
           if (Test-Path "CHANGELOG.md") {
             $content = Get-Content "CHANGELOG.md" -Raw -Encoding UTF8
@@ -99,7 +162,6 @@ jobs:
               $notes = $m.Groups[1].Value.Trim()
               Set-Content -Path "release_notes.md" -Value $notes -Encoding UTF8
               $hasNotes = "true"
-              Write-Host "Extracted release notes for $tag ($($notes.Length) chars)"
             }
           }
           "HAS_NOTES=$hasNotes" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -108,20 +170,18 @@ jobs:
         if: env.HAS_NOTES == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: EzWEBP ${{ env.RELEASE_TAG }}
+          tag_name: ${{ needs.build-windows.outputs.release_tag }}
+          name: EzWEBP ${{ needs.build-windows.outputs.release_tag }}
           body_path: release_notes.md
           files: |
-            dist/EzWEBP-Setup-${{ env.RELEASE_TAG }}.exe
-            dist/EzWEBP-${{ env.RELEASE_TAG }}-win64.zip
+            release-assets/*
 
       - name: Publish GitHub Release (auto-generated notes fallback)
         if: env.HAS_NOTES != 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: EzWEBP ${{ env.RELEASE_TAG }}
+          tag_name: ${{ needs.build-windows.outputs.release_tag }}
+          name: EzWEBP ${{ needs.build-windows.outputs.release_tag }}
           generate_release_notes: true
           files: |
-            dist/EzWEBP-Setup-${{ env.RELEASE_TAG }}.exe
-            dist/EzWEBP-${{ env.RELEASE_TAG }}-win64.zip
+            release-assets/*

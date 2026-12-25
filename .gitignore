@@ -21,3 +21,13 @@ dist/
 *.log
 .DS_Store
 Thumbs.db
+
+# Android / Gradle build outputs & local config
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/*.iml
+android/app/*.iml
+android/app/src/main/assets/CHANGELOG.md
