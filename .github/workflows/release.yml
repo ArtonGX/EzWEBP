@@ -101,7 +101,6 @@ jobs:
 
   build-android:
     runs-on: ubuntu-latest
-    needs: [build-windows]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -112,29 +111,45 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android API 37 platform & build tools
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" || sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "cmdline-tools;latest" >/dev/null 2>&1 || true
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve release tag
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Building Android APK for $TAG"
 
       - name: Build and test Android APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk "EzWEBP-${{ needs.build-windows.outputs.release_tag }}-android.apk"
+          cp app/build/outputs/apk/release/app-release.apk "EzWEBP-${RELEASE_TAG}-android.apk"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-release
-          path: android/EzWEBP-${{ needs.build-windows.outputs.release_tag }}-android.apk
+          path: android/EzWEBP-${{ env.RELEASE_TAG }}-android.apk
 
   publish-release:
     runs-on: ubuntu-latest
