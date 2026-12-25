@@ -3096,7 +3096,7 @@
       cancelThemeHold();
       if (wasHold) return;
       const current = document.documentElement.getAttribute("data-theme") || "dark";
-      const next = current === "light" ? "dark" : "light";
+      const next = current === "oled" ? "dark" : (current === "light" ? "dark" : "light");
       patchSettings({ theme: next });
     });
     themeBtnEl.addEventListener("pointerleave", cancelThemeHold);
@@ -3299,6 +3299,8 @@
       const data = await apiFetch("/api/clear", { method: "POST" });
       $("heroUrlInput").value = "";
       $("headerUrlInput").value = "";
+      hideDownloadStatus(false);
+      hideDownloadStatus(true);
       renderApp(data);
     });
 

@@ -24,6 +24,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -35,6 +37,10 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +57,7 @@ import com.artongx.ezwebp.ui.theme.EzTheme
 @Composable
 fun SettingsSheet(
     settings: AppSettings,
+    folders: List<String>,
     updateChecking: Boolean,
     updateInfo: UpdateInfo?,
     updateError: String?,
@@ -66,6 +73,7 @@ fun SettingsSheet(
 ) {
     val ez = EzTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var defaultFolderExpanded by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -179,6 +187,53 @@ fun SettingsSheet(
                         checked = settings.autoPlayLibrary,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(autoPlayLibrary = v) } },
                     )
+                    // Default save folder dropdown
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ez.surfaceSubtle)
+                            .border(1.dp, ez.border, RoundedCornerShape(10.dp))
+                            .clickable { defaultFolderExpanded = true }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Default save folder", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = ez.ink)
+                            Text("Where new conversions auto-save in Library", fontSize = 11.5.sp, color = ez.muted)
+                        }
+                        Box {
+                            Text(
+                                text = settings.defaultFolder.ifBlank { "Unsorted" },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ez.fresh,
+                            )
+                            DropdownMenu(
+                                expanded = defaultFolderExpanded,
+                                onDismissRequest = { defaultFolderExpanded = false },
+                                containerColor = ez.surface,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Unsorted", color = ez.ink) },
+                                    onClick = {
+                                        defaultFolderExpanded = false
+                                        onUpdateSettings { it.copy(defaultFolder = "") }
+                                    },
+                                )
+                                folders.forEach { folder ->
+                                    DropdownMenuItem(
+                                        text = { Text(folder, color = ez.ink) },
+                                        onClick = {
+                                            defaultFolderExpanded = false
+                                            onUpdateSettings { it.copy(defaultFolder = folder) }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Updates

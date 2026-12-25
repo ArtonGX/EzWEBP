@@ -29,7 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,7 +54,7 @@ fun LibraryTrimSheet(
 ) {
     val ez = EzTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var previewIndex by remember(state.frames.size) { mutableStateOf(state.startIdx) }
+    var previewIndex by remember(state.frames.size) { mutableIntStateOf(state.startIdx) }
 
     ModalBottomSheet(
         onDismissRequest = { if (!state.isSaving) onDismiss() },
@@ -135,23 +135,26 @@ fun LibraryTrimSheet(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val realStart = state.sourceIndices.getOrElse(state.startIdx) { state.startIdx }
+                    val realEnd = state.sourceIndices.getOrElse(state.endIdx) { state.endIdx }
+                    val realTotal = if (state.totalSourceFrames > 0) state.totalSourceFrames else state.frames.size
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "Start: #${state.startIdx + 1}",
+                            text = "Start: #${realStart + 1}",
                             fontSize = 12.sp,
                             color = ez.inkSecondary,
                         )
                         Text(
-                            text = "Keeping ${state.endIdx - state.startIdx + 1} of ${state.frames.size} frames",
+                            text = "Keeping ${realEnd - realStart + 1} of $realTotal frames",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             color = ez.fresh,
                         )
                         Text(
-                            text = "End: #${state.endIdx + 1}",
+                            text = "End: #${realEnd + 1}",
                             fontSize = 12.sp,
                             color = ez.inkSecondary,
                         )

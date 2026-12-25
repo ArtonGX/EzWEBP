@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,9 +58,11 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,7 +79,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalClipboardManager
+import android.content.ClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -121,6 +125,7 @@ fun EditorScreen(
     onApplyPreset: (OptimizePreset) -> Unit,
     onSetScalePercent: (Float) -> Unit,
     onSetWidthPreset: (Int?) -> Unit,
+    onSetCustomDimensions: (Int?, Int?) -> Unit,
     onScrubVideo: (Double) -> Unit,
     onToggleMoreOptions: () -> Unit,
     onToggleSaveExtras: () -> Unit,
@@ -155,6 +160,7 @@ fun EditorScreen(
             onApplyPreset = onApplyPreset,
             onSetScalePercent = onSetScalePercent,
             onSetWidthPreset = onSetWidthPreset,
+            onSetCustomDimensions = onSetCustomDimensions,
             onScrubVideo = onScrubVideo,
             onToggleMoreOptions = onToggleMoreOptions,
             onToggleSaveExtras = onToggleSaveExtras,
@@ -179,7 +185,7 @@ private fun EditorLandingView(
     onOpenDevicePicker: () -> Unit,
 ) {
     val ez = EzTheme.colors
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
 
     LazyColumn(
         modifier = Modifier
@@ -244,7 +250,9 @@ private fun EditorLandingView(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable {
-                                            clipboard.getText()?.text?.let { onUrlChange(it) }
+                                            val cm = context.getSystemService(ClipboardManager::class.java)
+                                            val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                            if (!text.isNullOrBlank()) onUrlChange(text)
                                         }
                                         .padding(6.dp)
                                         .size(18.dp),
@@ -377,6 +385,7 @@ private fun EditorActiveView(
     onApplyPreset: (OptimizePreset) -> Unit,
     onSetScalePercent: (Float) -> Unit,
     onSetWidthPreset: (Int?) -> Unit,
+    onSetCustomDimensions: (Int?, Int?) -> Unit,
     onScrubVideo: (Double) -> Unit,
     onToggleMoreOptions: () -> Unit,
     onToggleSaveExtras: () -> Unit,
@@ -393,10 +402,11 @@ private fun EditorActiveView(
     val info = state.mediaInfo ?: return
     val options = state.options
     val haptic = LocalHapticFeedback.current
-    var lastSnapped by remember { mutableStateOf(options.scalePercent) }
+    var lastSnapped by remember { mutableIntStateOf(options.scalePercent) }
     var skipMenuExpanded by remember { mutableStateOf(false) }
     var folderMenuExpanded by remember { mutableStateOf(false) }
     var showTargetKb by remember { mutableStateOf(options.targetSizeKb != null) }
+    var showCustomDimDialog by remember { mutableStateOf(false) }
 
     val cropBaseW = options.crop?.width ?: info.width
     val cropBaseH = options.crop?.height ?: info.height
@@ -688,7 +698,13 @@ private fun EditorActiveView(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        DimChip("W", estW.toString(), modifier = Modifier.weight(1f))
+                        DimChip(
+                            "W",
+                            estW.toString(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { showCustomDimDialog = true },
+                        )
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -705,7 +721,13 @@ private fun EditorActiveView(
                                 tint = if (options.keepAspect) ez.fresh else ez.muted,
                             )
                         }
-                        DimChip("H", estH.toString(), modifier = Modifier.weight(1f))
+                        DimChip(
+                            "H",
+                            estH.toString(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { showCustomDimDialog = true },
+                        )
                     }
                 }
             }
@@ -1247,6 +1269,67 @@ private fun EditorActiveView(
                 }
             }
         }
+    }
+
+    if (showCustomDimDialog) {
+        var widthText by remember(estW) { mutableStateOf(estW.toString()) }
+        var heightText by remember(estH) { mutableStateOf(estH.toString()) }
+        AlertDialog(
+            onDismissRequest = { showCustomDimDialog = false },
+            containerColor = ez.surface,
+            title = { Text("Custom size", color = ez.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = widthText,
+                        onValueChange = { widthText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Width (px)", fontSize = 12.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ez.fresh,
+                            unfocusedBorderColor = ez.borderStrong,
+                            focusedTextColor = ez.ink,
+                            unfocusedTextColor = ez.ink,
+                        ),
+                    )
+                    OutlinedTextField(
+                        value = heightText,
+                        onValueChange = { heightText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Height (px)", fontSize = 12.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ez.fresh,
+                            unfocusedBorderColor = ez.borderStrong,
+                            focusedTextColor = ez.ink,
+                            unfocusedTextColor = ez.ink,
+                        ),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val w = widthText.toIntOrNull()
+                        val h = heightText.toIntOrNull()
+                        if (options.keepAspect && w != null && w != estW) {
+                            onSetCustomDimensions(w, null)
+                        } else if (options.keepAspect && h != null && h != estH) {
+                            onSetCustomDimensions(null, h)
+                        } else {
+                            onSetCustomDimensions(w, h)
+                        }
+                        showCustomDimDialog = false
+                    },
+                ) {
+                    Text("Apply", color = ez.fresh, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomDimDialog = false }) { Text("Cancel", color = ez.muted) }
+            },
+        )
     }
 }
 

@@ -1,9 +1,11 @@
 package com.artongx.ezwebp.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
@@ -31,7 +34,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -86,6 +88,9 @@ fun LibraryScreen(
     onMoveSelected: (String) -> Unit,
     onDeleteSelected: () -> Unit,
     onCreateFolder: (String) -> Unit,
+    onRenameFolder: (String, String) -> Unit,
+    onDeleteFolder: (String) -> Unit,
+    onMoveItem: (LibraryItem, String) -> Unit,
     onToggleFavorite: (LibraryItem) -> Unit,
     onRenameItem: (LibraryItem, String) -> Unit,
     onDeleteItem: (LibraryItem) -> Unit,
@@ -102,6 +107,8 @@ fun LibraryScreen(
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showMoveDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<LibraryItem?>(null) }
+    var moveSingleTarget by remember { mutableStateOf<LibraryItem?>(null) }
+    var manageFolderTarget by remember { mutableStateOf<String?>(null) }
     var confirmBulkDelete by remember { mutableStateOf(false) }
 
     val visibleItems = remember(state.library.items, state.libraryFilter, state.librarySearch, state.librarySort) {
@@ -242,6 +249,7 @@ fun LibraryScreen(
                     label = folder,
                     selected = state.libraryFilter == LibraryFilter.Folder(folder),
                     onClick = { onFilterChange(LibraryFilter.Folder(folder)) },
+                    onLongClick = { manageFolderTarget = folder },
                 )
             }
             item {
@@ -302,7 +310,7 @@ fun LibraryScreen(
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(14.dp), tint = ez.ink)
+                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(14.dp), tint = ez.ink)
                         Text("Move", fontSize = 12.sp, color = ez.ink)
                     }
                 }
@@ -382,6 +390,7 @@ fun LibraryScreen(
                         onEdit = { onEditItem(item) },
                         onTrim = { onTrimItem(item) },
                         onRename = { renameTarget = item },
+                        onMoveToFolder = { moveSingleTarget = item },
                         onSaveToGallery = { onSaveToGallery(item) },
                         onDelete = { onDeleteItem(item) },
                     )
@@ -417,6 +426,40 @@ fun LibraryScreen(
                 showMoveDialog = false
                 onCreateFolder(newName)
                 onMoveSelected(newName)
+            },
+        )
+    }
+
+    // Single-item move dialog
+    moveSingleTarget?.let { target ->
+        MoveItemsDialog(
+            folders = state.library.folders,
+            count = 1,
+            onDismiss = { moveSingleTarget = null },
+            onMoveTo = { folder ->
+                moveSingleTarget = null
+                onMoveItem(target, folder)
+            },
+            onCreateAndMove = { newName ->
+                moveSingleTarget = null
+                onCreateFolder(newName)
+                onMoveItem(target, newName)
+            },
+        )
+    }
+
+    // Manage folder dialog (long-press custom folder chip)
+    manageFolderTarget?.let { folder ->
+        ManageFolderDialog(
+            folderName = folder,
+            onDismiss = { manageFolderTarget = null },
+            onRename = { newName ->
+                manageFolderTarget = null
+                onRenameFolder(folder, newName)
+            },
+            onDelete = {
+                manageFolderTarget = null
+                onDeleteFolder(folder)
             },
         )
     }
@@ -504,6 +547,7 @@ private fun LibraryCard(
     onEdit: () -> Unit,
     onTrim: () -> Unit,
     onRename: () -> Unit,
+    onMoveToFolder: () -> Unit,
     onSaveToGallery: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -637,6 +681,10 @@ private fun LibraryCard(
                             onClick = { menuExpanded = false; onRename() },
                         )
                         DropdownMenuItem(
+                            text = { Text("Move to folder…", color = ez.ink) },
+                            onClick = { menuExpanded = false; onMoveToFolder() },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Save to Gallery", color = ez.ink) },
                             onClick = { menuExpanded = false; onSaveToGallery() },
                         )
@@ -670,12 +718,14 @@ private fun SmallCardIcon(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FolderRailChip(
     label: String,
     selected: Boolean,
     leadingStar: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val ez = EzTheme.colors
     Box(
@@ -697,7 +747,10 @@ private fun FolderRailChip(
                 },
                 RoundedCornerShape(9.dp),
             )
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .padding(horizontal = 12.dp, vertical = 7.dp),
     ) {
         Row(
@@ -747,6 +800,68 @@ private fun ActionBtn(
     ) {
         Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = color)
     }
+}
+
+@Composable
+private fun ManageFolderDialog(
+    folderName: String,
+    onDismiss: () -> Unit,
+    onRename: (String) -> Unit,
+    onDelete: () -> Unit,
+) {
+    val ez = EzTheme.colors
+    var name by remember { mutableStateOf(folderName) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ez.surface,
+        title = { Text("Manage \"$folderName\"", color = ez.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Folder name", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ez.fresh,
+                        unfocusedBorderColor = ez.borderStrong,
+                        focusedTextColor = ez.ink,
+                        unfocusedTextColor = ez.ink,
+                    ),
+                )
+                Text(
+                    text = if (confirmDelete) {
+                        "Tap Confirm Delete to remove this folder (clips stay in Unsorted)."
+                    } else {
+                        "Deleting a folder moves its clips safely into Unsorted."
+                    },
+                    fontSize = 11.5.sp,
+                    color = if (confirmDelete) ez.danger else ez.muted,
+                )
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = {
+                        if (confirmDelete) onDelete() else confirmDelete = true
+                    },
+                ) {
+                    Text(if (confirmDelete) "Confirm Delete" else "Delete", color = ez.danger)
+                }
+                TextButton(
+                    enabled = name.isNotBlank() && name.trim() != folderName,
+                    onClick = { onRename(name.trim()) },
+                ) {
+                    Text("Rename", color = ez.fresh, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close", color = ez.muted) }
+        },
+    )
 }
 
 @Composable

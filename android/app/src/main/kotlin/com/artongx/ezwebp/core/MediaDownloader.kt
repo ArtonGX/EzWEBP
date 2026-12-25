@@ -38,7 +38,7 @@ object MediaDownloader {
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
-    private val tweetIdRegex = Regex("""(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com)/(?:[^/]+/)?status/(\d+)""", RegexOption.IGNORE_CASE)
+    private val tweetIdRegex = Regex("""(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com)/(?:[^/]+/)?status/(\d+)""", RegexOption.IGNORE_CASE)
     private val redditRegex = Regex("""(?:reddit\.com|redd\.it)""", RegexOption.IGNORE_CASE)
     private val ogVideoRegex = Regex("""<meta[^>]+property=["']og:video(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val ogImageRegex = Regex("""<meta[^>]+property=["']og:image(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
@@ -113,7 +113,22 @@ object MediaDownloader {
         if (videos != null) {
             for (i in 0 until videos.length()) {
                 val v = videos.optJSONObject(i) ?: continue
-                val mediaUrl = v.optString("url", "").ifBlank { continue }
+                var mediaUrl = v.optString("url", "")
+                val variants = v.optJSONArray("variants")
+                if (variants != null) {
+                    var bestBitrate = -1L
+                    for (vi in 0 until variants.length()) {
+                        val variant = variants.optJSONObject(vi) ?: continue
+                        val ct = variant.optString("content_type", "").lowercase()
+                        val vUrl = variant.optString("url", "")
+                        val br = variant.optLong("bitrate", 0L)
+                        if (ct.contains("mp4") && vUrl.startsWith("https://") && br >= bestBitrate) {
+                            bestBitrate = br
+                            mediaUrl = vUrl
+                        }
+                    }
+                }
+                if (mediaUrl.isBlank()) continue
                 val isGif = v.optString("type", "").equals("gif", ignoreCase = true)
                 val thumb = v.optString("thumbnail_url", "").ifBlank { null }
                 val suffix = if (videos.length() > 1) "_${i + 1}" else ""
