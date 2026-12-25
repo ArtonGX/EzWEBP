@@ -750,7 +750,7 @@
         <div class="credits-brand">
           <img src="logo.svg" class="brand-logo" width="16" height="16" alt="">
           <span>EzWEBP</span>
-          <span class="version-badge" id="settingsVersionBadge">v1.0.0</span>
+          <button type="button" class="version-badge version-badge-btn" id="settingsVersionBadge" title="View What's New">v1.0.0</button>
         </div>
       </div>
     </div>
@@ -919,6 +919,27 @@
           <button type="button" class="btn btn-ghost btn-sm hidden" id="tutorialBackBtn">Back</button>
           <button type="button" class="btn btn-primary btn-sm" id="tutorialNextBtn">Next</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- What's New Changelog Modal -->
+  <div class="modal-backdrop hidden" id="whatsNewModal" role="dialog" aria-modal="true" aria-labelledby="whatsNewTitle">
+    <div class="modal-card whats-new-card">
+      <div class="modal-head">
+        <div class="tour-head-left">
+          <img src="logo.svg" class="brand-logo" width="20" height="20" alt="">
+          <h2 id="whatsNewTitle">What's New</h2>
+          <span class="tutorial-badge" id="whatsNewVersionPill">v1.0.0</span>
+        </div>
+        <button type="button" class="icon-btn" id="closeWhatsNewBtn" aria-label="Close What's New">×</button>
+      </div>
+
+      <div class="modal-body whats-new-body" id="whatsNewContent"></div>
+
+      <div class="whats-new-footer">
+        <button type="button" class="btn btn-ghost btn-sm" id="whatsNewTourBtn">Take quick tour</button>
+        <button type="button" class="btn btn-primary btn-sm" id="whatsNewOkBtn">Got it</button>
       </div>
     </div>
   </div>

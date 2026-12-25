@@ -39,6 +39,7 @@ echo [2/4] Building dist\EzWEBP\EzWEBP.exe ...
     --name "EzWEBP" ^
     --icon "app\ui\icon.ico" ^
     --add-data "app\ui;app\ui" ^
+    --add-data "CHANGELOG.md;." ^
     --collect-data imageio_ffmpeg ^
     --collect-submodules yt_dlp ^
     run.py
