@@ -21,6 +21,13 @@ _RESERVED_WIN_NAMES = {
     *(f"LPT{i}" for i in range(1, 10)),
 }
 
+LIBRARY_EXTENSIONS = {".webp", ".gif"}
+_MAX_THUMB_CACHE = 256
+
+
+def _is_lib_file(path: Path) -> bool:
+    return path.is_file() and path.suffix.lower() in LIBRARY_EXTENSIONS
+
 
 def sanitize_folder_name(name: str) -> str:
     """Validate and return a safe single-level Windows folder name."""
@@ -40,10 +47,12 @@ def sanitize_folder_name(name: str) -> str:
 
 
 def sanitize_file_stem(name: str) -> str:
-    """Validate and return a safe .webp filename stem (without extension)."""
+    """Validate and return a safe filename stem (without .webp/.gif extension)."""
     raw = (name or "").strip()
     if raw.lower().endswith(".webp"):
         raw = raw[:-5].strip()
+    elif raw.lower().endswith(".gif"):
+        raw = raw[:-4].strip()
     if not raw or any(sep in raw for sep in ("/", "\\")) or raw in (".", ".."):
         raise ValueError("Please enter a valid filename.")
     cleaned = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in raw).strip(" .")
@@ -63,6 +72,7 @@ class LibraryManager:
         self._get_root_fn = get_root_fn
         self._lock = threading.RLock()
         self._meta_cache: dict[tuple[str, int, int], dict] = {}
+        self._thumb_cache: dict[tuple[str, int, int, int, int], bytes] = {}
 
     def ensure_root(self) -> Path:
         root = Path(self._get_root_fn()).resolve()
@@ -97,8 +107,8 @@ class LibraryManager:
             candidate.relative_to(root)
         except ValueError as exc:
             raise ValueError("Access outside Library folder is not allowed.") from exc
-        if not candidate.is_file() or candidate.suffix.lower() != ".webp":
-            raise FileNotFoundError("Saved WebP not found in Library.")
+        if not candidate.is_file() or candidate.suffix.lower() not in LIBRARY_EXTENSIONS:
+            raise FileNotFoundError("Saved media not found in Library.")
         return candidate
 
     def _probe_cached(self, file_path: Path, folder_name: str) -> dict:
@@ -127,6 +137,7 @@ class LibraryManager:
         meta = {
             "name": file_path.name,
             "stem": file_path.stem,
+            "format": file_path.suffix.lower().lstrip("."),
             "file_size": stat.st_size,
             "modified_at": round(stat.st_mtime, 3),
             "width": width,
@@ -145,12 +156,12 @@ class LibraryManager:
 
     def list_folders(self) -> dict:
         root = self.ensure_root()
-        root_count = sum(1 for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+        root_count = sum(1 for p in root.iterdir() if _is_lib_file(p))
         folders: list[dict] = []
         total_count = root_count
         for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
             if entry.is_dir() and not entry.name.startswith("."):
-                count = sum(1 for p in entry.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+                count = sum(1 for p in entry.iterdir() if _is_lib_file(p))
                 folders.append({"name": entry.name, "count": count})
                 total_count += count
         return {
@@ -176,12 +187,12 @@ class LibraryManager:
         safe_new = sanitize_folder_name(new_name)
         new_dir = self._safe_folder_path(safe_new)
         if new_dir == old_dir:
-            count = sum(1 for p in old_dir.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+            count = sum(1 for p in old_dir.iterdir() if _is_lib_file(p))
             return {"name": old_dir.name, "count": count}
         if new_dir.exists() and new_dir.name.lower() != old_dir.name.lower():
             raise ValueError(f"Folder '{safe_new}' already exists.")
         old_dir.rename(new_dir)
-        count = sum(1 for p in new_dir.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+        count = sum(1 for p in new_dir.iterdir() if _is_lib_file(p))
         return {"name": safe_new, "count": count}
 
     def delete_folder(self, name: str, keep_files: bool = True) -> dict:
@@ -193,13 +204,13 @@ class LibraryManager:
         deleted = 0
         if keep_files:
             for entry in list(target.iterdir()):
-                if entry.is_file() and entry.suffix.lower() == ".webp":
-                    dest = make_unique_save_path(str(root), entry.stem, ".webp")
+                if _is_lib_file(entry):
+                    dest = make_unique_save_path(str(root), entry.stem, entry.suffix.lower())
                     shutil.move(str(entry), dest)
                     moved += 1
             shutil.rmtree(target, ignore_errors=False)
         else:
-            deleted = sum(1 for p in target.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+            deleted = sum(1 for p in target.iterdir() if _is_lib_file(p))
             shutil.rmtree(target, ignore_errors=False)
         return {"deleted_folder": target.name, "moved_files": moved, "deleted_files": deleted}
 
@@ -214,21 +225,21 @@ class LibraryManager:
 
         if folder == "__all__" or folder is None:
             for p in root.iterdir():
-                if p.is_file() and p.suffix.lower() == ".webp":
+                if _is_lib_file(p):
                     items.append(self._probe_cached(p, ""))
             for sub in sorted(root.iterdir(), key=lambda x: x.name.lower()):
                 if sub.is_dir() and not sub.name.startswith("."):
                     for p in sub.iterdir():
-                        if p.is_file() and p.suffix.lower() == ".webp":
+                        if _is_lib_file(p):
                             items.append(self._probe_cached(p, sub.name))
         elif folder == "":
             for p in root.iterdir():
-                if p.is_file() and p.suffix.lower() == ".webp":
+                if _is_lib_file(p):
                     items.append(self._probe_cached(p, ""))
         else:
             target = self._safe_folder_path(folder, must_exist=True)
             for p in target.iterdir():
-                if p.is_file() and p.suffix.lower() == ".webp":
+                if _is_lib_file(p):
                     items.append(self._probe_cached(p, target.name))
 
         q = (query or "").strip().lower()
@@ -253,11 +264,12 @@ class LibraryManager:
 
     def save_webp(self, src_path: str, filename: str, folder: str = "") -> dict:
         if not src_path or not os.path.isfile(src_path):
-            raise FileNotFoundError("Source WebP file not found.")
+            raise FileNotFoundError("Source media file not found.")
         target_dir = self._safe_folder_path(folder, must_exist=False)
         target_dir.mkdir(parents=True, exist_ok=True)
+        ext = ".gif" if src_path.lower().endswith(".gif") else ".webp"
         stem = sanitize_file_stem(filename)
-        dest_str = make_unique_save_path(str(target_dir), stem, ".webp")
+        dest_str = make_unique_save_path(str(target_dir), stem, ext)
         shutil.copy2(src_path, dest_str)
         dest_path = Path(dest_str)
         root = self.ensure_root()
@@ -266,33 +278,45 @@ class LibraryManager:
         return {"saved_path": str(dest_path), "item": item}
 
     def replace_webp(self, rel_path: str, src_path: str) -> dict:
-        """Atomically overwrite an existing Library WebP with `src_path`."""
+        """Atomically overwrite an existing Library item with `src_path` (supports .webp/.gif switch)."""
         if not src_path or not os.path.isfile(src_path):
-            raise FileNotFoundError("Source WebP file not found.")
+            raise FileNotFoundError("Source media file not found.")
         target = self.resolve_item_path(rel_path)
         root = self.ensure_root()
         folder_name = "" if target.parent == root else target.parent.name
-        tmp_dest = target.parent / f".replace_{uuid.uuid4().hex[:8]}.webp"
+        src_ext = ".gif" if src_path.lower().endswith(".gif") else ".webp"
+        tgt_ext = target.suffix.lower()
+        dest = target
+        changing_ext = src_ext != tgt_ext
+        if changing_ext:
+            candidate = target.with_suffix(src_ext)
+            if candidate.exists():
+                candidate = Path(make_unique_save_path(str(target.parent), target.stem, src_ext))
+            dest = candidate
+        tmp_dest = dest.parent / f".replace_{uuid.uuid4().hex[:8]}{src_ext}"
         try:
             shutil.copy2(src_path, tmp_dest)
-            os.replace(str(tmp_dest), str(target))
+            os.replace(str(tmp_dest), str(dest))
+            if changing_ext and target.exists():
+                target.unlink(missing_ok=True)
         except Exception:
             if tmp_dest.exists():
                 tmp_dest.unlink(missing_ok=True)
             raise
-        item = self._probe_cached(target, folder_name)
-        return {"saved_path": str(target), "item": item}
+        item = self._probe_cached(dest, folder_name)
+        return {"saved_path": str(dest), "item": item}
 
     def rename_item(self, rel_path: str, new_name: str) -> dict:
         src = self.resolve_item_path(rel_path)
+        ext = src.suffix.lower()
         new_stem = sanitize_file_stem(new_name)
-        dest = src.parent / f"{new_stem}.webp"
+        dest = src.parent / f"{new_stem}{ext}"
         if dest == src:
             root = self.ensure_root()
             folder_name = "" if src.parent == root else src.parent.name
             return self._probe_cached(src, folder_name)
         if dest.exists() and dest.name.lower() != src.name.lower():
-            raise ValueError(f"A file named '{new_stem}.webp' already exists in this folder.")
+            raise ValueError(f"A file named '{new_stem}{ext}' already exists in this folder.")
         src.rename(dest)
         root = self.ensure_root()
         folder_name = "" if dest.parent == root else dest.parent.name
@@ -306,7 +330,7 @@ class LibraryManager:
             root = self.ensure_root()
             folder_name = "" if src.parent == root else src.parent.name
             return self._probe_cached(src, folder_name)
-        dest_str = make_unique_save_path(str(dest_dir), src.stem, ".webp")
+        dest_str = make_unique_save_path(str(dest_dir), src.stem, src.suffix.lower())
         shutil.move(str(src), dest_str)
         dest = Path(dest_str)
         root = self.ensure_root()
@@ -359,14 +383,20 @@ class LibraryManager:
         src = self.resolve_item_path(rel_path)
         root = self.ensure_root()
         folder_name = "" if src.parent == root else src.parent.name
+        is_gif = src.suffix.lower() == ".gif"
+        durations_ms: list[int] = []
+        webp_durs = [] if is_gif else read_webp_frame_durations(str(src))
         with Image.open(src) as im:
             width, height = im.size
             n_frames = int(getattr(im, "n_frames", 1) or 1)
-        webp_durs = read_webp_frame_durations(str(src))
-        durations_ms: list[int] = []
-        for idx in range(n_frames):
-            dur = webp_durs[idx] if idx < len(webp_durs) else 100
-            durations_ms.append(max(10, int(dur)))
+            for idx in range(n_frames):
+                if is_gif:
+                    im.seek(idx)
+                    raw_dur = im.info.get("duration", 100)
+                    dur = raw_dur if isinstance(raw_dur, (int, float)) and raw_dur > 0 else 100
+                else:
+                    dur = webp_durs[idx] if idx < len(webp_durs) else 100
+                durations_ms.append(max(10, int(dur)))
         total_ms = sum(durations_ms)
         max_thumbs = 16
         if n_frames <= max_thumbs:
@@ -378,6 +408,7 @@ class LibraryManager:
             "rel_path": f"{folder_name}/{src.name}" if folder_name else src.name,
             "name": src.name,
             "stem": src.stem,
+            "format": "gif" if is_gif else "webp",
             "folder": folder_name,
             "width": width,
             "height": height,
@@ -388,19 +419,33 @@ class LibraryManager:
         }
 
     def render_item_frame(self, rel_path: str, frame_index: int, max_dim: int = 720) -> bytes:
-        """Render a single frame from a saved Library WebP as WebP bytes."""
+        """Render a single frame from a saved Library WebP/GIF as WebP bytes (cached)."""
         src = self.resolve_item_path(rel_path)
+        stat = src.stat()
+        safe_max = int(max_dim or 0)
+        cache_key = (str(src), stat.st_mtime_ns, stat.st_size, int(frame_index), safe_max)
+        with self._lock:
+            cached = self._thumb_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         with Image.open(src) as im:
             n_frames = int(getattr(im, "n_frames", 1) or 1)
             idx = max(0, min(int(frame_index), n_frames - 1))
             im.seek(idx)
             frame = im.copy().convert("RGBA")
-        if max_dim and max_dim > 0 and max(frame.size) > max_dim:
-            frame.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        if safe_max > 0 and max(frame.size) > safe_max:
+            frame.thumbnail((safe_max, safe_max), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         frame.save(buf, format="WEBP", quality=78, method=2)
         frame.close()
-        return buf.getvalue()
+        data = buf.getvalue()
+        with self._lock:
+            if len(self._thumb_cache) >= _MAX_THUMB_CACHE:
+                oldest_key = next(iter(self._thumb_cache))
+                self._thumb_cache.pop(oldest_key, None)
+            self._thumb_cache[cache_key] = data
+        return data
 
     def trim_item(
         self,
@@ -410,11 +455,13 @@ class LibraryManager:
         replace: bool = False,
         new_name: Optional[str] = None,
     ) -> dict:
-        """Trim a saved Library WebP to `[start_frame, end_frame]` inclusive."""
+        """Trim a saved Library WebP/GIF to `[start_frame, end_frame]` inclusive."""
         src = self.resolve_item_path(rel_path)
         root = self.ensure_root()
         folder_name = "" if src.parent == root else src.parent.name
-        webp_durs = read_webp_frame_durations(str(src))
+        ext = src.suffix.lower()
+        is_gif = ext == ".gif"
+        webp_durs = [] if is_gif else read_webp_frame_durations(str(src))
 
         kept_frames: list[Image.Image] = []
         kept_durations: list[int] = []
@@ -427,11 +474,19 @@ class LibraryManager:
             for idx in range(s, e + 1):
                 im.seek(idx)
                 kept_frames.append(im.copy().convert("RGBA"))
-                dur = webp_durs[idx] if idx < len(webp_durs) else 100
+                if is_gif:
+                    raw_dur = im.info.get("duration", 100)
+                    dur = raw_dur if isinstance(raw_dur, (int, float)) and raw_dur > 0 else 100
+                else:
+                    dur = webp_durs[idx] if idx < len(webp_durs) else 100
                 kept_durations.append(max(10, int(dur)))
 
-        def _write_webp(dest: Path) -> None:
-            if len(kept_frames) == 1:
+        def _write_trimmed(dest: Path) -> None:
+            if is_gif:
+                from app.converter import _save_pillow_gif
+
+                _save_pillow_gif(kept_frames, kept_durations, str(dest), quality=85, loop=0)
+            elif len(kept_frames) == 1:
                 kept_frames[0].save(dest, format="WEBP", quality=85, method=4)
             else:
                 kept_frames[0].save(
@@ -449,9 +504,9 @@ class LibraryManager:
 
         try:
             if replace:
-                tmp_dest = src.parent / f".trim_{uuid.uuid4().hex[:8]}.webp"
+                tmp_dest = src.parent / f".trim_{uuid.uuid4().hex[:8]}{ext}"
                 try:
-                    _write_webp(tmp_dest)
+                    _write_trimmed(tmp_dest)
                     os.replace(str(tmp_dest), str(src))
                 except Exception:
                     if tmp_dest.exists():
@@ -461,9 +516,9 @@ class LibraryManager:
             else:
                 raw_name = (new_name or "").strip() or f"{src.stem}_trimmed"
                 stem = sanitize_file_stem(raw_name)
-                dest_str = make_unique_save_path(str(src.parent), stem, ".webp")
+                dest_str = make_unique_save_path(str(src.parent), stem, ext)
                 dest_path = Path(dest_str)
-                _write_webp(dest_path)
+                _write_trimmed(dest_path)
         finally:
             for f in kept_frames:
                 f.close()

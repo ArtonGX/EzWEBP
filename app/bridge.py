@@ -52,24 +52,31 @@ class DesktopBridge:
         return [str(result)]
 
     def save_output(self, suggested_name: str = "output.webp") -> dict:
-        """Open native Save As dialog and copy the latest converted WebP there."""
+        """Open native Save As dialog and copy the latest converted output there."""
         if self._window is None:
             return {"cancelled": True}
         import webview
 
         fd = self._get_file_dialog_enum()
         dialog_type = fd.SAVE if fd is not None else webview.SAVE_DIALOG
-        safe_name = Path(suggested_name or "output.webp").name
-        if not safe_name.lower().endswith(".webp"):
-            safe_name = Path(safe_name).stem + ".webp"
         with self._state.lock:
             start_dir = self._state.settings.save_dir
+            out_fmt = (self._state.output.output_format if self._state.output else "webp") or "webp"
+
+        raw_name = Path(suggested_name or f"output.{out_fmt}").name
+        ext = ".gif" if (raw_name.lower().endswith(".gif") or out_fmt == "gif") else ".webp"
+        safe_name = raw_name if raw_name.lower().endswith(ext) else (Path(raw_name).stem + ext)
+        file_types = (
+            ("GIF image (*.gif)", "All files (*.*)")
+            if ext == ".gif"
+            else ("WebP image (*.webp)", "All files (*.*)")
+        )
 
         result = self._window.create_file_dialog(
             dialog_type,
             directory=start_dir if os.path.isdir(start_dir) else "",
             save_filename=safe_name,
-            file_types=("WebP image (*.webp)", "All files (*.*)"),
+            file_types=file_types,
         )
         if not result:
             return {"cancelled": True}

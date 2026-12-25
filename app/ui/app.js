@@ -9,6 +9,8 @@
     fitMode: "contain",
     effort: 4,
     targetUnit: "MB",
+    outputFormat: "webp",
+    prevLosslessBeforeGif: false,
     busyDownload: false,
     busyConvert: false,
     lastSourceId: null,
@@ -442,6 +444,28 @@
     return Boolean(state.app?.editing_library_item);
   }
 
+  function updateOutputFormatUI() {
+    const isGif = state.outputFormat === "gif";
+    setActiveSeg($("outputFormatSeg"), (b) => b.dataset.format === state.outputFormat);
+    $("outputExtLabel").textContent = isGif ? ".gif" : ".webp";
+    const losslessEl = $("losslessToggle");
+    losslessEl.disabled = isGif;
+    if (isGif) {
+      if (losslessEl.checked) {
+        state.prevLosslessBeforeGif = true;
+        losslessEl.checked = false;
+        $("qualityRange").disabled = false;
+        $("qualityMeta").textContent = `Quality ${$("qualityRange").value}`;
+      }
+    } else if (state.prevLosslessBeforeGif) {
+      losslessEl.checked = true;
+      state.prevLosslessBeforeGif = false;
+      $("qualityRange").disabled = true;
+      $("qualityMeta").textContent = "Lossless";
+    }
+    updateConvertButtonLabel();
+  }
+
   function updateConvertButtonLabel() {
     const btn = $("convertBtn");
     if (state.busyConvert) return;
@@ -458,11 +482,12 @@
       }
       return;
     }
+    const fmtLabel = state.outputFormat === "gif" ? "GIF" : "WebP";
     if (!state.hasConverted) {
-      btn.textContent = "Convert to WebP";
+      btn.textContent = `Convert to ${fmtLabel}`;
       btn.classList.remove("dirty");
     } else if (state.settingsDirty) {
-      btn.textContent = "Re-convert to WebP";
+      btn.textContent = `Re-convert to ${fmtLabel}`;
       btn.classList.add("dirty");
     } else {
       btn.textContent = "Converted";
@@ -578,11 +603,16 @@
     $("fpsField").classList.toggle("hidden", isSeq || isStatic);
     $("speedField").classList.toggle("hidden", isStatic);
     $("dropFramesWrap").classList.toggle("hidden", isStatic);
+    $("boomerangWrap").classList.toggle("hidden", isStatic);
+    $("boomerangToggle").checked = false;
     $("frameDelayField").classList.toggle("hidden", !isSeq);
     if (isSeq) {
       $("frameDelayInput").value = String(src.frames?.[0]?.delay_ms || 100);
       $("moreOptionsDetails").open = true;
     }
+    const editItem = state.app?.editing_library_item || null;
+    state.outputFormat = editItem && editItem.name.toLowerCase().endsWith(".gif") ? "gif" : "webp";
+    state.prevLosslessBeforeGif = false;
     state.selectedFrameIndex = 0;
     state.hasConverted = false;
     state.settingsDirty = false;
@@ -591,7 +621,7 @@
     $("convertError").textContent = "";
     $("convertProgress").classList.add("hidden");
     hideDownloadStatus(true);
-    updateConvertButtonLabel();
+    updateOutputFormatUI();
     updateFitModeVisibility();
   }
 
@@ -649,7 +679,7 @@
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
-      delBtn.className = "seq-btn";
+      delBtn.className = "seq-btn btn-intent-danger";
       delBtn.textContent = "×";
       delBtn.title = "Remove frame";
       delBtn.disabled = count <= 1;
@@ -755,6 +785,7 @@
     $("libraryDirInput").value = settings.library_dir || "";
     $("autoSaveToggle").checked = Boolean(settings.auto_save_on_convert);
     $("checkUpdatesStartupToggle").checked = settings.check_updates_on_startup !== false;
+    $("libraryHoverPlayToggle").checked = settings.library_hover_play !== false;
     $("filenameModeSelect").value = settings.filename_mode || "original";
     $("filenamePrefixInput").value = settings.filename_prefix || "ezwebp";
     $("filenamePrefixField").classList.toggle("hidden", (settings.filename_mode || "original") !== "prefix");
@@ -873,6 +904,9 @@
     }
 
     const out = appData.output;
+    const outFmt = out?.output_format === "gif" ? "gif" : "webp";
+    $("tabOutput").textContent = outFmt === "gif" ? "GIF Output" : "WebP Output";
+    $("outputCompareLabel").textContent = outFmt === "gif" ? "GIF" : "WebP";
     $("tabOutput").disabled = !out;
     if (!out && state.viewMode === "output") {
       state.viewMode = "source";
@@ -893,7 +927,7 @@
       if (!state.customNameDirty || !$("outputNameInput").value.trim()) {
         const stem = editItem
           ? `${editItem.stem}_edited`
-          : (appData.suggested_name || "output.webp").replace(/\.webp$/i, "");
+          : (appData.suggested_name || "output.webp").replace(/\.(webp|gif)$/i, "");
         $("outputNameInput").value = stem;
       }
       $("outputStats").textContent = formatStats(out);
@@ -1071,6 +1105,8 @@
       speed,
       loop,
       reverse: $("reverseToggle").checked,
+      boomerang: $("boomerangToggle").checked,
+      output_format: state.outputFormat,
       frame_delay_ms: parseInt($("frameDelayInput").value, 10) || 100,
     };
 
@@ -1229,9 +1265,11 @@
   }
 
   function getDesiredFilename() {
-    const raw = $("outputNameInput").value.trim().replace(/\.webp$/i, "").trim();
-    if (raw) return `${raw}.webp`;
-    return state.app?.suggested_name || "output.webp";
+    const ext = state.outputFormat === "gif" ? ".gif" : ".webp";
+    const raw = $("outputNameInput").value.trim().replace(/\.(webp|gif)$/i, "").trim();
+    if (raw) return `${raw}${ext}`;
+    const suggested = (state.app?.suggested_name || `output${ext}`).replace(/\.(webp|gif)$/i, "");
+    return `${suggested}${ext}`;
   }
 
   async function handleSaveAs() {
@@ -1578,7 +1616,7 @@
       actions.className = "rail-folder-actions";
       const renBtn = document.createElement("button");
       renBtn.type = "button";
-      renBtn.className = "rail-action-btn";
+      renBtn.className = "rail-action-btn btn-intent-edit";
       renBtn.title = "Rename folder";
       renBtn.textContent = "✎";
       renBtn.addEventListener("click", (e) => {
@@ -1588,7 +1626,7 @@
       });
       const delBtn = document.createElement("button");
       delBtn.type = "button";
-      delBtn.className = "rail-action-btn danger";
+      delBtn.className = "rail-action-btn danger btn-intent-danger";
       delBtn.title = "Delete folder";
       delBtn.textContent = "×";
       delBtn.addEventListener("click", (e) => {
@@ -1672,7 +1710,23 @@
       img.className = "lib-thumb";
       img.loading = "lazy";
       img.alt = item.name;
-      img.src = `/media/library/${encodeRelPath(item.rel_path)}?t=${cacheBust}`;
+      const isAnimated = (item.frame_count || 1) > 1;
+      const hoverPlay = state.app?.settings?.library_hover_play !== false;
+      const animUrl = `/media/library/${encodeRelPath(item.rel_path)}?t=${cacheBust}`;
+      if (isAnimated && hoverPlay) {
+        const staticUrl = `/media/library-frame/0?rel_path=${encodeURIComponent(item.rel_path)}&thumb=card&t=${cacheBust}`;
+        img.src = staticUrl;
+        card.addEventListener("mouseenter", () => {
+          img.src = animUrl;
+          card.classList.add("is-playing");
+        });
+        card.addEventListener("mouseleave", () => {
+          img.src = staticUrl;
+          card.classList.remove("is-playing");
+        });
+      } else {
+        img.src = animUrl;
+      }
       thumbWrap.appendChild(img);
 
       if (state.libFolder === "__all__" && item.folder) {
@@ -1680,6 +1734,20 @@
         tag.className = "lib-folder-tag";
         tag.textContent = item.folder;
         thumbWrap.appendChild(tag);
+      }
+
+      if (item.format === "gif" || item.name.toLowerCase().endsWith(".gif")) {
+        const fmtTag = document.createElement("span");
+        fmtTag.className = "lib-format-badge";
+        fmtTag.textContent = "GIF";
+        thumbWrap.appendChild(fmtTag);
+      }
+
+      if (isAnimated && hoverPlay) {
+        const playBadge = document.createElement("span");
+        playBadge.className = "lib-anim-badge";
+        playBadge.textContent = "▶";
+        thumbWrap.appendChild(playBadge);
       }
 
       if (state.libSelectMode) {
@@ -1766,8 +1834,8 @@
 
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
-        copyBtn.className = "lib-copy-btn";
-        copyBtn.title = "Copy WebP file to clipboard (paste in Discord, etc.)";
+        copyBtn.className = "lib-copy-btn btn-intent-save";
+        copyBtn.title = "Copy file to clipboard (paste in Discord, etc.)";
         copyBtn.textContent = "Copy";
         copyBtn.addEventListener("click", () => copyLibraryItem(item.rel_path, copyBtn));
         leftGroup.appendChild(copyBtn);
@@ -1775,7 +1843,7 @@
         if ((item.frame_count || 1) > 1) {
           const trimBtn = document.createElement("button");
           trimBtn.type = "button";
-          trimBtn.className = "btn btn-ghost btn-xs";
+          trimBtn.className = "btn btn-ghost btn-xs btn-intent-edit";
           trimBtn.title = "Trim animation frames";
           trimBtn.textContent = "Trim";
           trimBtn.addEventListener("click", () => openTrimModal(item.rel_path));
@@ -1784,8 +1852,8 @@
 
         const editBtn = document.createElement("button");
         editBtn.type = "button";
-        editBtn.className = "btn btn-ghost btn-xs";
-        editBtn.title = "Open in Converter";
+        editBtn.className = "btn btn-ghost btn-xs btn-intent-edit";
+        editBtn.title = "Open in Editor";
         editBtn.textContent = "Edit";
         editBtn.addEventListener("click", () => openLibraryItemInConverter(item.rel_path));
         leftGroup.appendChild(editBtn);
@@ -1795,7 +1863,7 @@
 
         const renBtn = document.createElement("button");
         renBtn.type = "button";
-        renBtn.className = "btn btn-ghost btn-xs";
+        renBtn.className = "btn btn-ghost btn-xs btn-intent-edit";
         renBtn.title = "Rename";
         renBtn.textContent = "✎";
         renBtn.addEventListener("click", () => {
@@ -1805,7 +1873,7 @@
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
-        delBtn.className = "btn btn-ghost btn-xs";
+        delBtn.className = "btn btn-ghost btn-xs btn-intent-danger";
         delBtn.title = "Delete";
         delBtn.textContent = "×";
         delBtn.addEventListener("click", () => deleteLibraryItem(item.rel_path));
@@ -1963,6 +2031,7 @@
       $("trimModalStartRange").max = String(state.trimEnd);
       $("trimModalEndRange").max = String(state.trimEnd);
       $("trimCopyNameInput").value = `${meta.stem}_trimmed`;
+      $("trimCopyExtLabel").textContent = meta.format === "gif" ? ".gif" : ".webp";
 
       // Populate filmstrip thumbnails
       const strip = $("trimFilmstrip");
@@ -2087,7 +2156,7 @@
       state.viewMode = "source";
       switchNav("converter");
       renderApp(updated);
-      showToast("Loaded into Converter");
+      showToast("Loaded into Editor");
     } catch (err) {
       showToast(err.message);
     }
@@ -2369,6 +2438,10 @@
     });
     $("checkUpdatesStartupToggle").addEventListener("change", (e) => {
       patchSettings({ check_updates_on_startup: e.target.checked });
+    });
+    $("libraryHoverPlayToggle").addEventListener("change", async (e) => {
+      await patchSettings({ library_hover_play: e.target.checked });
+      if (state.activeNav === "library") loadLibrary();
     });
     $("closeSettingsBtn").addEventListener("click", closeSettingsModal);
     $("settingsModal").addEventListener("click", (e) => {
@@ -2790,6 +2863,15 @@
     });
 
     // More options
+    $("outputFormatSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      const fmt = btn.dataset.format === "gif" ? "gif" : "webp";
+      if (fmt === state.outputFormat) return;
+      state.outputFormat = fmt;
+      updateOutputFormatUI();
+      markDirty(false);
+    });
     $("speedPills").addEventListener("click", (e) => {
       const pill = e.target.closest(".pill");
       if (!pill) return;
@@ -2802,6 +2884,7 @@
     });
     $("loopCustomInput").addEventListener("input", () => markDirty(false));
     $("reverseToggle").addEventListener("change", () => markDirty(false));
+    $("boomerangToggle").addEventListener("change", () => markDirty(false));
     $("animTrimStartInput").addEventListener("input", () => markDirty(false));
     $("animTrimEndInput").addEventListener("input", () => markDirty(false));
 

@@ -118,6 +118,12 @@ class AppState:
             }
         return dict(self._capabilities)
 
+    def _output_ext(self) -> str:
+        with self.lock:
+            if self.output and getattr(self.output, "output_format", "webp") == "gif":
+                return ".gif"
+            return ".webp"
+
     def _suggest_output_stem(self) -> str:
         with self.lock:
             if not self.source:
@@ -327,8 +333,9 @@ class AppState:
     ) -> dict:
         with self.lock:
             if not self.output or not os.path.isfile(self.output.output_path):
-                raise ValueError("No converted WebP available to save yet.")
+                raise ValueError("No converted output available to save yet.")
             src_path = self.output.output_path
+            ext = ".gif" if (getattr(self.output, "output_format", "webp") == "gif" or src_path.lower().endswith(".gif")) else ".webp"
             save_dir = self.settings.save_dir
             default_stem = self._suggest_output_stem()
             target = (destination or self.settings.default_save_target or "library").lower()
@@ -337,6 +344,8 @@ class AppState:
         stem = (custom_name or "").strip()
         if stem.lower().endswith(".webp"):
             stem = stem[:-5].strip()
+        elif stem.lower().endswith(".gif"):
+            stem = stem[:-4].strip()
         if not stem:
             stem = default_stem
 
@@ -351,7 +360,7 @@ class AppState:
 
         if not os.path.isdir(save_dir):
             os.makedirs(save_dir, exist_ok=True)
-        dest_path = make_unique_save_path(save_dir, stem, ".webp")
+        dest_path = make_unique_save_path(save_dir, stem, ext)
         shutil.copy2(src_path, dest_path)
         return {"saved_path": dest_path, "destination": "custom"}
 
@@ -383,29 +392,42 @@ class AppState:
         return info
 
     def save_output_to_editing_item(self) -> dict:
-        """Atomically overwrite the currently edited Library WebP with the latest output."""
+        """Atomically overwrite the currently edited Library item with the latest output."""
         with self.lock:
             if not self.output or not os.path.isfile(self.output.output_path):
-                raise ValueError("No converted WebP available to save yet.")
+                raise ValueError("No converted output available to save yet.")
             if not self.editing_library_item:
-                raise ValueError("Not currently editing a Library WebP.")
+                raise ValueError("Not currently editing a Library item.")
             rel_path = self.editing_library_item["rel_path"]
             src_path = self.output.output_path
         saved = self.library.replace_webp(rel_path, src_path)
+        new_item = saved["item"]
+        with self.lock:
+            if self.editing_library_item:
+                self.editing_library_item = {
+                    "rel_path": new_item["rel_path"],
+                    "name": new_item["name"],
+                    "stem": new_item["stem"],
+                    "folder": new_item["folder"],
+                }
         return {
             "saved_path": saved["saved_path"],
             "destination": "library_replace",
-            "folder": saved["item"]["folder"],
-            "item": saved["item"],
+            "folder": new_item["folder"],
+            "item": new_item,
         }
 
     def copy_output_to(self, dest_path: str) -> str:
         with self.lock:
             if not self.output or not os.path.isfile(self.output.output_path):
-                raise ValueError("No converted WebP available to save yet.")
+                raise ValueError("No converted output available to save yet.")
             src_path = self.output.output_path
-        if not dest_path.lower().endswith(".webp"):
-            dest_path = dest_path + ".webp"
+            ext = ".gif" if (getattr(self.output, "output_format", "webp") == "gif" or src_path.lower().endswith(".gif")) else ".webp"
+        if not dest_path.lower().endswith(ext):
+            if dest_path.lower().endswith((".webp", ".gif")):
+                dest_path = str(Path(dest_path).with_suffix(ext))
+            else:
+                dest_path = dest_path + ext
         os.makedirs(Path(dest_path).parent, exist_ok=True)
         shutil.copy2(src_path, dest_path)
         return dest_path
@@ -455,7 +477,7 @@ class AppState:
                 "output_version": self.output_version,
                 "output_url": f"/media/output?v={self.output_version}" if output_dict else None,
                 "editing_library_item": dict(self.editing_library_item) if self.editing_library_item else None,
-                "suggested_name": f"{self._suggest_output_stem()}.webp",
+                "suggested_name": f"{self._suggest_output_stem()}{self._output_ext()}",
                 "settings": self.settings.to_dict(),
                 "library_folders": lib_folders,
                 "library_total": lib_total,
@@ -633,10 +655,16 @@ def _make_handler(state: AppState):
             if path.startswith("/media/library-frame/"):
                 raw_idx = path.split("/media/library-frame/", 1)[1].strip("/")
                 rel_path = qs.get("rel_path", [""])[0]
-                is_thumb = qs.get("thumb", ["0"])[0] == "1"
+                thumb_mode = qs.get("thumb", ["0"])[0]
+                if thumb_mode == "1":
+                    max_dim = 180
+                elif thumb_mode == "card":
+                    max_dim = 420
+                else:
+                    max_dim = 960
                 try:
                     idx = int(raw_idx)
-                    data = state.library.render_item_frame(rel_path, idx, max_dim=180 if is_thumb else 960)
+                    data = state.library.render_item_frame(rel_path, idx, max_dim=max_dim)
                 except FileNotFoundError:
                     self._send_error_json("Library item not found.", 404)
                     return
@@ -668,8 +696,9 @@ def _make_handler(state: AppState):
                     self._send_error_json(str(exc), 400)
                     return
                 dl = qs.get("download", ["0"])[0] == "1"
+                lib_mime = "image/gif" if file_path.suffix.lower() == ".gif" else "image/webp"
                 self.send_response(200)
-                self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Type", lib_mime)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 if dl:
@@ -706,7 +735,8 @@ def _make_handler(state: AppState):
             if path == "/media/output":
                 with state.lock:
                     out = state.output
-                    suggested = f"{state._suggest_output_stem()}.webp"
+                    ext = ".gif" if (out and getattr(out, "output_format", "webp") == "gif") else ".webp"
+                    suggested = f"{state._suggest_output_stem()}{ext}"
                 if not out or not os.path.isfile(out.output_path):
                     self._send_error_json("No converted output yet.", 404)
                     return
@@ -716,11 +746,13 @@ def _make_handler(state: AppState):
                     safe_stem = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in custom_name).strip(" .")
                     if safe_stem.lower().endswith(".webp"):
                         safe_stem = safe_stem[:-5].strip(" .")
+                    elif safe_stem.lower().endswith(".gif"):
+                        safe_stem = safe_stem[:-4].strip(" .")
                     if safe_stem:
-                        suggested = f"{safe_stem[:80]}.webp"
+                        suggested = f"{safe_stem[:80]}{ext}"
                 self._serve_file_with_range(
                     out.output_path,
-                    "image/webp",
+                    "image/gif" if ext == ".gif" else "image/webp",
                     download_name=suggested if dl else None,
                 )
                 return
