@@ -1,0 +1,707 @@
+package com.artongx.ezwebp.core
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.PorterDuff
+import android.media.MediaMetadataRetriever
+import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Android media inspection, frame decoding, cropping, resizing, optimization, and
+ * animated WebP / GIF encoding engine.
+ */
+object MediaConverter {
+
+    private data class DecodedBitmapFrame(
+        val bitmap: Bitmap,
+        val durationMs: Int,
+    )
+
+    suspend fun inspect(file: File): MediaInfo = withContext(Dispatchers.IO) {
+        val ext = file.extension.lowercase()
+        val sizeBytes = file.length()
+        when (ext) {
+            "mp4", "webm", "mov", "mkv", "m4v", "3gp", "avi" -> inspectVideo(file, sizeBytes)
+            "webp" -> inspectWebp(file, sizeBytes)
+            "gif" -> inspectGif(file, sizeBytes)
+            else -> inspectStaticImage(file, sizeBytes)
+        }
+    }
+
+    suspend fun inspectSequence(files: List<File>): MediaInfo = withContext(Dispatchers.IO) {
+        require(files.isNotEmpty()) { "No images selected" }
+        if (files.size == 1) return@withContext inspect(files.first())
+        val first = inspectStaticImage(files.first(), files.sumOf { it.length() })
+        first.copy(
+            name = "${files.size} images",
+            kind = MediaKind.IMAGE_SEQUENCE,
+            fps = 4.0,
+            durationSec = files.size / 4.0,
+            frameCount = files.size,
+            isAnimated = true,
+        )
+    }
+
+    private fun inspectVideo(file: File, sizeBytes: Long): MediaInfo {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 640
+            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 360
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val w = if (rot == 90 || rot == 270) rawH else rawW
+            val h = if (rot == 90 || rot == 270) rawW else rawH
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L
+            val durationSec = max(0.1, durationMs / 1000.0)
+            val frameCountMeta = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull() ?: 0
+            } else 0
+            val fps = if (frameCountMeta > 0 && durationSec > 0.05) {
+                (frameCountMeta / durationSec).coerceIn(1.0, 120.0)
+            } else {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toDoubleOrNull()
+                    ?.takeIf { it in 1.0..120.0 } ?: 30.0
+            }
+            val estFrames = if (frameCountMeta > 0) frameCountMeta else max(1, (durationSec * fps).roundToInt())
+            return MediaInfo(
+                path = file.absolutePath,
+                name = file.name,
+                kind = MediaKind.VIDEO,
+                width = max(1, w),
+                height = max(1, h),
+                fps = fps,
+                durationSec = durationSec,
+                frameCount = estFrames,
+                fileSizeBytes = sizeBytes,
+                isAnimated = true,
+            )
+        } finally {
+            retriever.release()
+        }
+    }
+
+    private fun inspectWebp(file: File, sizeBytes: Long): MediaInfo {
+        val bytes = file.readBytes()
+        val info = WebpInspector.inspect(bytes)
+        return MediaInfo(
+            path = file.absolutePath,
+            name = file.name,
+            kind = if (info.isAnimated) MediaKind.ANIMATED_WEBP else MediaKind.STATIC_IMAGE,
+            width = info.width,
+            height = info.height,
+            fps = if (info.isAnimated) info.fps else 0.0,
+            durationSec = if (info.isAnimated) info.totalDurationSec else 0.0,
+            frameCount = info.frameCount,
+            fileSizeBytes = sizeBytes,
+            isAnimated = info.isAnimated,
+        )
+    }
+
+    private fun inspectGif(file: File, sizeBytes: Long): MediaInfo {
+        val decoded = GifFrameDecoder.decode(file.readBytes(), maxFrames = 600)
+        val isAnim = decoded.frames.size > 1
+        return MediaInfo(
+            path = file.absolutePath,
+            name = file.name,
+            kind = if (isAnim) MediaKind.ANIMATED_GIF else MediaKind.STATIC_IMAGE,
+            width = max(1, decoded.width),
+            height = max(1, decoded.height),
+            fps = if (isAnim) decoded.fps else 0.0,
+            durationSec = if (isAnim) decoded.totalDurationSec else 0.0,
+            frameCount = max(1, decoded.frames.size),
+            fileSizeBytes = sizeBytes,
+            isAnimated = isAnim,
+        )
+    }
+
+    private fun inspectStaticImage(file: File, sizeBytes: Long): MediaInfo {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        return MediaInfo(
+            path = file.absolutePath,
+            name = file.name,
+            kind = MediaKind.STATIC_IMAGE,
+            width = max(1, bounds.outWidth),
+            height = max(1, bounds.outHeight),
+            fps = 0.0,
+            durationSec = 0.0,
+            frameCount = 1,
+            fileSizeBytes = sizeBytes,
+            isAnimated = false,
+        )
+    }
+
+    suspend fun extractPreviewFrame(file: File, timeMs: Long = 0L): Bitmap? = withContext(Dispatchers.IO) {
+        runCatching {
+            val ext = file.extension.lowercase()
+            when (ext) {
+                "mp4", "webm", "mov", "mkv", "m4v", "3gp", "avi" -> {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(file.absolutePath)
+                        val us = max(0L, timeMs) * 1000L
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720)
+                                ?: retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        } else {
+                            retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        }
+                    } finally {
+                        retriever.release()
+                    }
+                }
+                "webp" -> {
+                    val (_, frames) = WebpInspector.extractFrames(file.readBytes())
+                    val first = frames.firstOrNull() ?: return@runCatching null
+                    BitmapFactory.decodeByteArray(first.singleFrameWebp, 0, first.singleFrameWebp.size)
+                }
+                "gif" -> {
+                    val decoded = GifFrameDecoder.decode(file.readBytes(), maxFrames = 1)
+                    val first = decoded.frames.firstOrNull() ?: return@runCatching null
+                    Bitmap.createBitmap(first.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                }
+                else -> BitmapFactory.decodeFile(file.absolutePath)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Decodes a list of frame bitmaps for the Library frame-by-frame Trim sheet (capped for memory safety).
+     */
+    suspend fun decodeFramesForTrim(file: File, maxFrames: Int = 180): List<Bitmap> = withContext(Dispatchers.IO) {
+        val ext = file.extension.lowercase()
+        when (ext) {
+            "webp" -> {
+                val (info, extracted) = WebpInspector.extractFrames(file.readBytes())
+                val canvasBmp = Bitmap.createBitmap(info.width, info.height, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(canvasBmp)
+                val result = mutableListOf<Bitmap>()
+                val step = max(1, (extracted.size + maxFrames - 1) / maxFrames)
+                for ((i, f) in extracted.withIndex()) {
+                    val decoded = BitmapFactory.decodeByteArray(f.singleFrameWebp, 0, f.singleFrameWebp.size)
+                        ?: continue
+                    if (f.disposeToBackground) {
+                        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    } else if (!f.blendAlpha) {
+                        val clearPaint = android.graphics.Paint().apply {
+                            xfermode = android.graphics.PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+                        }
+                        canvas.drawRect(f.x.toFloat(), f.y.toFloat(), (f.x + f.width).toFloat(), (f.y + f.height).toFloat(), clearPaint)
+                    }
+                    canvas.drawBitmap(decoded, f.x.toFloat(), f.y.toFloat(), null)
+                    decoded.recycle()
+                    if (i % step == 0) {
+                        result += scaleForThumb(canvasBmp, 360)
+                    }
+                }
+                canvasBmp.recycle()
+                result
+            }
+            "gif" -> {
+                val decoded = GifFrameDecoder.decode(file.readBytes(), maxFrames = maxFrames)
+                decoded.frames.map { frame ->
+                    val bmp = Bitmap.createBitmap(frame.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                    val scaled = scaleForThumb(bmp, 360)
+                    if (scaled !== bmp) bmp.recycle()
+                    scaled
+                }
+            }
+            else -> emptyList()
+        }
+    }
+
+    suspend fun trimAnimatedFile(
+        sourceFile: File,
+        startFrame: Int,
+        endFrame: Int,
+        outputFile: File,
+        onProgress: (ConvertProgress) -> Unit = {},
+    ): ConvertResult = withContext(Dispatchers.IO) {
+        val origSize = sourceFile.length()
+        val ext = sourceFile.extension.lowercase()
+        onProgress(ConvertProgress("Reading frames…", fraction = 0.1f))
+
+        if (ext == "webp") {
+            val (info, extracted) = WebpInspector.extractFrames(sourceFile.readBytes())
+            val start = startFrame.coerceIn(0, max(0, extracted.size - 1))
+            val end = endFrame.coerceIn(start, max(0, extracted.size - 1))
+            val canvasBmp = Bitmap.createBitmap(info.width, info.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(canvasBmp)
+            val inputs = mutableListOf<WebpMuxer.FrameInput>()
+
+            for (i in 0..end) {
+                val f = extracted[i]
+                val decoded = BitmapFactory.decodeByteArray(f.singleFrameWebp, 0, f.singleFrameWebp.size)
+                    ?: continue
+                if (f.disposeToBackground) {
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                }
+                canvas.drawBitmap(decoded, f.x.toFloat(), f.y.toFloat(), null)
+                decoded.recycle()
+
+                if (i >= start) {
+                    val compressed = compressSingleWebp(canvasBmp, quality = 90, lossless = false)
+                    inputs += WebpMuxer.FrameInput(
+                        singleFrameWebp = compressed,
+                        durationMs = max(10, f.durationMs),
+                        width = info.width,
+                        height = info.height,
+                    )
+                    val done = i - start + 1
+                    val total = end - start + 1
+                    onProgress(ConvertProgress("Trimming frames…", done, total, 0.2f + 0.7f * done / total))
+                }
+            }
+            canvasBmp.recycle()
+
+            val muxed = WebpMuxer.muxAnimatedWebp(info.width, info.height, inputs, loopCount = info.loopCount)
+            outputFile.parentFile?.mkdirs()
+            outputFile.writeBytes(muxed)
+            val totalMs = inputs.sumOf { it.durationMs }
+            val fps = if (totalMs > 0) (inputs.size * 1000.0) / totalMs else 0.0
+            onProgress(ConvertProgress("Done", inputs.size, inputs.size, 1f))
+            ConvertResult(
+                outputPath = outputFile.absolutePath,
+                outputFormat = OutputFormat.WEBP,
+                width = info.width,
+                height = info.height,
+                frameCount = inputs.size,
+                fps = fps,
+                durationSec = totalMs / 1000.0,
+                fileSizeBytes = outputFile.length(),
+                originalSizeBytes = origSize,
+                usedQuality = 90,
+                targetMet = true,
+            )
+        } else {
+            val decoded = GifFrameDecoder.decode(sourceFile.readBytes(), maxFrames = 600)
+            val start = startFrame.coerceIn(0, max(0, decoded.frames.size - 1))
+            val end = endFrame.coerceIn(start, max(0, decoded.frames.size - 1))
+            val sliced = decoded.frames.subList(start, end + 1).map {
+                GifEncoder.Frame(it.argb, it.delayMs)
+            }
+            onProgress(ConvertProgress("Encoding trimmed GIF…", 0, sliced.size, 0.5f))
+            val bytes = GifEncoder.encode(decoded.width, decoded.height, sliced, decoded.loopCount, maxColors = 192)
+            outputFile.parentFile?.mkdirs()
+            outputFile.writeBytes(bytes)
+            val totalMs = sliced.sumOf { it.delayMs }
+            val fps = if (totalMs > 0) (sliced.size * 1000.0) / totalMs else 0.0
+            onProgress(ConvertProgress("Done", sliced.size, sliced.size, 1f))
+            ConvertResult(
+                outputPath = outputFile.absolutePath,
+                outputFormat = OutputFormat.GIF,
+                width = decoded.width,
+                height = decoded.height,
+                frameCount = sliced.size,
+                fps = fps,
+                durationSec = totalMs / 1000.0,
+                fileSizeBytes = outputFile.length(),
+                originalSizeBytes = origSize,
+                usedQuality = 90,
+                targetMet = true,
+            )
+        }
+    }
+
+    suspend fun convert(
+        sources: List<File>,
+        info: MediaInfo,
+        options: ConvertOptions,
+        outputFile: File,
+        onProgress: (ConvertProgress) -> Unit = {},
+    ): ConvertResult = withContext(Dispatchers.IO) {
+        require(sources.isNotEmpty()) { "No input media" }
+        val origSize = sources.sumOf { it.length() }
+
+        onProgress(ConvertProgress("Decoding frames…", fraction = 0.05f))
+        val rawFrames = decodeFrames(sources, info, options, onProgress)
+        require(rawFrames.isNotEmpty()) { "Could not decode any frames from source" }
+
+        // Apply crop before resize (matches Windows EzWEBP)
+        val crop = ConvertMath.normalizeCrop(
+            options.crop?.x,
+            options.crop?.y,
+            options.crop?.width,
+            options.crop?.height,
+            rawFrames.first().bitmap.width,
+            rawFrames.first().bitmap.height,
+        )
+
+        val baseW = crop?.width ?: rawFrames.first().bitmap.width
+        val baseH = crop?.height ?: rawFrames.first().bitmap.height
+        var (targetW, targetH) = ConvertMath.computeTargetDimensions(
+            srcW = baseW,
+            srcH = baseH,
+            reqW = options.targetWidth,
+            reqH = options.targetHeight,
+            keepAspect = options.keepAspect,
+            scalePercent = options.scalePercent,
+        )
+
+        // Apply frame skip, reverse, and boomerang ordering
+        val orderedIndices = ConvertMath.buildFrameIndices(
+            totalFrames = rawFrames.size,
+            trimStartIdx = 0,
+            trimEndIdx = rawFrames.size - 1,
+            dropEvery = options.dropEvery,
+            reverse = options.reverse,
+            boomerang = options.boomerang,
+        )
+
+        val speed = options.speed.coerceIn(0.25, 4.0)
+        val prepared = orderedIndices.map { idx ->
+            val src = rawFrames[idx]
+            val cropped = if (crop != null) {
+                Bitmap.createBitmap(
+                    src.bitmap,
+                    crop.x.coerceIn(0, src.bitmap.width - 1),
+                    crop.y.coerceIn(0, src.bitmap.height - 1),
+                    crop.width.coerceIn(1, src.bitmap.width - crop.x.coerceIn(0, src.bitmap.width - 1)),
+                    crop.height.coerceIn(1, src.bitmap.height - crop.y.coerceIn(0, src.bitmap.height - 1)),
+                )
+            } else {
+                src.bitmap
+            }
+            val scaled = if (cropped.width != targetW || cropped.height != targetH) {
+                Bitmap.createScaledBitmap(cropped, targetW, targetH, true).also {
+                    if (cropped !== src.bitmap) cropped.recycle()
+                }
+            } else {
+                cropped
+            }
+            val dur = max(20, (src.durationMs / speed).roundToInt())
+            DecodedBitmapFrame(scaled, dur)
+        }
+
+        // Recycle any unused raw bitmaps
+        val keptSet = prepared.map { it.bitmap }.toHashSet()
+        for (rf in rawFrames) {
+            if (rf.bitmap !in keptSet && !rf.bitmap.isRecycled) {
+                rf.bitmap.recycle()
+            }
+        }
+
+        var usedQuality = (options.quality + options.effort.qualityBias).coerceIn(10, 100)
+        var encodedBytes: ByteArray
+        var finalW = targetW
+        var finalH = targetH
+        var targetMet = true
+
+        val targetBytes = options.targetSizeKb?.takeIf { it > 0 }?.times(1024L)
+
+        try {
+            if (targetBytes == null || options.lossless) {
+                encodedBytes = encodeFrames(prepared, options, usedQuality, onProgress)
+                if (targetBytes != null && encodedBytes.size > targetBytes) {
+                    targetMet = false
+                }
+            } else {
+                // Target file size optimizer: binary search quality, then progressive downscale
+                var bestBytes = encodeFrames(prepared, options, usedQuality, onProgress)
+                var bestQuality = usedQuality
+                if (bestBytes.size > targetBytes) {
+                    var lo = 12
+                    var hi = usedQuality - 1
+                    var foundUnder = false
+                    while (lo <= hi) {
+                        val mid = (lo + hi) / 2
+                        onProgress(ConvertProgress("Optimizing size (q$mid)…", fraction = 0.72f))
+                        val candidate = encodeFrames(prepared, options, mid, onProgress = {})
+                        if (candidate.size <= targetBytes) {
+                            bestBytes = candidate
+                            bestQuality = mid
+                            foundUnder = true
+                            lo = mid + 1
+                        } else {
+                            if (candidate.size < bestBytes.size) {
+                                bestBytes = candidate
+                                bestQuality = mid
+                            }
+                            hi = mid - 1
+                        }
+                    }
+
+                    // If still over budget, progressively downscale dimensions
+                    var scaleFactor = 0.85f
+                    var attempts = 0
+                    while (!foundUnder && bestBytes.size > targetBytes && attempts < 4) {
+                        attempts++
+                        val newW = max(64, (targetW * scaleFactor).roundToInt() and 0xFFFE)
+                        val newH = max(64, (targetH * scaleFactor).roundToInt() and 0xFFFE)
+                        onProgress(ConvertProgress("Resizing to ${newW}×${newH}…", fraction = 0.85f))
+                        val shrunk = prepared.map { f ->
+                            DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, newW, newH, true), f.durationMs)
+                        }
+                        try {
+                            val candidate = encodeFrames(shrunk, options, bestQuality.coerceAtLeast(24), onProgress = {})
+                            if (candidate.size < bestBytes.size) {
+                                bestBytes = candidate
+                                finalW = newW
+                                finalH = newH
+                            }
+                            if (candidate.size <= targetBytes) {
+                                foundUnder = true
+                            }
+                        } finally {
+                            shrunk.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                        }
+                        scaleFactor *= 0.8f
+                    }
+                    targetMet = foundUnder || bestBytes.size <= targetBytes
+                }
+                encodedBytes = bestBytes
+                usedQuality = bestQuality
+            }
+        } finally {
+            prepared.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+        }
+
+        outputFile.parentFile?.mkdirs()
+        outputFile.writeBytes(encodedBytes)
+
+        val totalMs = prepared.sumOf { it.durationMs }
+        val outFps = if (prepared.size > 1 && totalMs > 0) (prepared.size * 1000.0) / totalMs else 0.0
+        onProgress(ConvertProgress("Done", prepared.size, prepared.size, 1f))
+
+        ConvertResult(
+            outputPath = outputFile.absolutePath,
+            outputFormat = options.outputFormat,
+            width = finalW,
+            height = finalH,
+            frameCount = prepared.size,
+            fps = outFps,
+            durationSec = if (prepared.size > 1) totalMs / 1000.0 else 0.0,
+            fileSizeBytes = outputFile.length(),
+            originalSizeBytes = origSize,
+            usedQuality = usedQuality,
+            targetMet = targetMet,
+        )
+    }
+
+    private fun decodeFrames(
+        sources: List<File>,
+        info: MediaInfo,
+        options: ConvertOptions,
+        onProgress: (ConvertProgress) -> Unit,
+    ): List<DecodedBitmapFrame> {
+        return when (info.kind) {
+            MediaKind.IMAGE_SEQUENCE -> {
+                val targetFps = (options.fps ?: 4).coerceIn(1, 60)
+                val durMs = max(20, (1000.0 / targetFps).roundToInt())
+                sources.mapIndexedNotNull { idx, f ->
+                    val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: return@mapIndexedNotNull null
+                    onProgress(ConvertProgress("Loading images…", idx + 1, sources.size, 0.05f + 0.35f * (idx + 1) / sources.size))
+                    DecodedBitmapFrame(bmp, durMs)
+                }
+            }
+            MediaKind.VIDEO -> decodeVideoFrames(sources.first(), info, options, onProgress)
+            MediaKind.ANIMATED_WEBP -> decodeAnimatedWebpFrames(sources.first(), options, onProgress)
+            MediaKind.ANIMATED_GIF -> decodeAnimatedGifFrames(sources.first(), options, onProgress)
+            MediaKind.STATIC_IMAGE -> {
+                val bmp = BitmapFactory.decodeFile(sources.first().absolutePath)
+                    ?: error("Could not decode image")
+                listOf(DecodedBitmapFrame(bmp, 100))
+            }
+        }
+    }
+
+    private fun decodeVideoFrames(
+        file: File,
+        info: MediaInfo,
+        options: ConvertOptions,
+        onProgress: (ConvertProgress) -> Unit,
+    ): List<DecodedBitmapFrame> {
+        val retriever = MediaMetadataRetriever()
+        val frames = mutableListOf<DecodedBitmapFrame>()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            val startSec = options.trimStartSec.coerceIn(0.0, max(0.0, info.durationSec - 0.1))
+            val endSec = (options.trimEndSec ?: info.durationSec).coerceIn(startSec + 0.1, max(startSec + 0.1, info.durationSec))
+            val clipSec = endSec - startSec
+
+            val desiredFps = (options.fps?.toDouble() ?: info.fps).coerceIn(1.0, 30.0)
+            val maxAllowedFrames = 180
+            val effectiveFps = min(desiredFps, maxAllowedFrames / max(0.5, clipSec))
+            val count = max(1, (clipSec * effectiveFps).roundToInt().coerceAtMost(maxAllowedFrames))
+            val stepUs = ((clipSec * 1_000_000.0) / count).toLong().coerceAtLeast(16_666L)
+            val frameDurMs = max(20, (1000.0 / effectiveFps).roundToInt())
+
+            for (i in 0 until count) {
+                val timeUs = (startSec * 1_000_000.0).toLong() + i * stepUs
+                val bmp = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (bmp != null) {
+                    frames += DecodedBitmapFrame(bmp, frameDurMs)
+                }
+                onProgress(ConvertProgress("Extracting video frames…", i + 1, count, 0.05f + 0.45f * (i + 1) / count))
+            }
+        } finally {
+            retriever.release()
+        }
+        return frames
+    }
+
+    private fun decodeAnimatedWebpFrames(
+        file: File,
+        options: ConvertOptions,
+        onProgress: (ConvertProgress) -> Unit,
+    ): List<DecodedBitmapFrame> {
+        val (info, extracted) = WebpInspector.extractFrames(file.readBytes())
+        val totalMs = extracted.sumOf { it.durationMs }.coerceAtLeast(1)
+        val startMs = (options.trimStartSec * 1000.0).toInt().coerceIn(0, totalMs)
+        val endMs = if (options.trimEndSec != null) {
+            (options.trimEndSec * 1000.0).toInt().coerceIn(startMs + 10, totalMs)
+        } else totalMs
+
+        val canvasBmp = Bitmap.createBitmap(info.width, info.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(canvasBmp)
+        val out = mutableListOf<DecodedBitmapFrame>()
+        var elapsed = 0
+        var lastKeptElapsed = -10_000
+        val minSpacingMs = options.fps?.let { (1000.0 / it).roundToInt() } ?: 0
+
+        for ((i, f) in extracted.withIndex()) {
+            val decoded = BitmapFactory.decodeByteArray(f.singleFrameWebp, 0, f.singleFrameWebp.size)
+            if (decoded != null) {
+                if (f.disposeToBackground) {
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                }
+                canvas.drawBitmap(decoded, f.x.toFloat(), f.y.toFloat(), null)
+                decoded.recycle()
+            }
+            val frameEnd = elapsed + f.durationMs
+            val inTrim = frameEnd >= startMs && elapsed <= endMs
+            if (inTrim) {
+                if (minSpacingMs > 0 && out.isNotEmpty() && (elapsed - lastKeptElapsed) < minSpacingMs) {
+                    // Fold skipped duration into previous frame
+                    val prev = out.removeAt(out.lastIndex)
+                    out += prev.copy(durationMs = prev.durationMs + f.durationMs)
+                } else {
+                    out += DecodedBitmapFrame(canvasBmp.copy(Bitmap.Config.ARGB_8888, false), f.durationMs)
+                    lastKeptElapsed = elapsed
+                }
+            }
+            elapsed = frameEnd
+            onProgress(ConvertProgress("Reading WebP frames…", i + 1, extracted.size, 0.05f + 0.4f * (i + 1) / extracted.size))
+        }
+        canvasBmp.recycle()
+        return out
+    }
+
+    private fun decodeAnimatedGifFrames(
+        file: File,
+        options: ConvertOptions,
+        onProgress: (ConvertProgress) -> Unit,
+    ): List<DecodedBitmapFrame> {
+        val decoded = GifFrameDecoder.decode(file.readBytes(), maxFrames = 300)
+        val totalMs = decoded.frames.sumOf { it.delayMs }.coerceAtLeast(1)
+        val startMs = (options.trimStartSec * 1000.0).toInt().coerceIn(0, totalMs)
+        val endMs = if (options.trimEndSec != null) {
+            (options.trimEndSec * 1000.0).toInt().coerceIn(startMs + 10, totalMs)
+        } else totalMs
+
+        val out = mutableListOf<DecodedBitmapFrame>()
+        var elapsed = 0
+        var lastKeptElapsed = -10_000
+        val minSpacingMs = options.fps?.let { (1000.0 / it).roundToInt() } ?: 0
+
+        for ((i, f) in decoded.frames.withIndex()) {
+            val frameEnd = elapsed + f.delayMs
+            val inTrim = frameEnd >= startMs && elapsed <= endMs
+            if (inTrim) {
+                if (minSpacingMs > 0 && out.isNotEmpty() && (elapsed - lastKeptElapsed) < minSpacingMs) {
+                    val prev = out.removeAt(out.lastIndex)
+                    out += prev.copy(durationMs = prev.durationMs + f.delayMs)
+                } else {
+                    val bmp = Bitmap.createBitmap(f.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                    out += DecodedBitmapFrame(bmp, f.delayMs)
+                    lastKeptElapsed = elapsed
+                }
+            }
+            elapsed = frameEnd
+            onProgress(ConvertProgress("Reading GIF frames…", i + 1, decoded.frames.size, 0.05f + 0.4f * (i + 1) / decoded.frames.size))
+        }
+        return out
+    }
+
+    private fun encodeFrames(
+        frames: List<DecodedBitmapFrame>,
+        options: ConvertOptions,
+        quality: Int,
+        onProgress: (ConvertProgress) -> Unit,
+    ): ByteArray {
+        val w = frames.first().bitmap.width
+        val h = frames.first().bitmap.height
+        return when (options.outputFormat) {
+            OutputFormat.WEBP -> {
+                val inputs = frames.mapIndexed { idx, f ->
+                    val bytes = compressSingleWebp(f.bitmap, quality, options.lossless)
+                    onProgress(
+                        ConvertProgress(
+                            "Encoding WebP…",
+                            idx + 1,
+                            frames.size,
+                            0.5f + 0.48f * (idx + 1) / frames.size,
+                        ),
+                    )
+                    WebpMuxer.FrameInput(bytes, f.durationMs, f.bitmap.width, f.bitmap.height)
+                }
+                WebpMuxer.muxAnimatedWebp(w, h, inputs, loopCount = options.loopCount)
+            }
+            OutputFormat.GIF -> {
+                val gifFrames = frames.mapIndexed { idx, f ->
+                    val pixels = IntArray(w * h)
+                    f.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                    onProgress(
+                        ConvertProgress(
+                            "Encoding GIF…",
+                            idx + 1,
+                            frames.size,
+                            0.5f + 0.25f * (idx + 1) / frames.size,
+                        ),
+                    )
+                    GifEncoder.Frame(pixels, f.durationMs)
+                }
+                val colorBudget = when {
+                    quality >= 85 -> 255
+                    quality >= 65 -> 160
+                    quality >= 45 -> 96
+                    else -> 64
+                }
+                onProgress(ConvertProgress("Compressing GIF palette…", frames.size, frames.size, 0.85f))
+                GifEncoder.encode(w, h, gifFrames, loopCount = options.loopCount, maxColors = colorBudget)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun compressSingleWebp(bitmap: Bitmap, quality: Int, lossless: Boolean): ByteArray {
+        val out = ByteArrayOutputStream()
+        val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (lossless) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            Bitmap.CompressFormat.WEBP
+        }
+        val q = if (lossless) 100 else quality.coerceIn(1, 100)
+        bitmap.compress(format, q, out)
+        return out.toByteArray()
+    }
+
+    private fun scaleForThumb(src: Bitmap, maxEdge: Int): Bitmap {
+        val longest = max(src.width, src.height)
+        if (longest <= maxEdge) return src.copy(Bitmap.Config.ARGB_8888, false)
+        val scale = maxEdge.toFloat() / longest
+        val nw = max(1, (src.width * scale).roundToInt())
+        val nh = max(1, (src.height * scale).roundToInt())
+        return Bitmap.createScaledBitmap(src, nw, nh, true)
+    }
+}

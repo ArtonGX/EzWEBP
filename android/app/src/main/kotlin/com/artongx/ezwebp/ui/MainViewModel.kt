@@ -1,0 +1,973 @@
+package com.artongx.ezwebp.ui
+
+import android.app.Application
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import androidx.compose.ui.geometry.Offset
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.artongx.ezwebp.BuildConfig
+import com.artongx.ezwebp.core.ChangelogSection
+import com.artongx.ezwebp.core.ConvertMath
+import com.artongx.ezwebp.core.ConvertOptions
+import com.artongx.ezwebp.core.ConvertProgress
+import com.artongx.ezwebp.core.ConvertResult
+import com.artongx.ezwebp.core.CropRect
+import com.artongx.ezwebp.core.EffortLevel
+import com.artongx.ezwebp.core.MediaClipOption
+import com.artongx.ezwebp.core.MediaConverter
+import com.artongx.ezwebp.core.MediaDownloader
+import com.artongx.ezwebp.core.MediaInfo
+import com.artongx.ezwebp.core.MediaKind
+import com.artongx.ezwebp.core.OptimizePreset
+import com.artongx.ezwebp.core.OutputFormat
+import com.artongx.ezwebp.core.ResolveResult
+import com.artongx.ezwebp.core.UpdateChecker
+import com.artongx.ezwebp.core.UpdateInfo
+import com.artongx.ezwebp.data.AppSettings
+import com.artongx.ezwebp.data.LibraryItem
+import com.artongx.ezwebp.data.LibraryRepository
+import com.artongx.ezwebp.data.LibrarySnapshot
+import com.artongx.ezwebp.data.SettingsStore
+import com.artongx.ezwebp.data.ThemeMode
+import com.artongx.ezwebp.ui.components.OledEclipseEvent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+
+enum class AppTab { EDITOR, LIBRARY }
+enum class PreviewPane { SOURCE, OUTPUT }
+enum class LibrarySort(val label: String) {
+    NEWEST("Newest"),
+    NAME("Name"),
+    SIZE("Size"),
+}
+
+sealed class LibraryFilter {
+    data object All : LibraryFilter()
+    data object Favorites : LibraryFilter()
+    data object Unsorted : LibraryFilter()
+    data class Folder(val name: String) : LibraryFilter()
+}
+
+data class MultiClipPickerState(
+    val title: String,
+    val clips: List<MediaClipOption>,
+)
+
+data class TrimSheetState(
+    val item: LibraryItem,
+    val frames: List<Bitmap>,
+    val isLoading: Boolean,
+    val isSaving: Boolean,
+    val startIdx: Int,
+    val endIdx: Int,
+    val statusText: String,
+)
+
+data class EzUiState(
+    val activeTab: AppTab = AppTab.EDITOR,
+    val settings: AppSettings = AppSettings(),
+    val urlInput: String = "",
+    val isFetching: Boolean = false,
+    val fetchStatus: String = "",
+    val fetchProgress: Float = 0f,
+    val fetchError: String? = null,
+    val multiClipPicker: MultiClipPickerState? = null,
+
+    // Editor state
+    val sourceFiles: List<File> = emptyList(),
+    val mediaInfo: MediaInfo? = null,
+    val sourcePreviewBitmap: Bitmap? = null,
+    val options: ConvertOptions = ConvertOptions(),
+    val activePreset: OptimizePreset? = OptimizePreset.BALANCED,
+    val cropActive: Boolean = false,
+    val cropAspect: Float? = null,
+    val showCheckerboard: Boolean = false,
+    val previewPane: PreviewPane = PreviewPane.SOURCE,
+    val isConverting: Boolean = false,
+    val convertProgress: ConvertProgress? = null,
+    val convertResult: ConvertResult? = null,
+    val convertError: String? = null,
+    val outputFileName: String = "",
+    val outputFolder: String = "",
+    val savedLibraryItem: LibraryItem? = null,
+    val copyReadyPulse: Int = 0,
+    val moreOptionsExpanded: Boolean = false,
+    val saveExtrasExpanded: Boolean = false,
+    val editingLibraryItem: LibraryItem? = null,
+
+    // Library state
+    val library: LibrarySnapshot = LibrarySnapshot(emptyList(), emptyList(), 0, 0),
+    val libraryFilter: LibraryFilter = LibraryFilter.All,
+    val librarySearch: String = "",
+    val librarySort: LibrarySort = LibrarySort.NEWEST,
+    val selectMode: Boolean = false,
+    val selectedRelPaths: Set<String> = emptySet(),
+    val lightboxItem: LibraryItem? = null,
+    val trimSheet: TrimSheetState? = null,
+
+    // Chrome / overlays
+    val showSettings: Boolean = false,
+    val tourStep: Int? = null,
+    val whatsNewSection: ChangelogSection? = null,
+    val updateChecking: Boolean = false,
+    val updateInfo: UpdateInfo? = null,
+    val updateError: String? = null,
+    val eclipseEvent: OledEclipseEvent? = null,
+    val toastMessage: String? = null,
+    val toastId: Long = 0L,
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val settingsStore = SettingsStore(application)
+    val libraryRepo = LibraryRepository(LibraryRepository.defaultRoot(application))
+    private val importsDir = File(application.cacheDir, "imports").also { it.mkdirs() }
+    private val exportsDir = File(application.cacheDir, "exports").also { it.mkdirs() }
+
+    private val _state = MutableStateFlow(EzUiState(settings = settingsStore.settings.value))
+    val state: StateFlow<EzUiState> = _state.asStateFlow()
+
+    private val changelogMarkdown: String by lazy {
+        runCatching {
+            application.assets.open("CHANGELOG.md").bufferedReader().use { it.readText() }
+        }.getOrDefault("")
+    }
+
+    init {
+        viewModelScope.launch {
+            settingsStore.settings.collect { s ->
+                _state.update { it.copy(settings = s) }
+            }
+        }
+        refreshLibrary()
+        checkStartupFlow()
+    }
+
+    private fun checkStartupFlow() {
+        val current = BuildConfig.VERSION_NAME
+        val s = settingsStore.settings.value
+
+        if (!s.tutorialCompleted) {
+            _state.update { it.copy(tourStep = 0) }
+        } else if (s.lastSeenVersion.isNotBlank()) {
+            val section = UpdateChecker.getChangelogForVersion(changelogMarkdown, current)
+            if (UpdateChecker.isFeatureRelease(s.lastSeenVersion, current, section) && section != null) {
+                _state.update { it.copy(whatsNewSection = section) }
+            }
+        }
+
+        if (s.lastSeenVersion != current) {
+            settingsStore.update { it.copy(lastSeenVersion = current) }
+        }
+
+        if (s.checkUpdatesOnStartup) {
+            checkForUpdates(silentIfCurrent = true)
+        }
+    }
+
+    fun showToast(message: String) {
+        _state.update { it.copy(toastMessage = message, toastId = System.nanoTime()) }
+    }
+
+    fun clearToast() {
+        _state.update { it.copy(toastMessage = null) }
+    }
+
+    fun setTab(tab: AppTab) {
+        _state.update { it.copy(activeTab = tab) }
+        if (tab == AppTab.LIBRARY) refreshLibrary()
+    }
+
+    // ---- Theme & Pure Black OLED ----
+    fun quickToggleTheme() {
+        val current = _state.value.settings.theme
+        val next = when (current) {
+            ThemeMode.LIGHT -> ThemeMode.DARK
+            ThemeMode.DARK -> ThemeMode.LIGHT
+            ThemeMode.OLED -> ThemeMode.DARK
+        }
+        settingsStore.update { it.copy(theme = next) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        settingsStore.update { it.copy(theme = mode) }
+    }
+
+    fun triggerOledEclipse(origin: Offset, enteringOled: Boolean) {
+        _state.update {
+            it.copy(
+                eclipseEvent = OledEclipseEvent(
+                    id = System.nanoTime(),
+                    origin = origin,
+                    enteringOled = enteringOled,
+                ),
+            )
+        }
+        val next = if (enteringOled) ThemeMode.OLED else ThemeMode.DARK
+        settingsStore.update { it.copy(theme = next) }
+        showToast(if (enteringOled) "Pure Black OLED enabled" else "OLED mode off")
+    }
+
+    fun clearEclipseEvent() {
+        _state.update { it.copy(eclipseEvent = null) }
+    }
+
+    // ---- Settings ----
+    fun openSettings() {
+        _state.update { it.copy(showSettings = true) }
+    }
+
+    fun closeSettings() {
+        _state.update { it.copy(showSettings = false) }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        settingsStore.update(transform)
+    }
+
+    fun openWhatsNew() {
+        val section = UpdateChecker.getChangelogForVersion(changelogMarkdown, BuildConfig.VERSION_NAME)
+            ?: UpdateChecker.parseChangelogSections(changelogMarkdown).firstOrNull()
+        if (section != null) {
+            _state.update { it.copy(whatsNewSection = section, showSettings = false) }
+        }
+    }
+
+    fun dismissWhatsNew() {
+        _state.update { it.copy(whatsNewSection = null) }
+    }
+
+    // ---- Interactive Spotlight Tour ----
+    fun startTour() {
+        _state.update { it.copy(showSettings = false, activeTab = AppTab.EDITOR, tourStep = 0) }
+    }
+
+    fun advanceTour() {
+        val current = _state.value.tourStep ?: return
+        val next = current + 1
+        if (next >= 5) {
+            dismissTour()
+            return
+        }
+        val targetTab = when (next) {
+            2 -> AppTab.LIBRARY
+            else -> AppTab.EDITOR
+        }
+        _state.update { it.copy(tourStep = next, activeTab = targetTab) }
+    }
+
+    fun dismissTour() {
+        settingsStore.update { it.copy(tutorialCompleted = true) }
+        _state.update { it.copy(tourStep = null) }
+    }
+
+    // ---- Updates ----
+    fun checkForUpdates(silentIfCurrent: Boolean = false) {
+        viewModelScope.launch {
+            _state.update { it.copy(updateChecking = true, updateError = null) }
+            val result = UpdateChecker.checkForUpdates(BuildConfig.GITHUB_REPO, BuildConfig.VERSION_NAME)
+            result.onSuccess { info ->
+                _state.update { it.copy(updateChecking = false, updateInfo = info) }
+                if (!silentIfCurrent) {
+                    showToast(if (info.updateAvailable) "Update v${info.latestVersion} available" else "You're up to date")
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(updateChecking = false, updateError = err.message ?: "Update check failed") }
+                if (!silentIfCurrent) {
+                    showToast("Couldn't check updates")
+                }
+            }
+        }
+    }
+
+    // ---- Incoming Android Share Intents ----
+    fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val type = intent.type.orEmpty()
+                if (type.startsWith("text/")) {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+                    val url = MediaDownloader.extractFirstUrl(sharedText)
+                    if (url != null) {
+                        _state.update { it.copy(activeTab = AppTab.EDITOR, urlInput = url) }
+                        fetchUrl(url)
+                    }
+                } else {
+                    val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (uri != null) {
+                        loadFromUris(listOf(uri))
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!uris.isNullOrEmpty()) {
+                    loadFromUris(uris)
+                }
+            }
+        }
+    }
+
+    // ---- URL Fetching ----
+    fun setUrlInput(value: String) {
+        _state.update { it.copy(urlInput = value, fetchError = null) }
+    }
+
+    fun fetchUrl(overrideUrl: String? = null) {
+        val raw = (overrideUrl ?: _state.value.urlInput).trim()
+        if (raw.isEmpty()) {
+            _state.update { it.copy(fetchError = "Paste a video, GIF, or image URL") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isFetching = true,
+                    fetchError = null,
+                    fetchStatus = "Connecting…",
+                    fetchProgress = 0.05f,
+                )
+            }
+            val result = MediaDownloader.resolveAndDownload(raw, importsDir) { status, prog ->
+                _state.update { it.copy(fetchStatus = status, fetchProgress = prog) }
+            }
+            result.onSuccess { resolved ->
+                when (resolved) {
+                    is ResolveResult.Ready -> {
+                        _state.update { it.copy(isFetching = false, fetchStatus = "", fetchProgress = 0f) }
+                        loadSourceFiles(listOf(resolved.file), editingItem = null)
+                    }
+                    is ResolveResult.MultipleClips -> {
+                        _state.update {
+                            it.copy(
+                                isFetching = false,
+                                fetchStatus = "",
+                                multiClipPicker = MultiClipPickerState(resolved.title, resolved.clips),
+                            )
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isFetching = false,
+                        fetchStatus = "",
+                        fetchError = err.message ?: "Failed to download media",
+                    )
+                }
+            }
+        }
+    }
+
+    fun pickClip(clip: MediaClipOption) {
+        _state.update { it.copy(multiClipPicker = null, isFetching = true, fetchStatus = "Downloading clip…") }
+        viewModelScope.launch {
+            MediaDownloader.downloadClip(clip, importsDir) { status, prog ->
+                _state.update { it.copy(fetchStatus = status, fetchProgress = prog) }
+            }.onSuccess { file ->
+                _state.update { it.copy(isFetching = false, fetchStatus = "") }
+                loadSourceFiles(listOf(file), editingItem = null)
+            }.onFailure { err ->
+                _state.update { it.copy(isFetching = false, fetchStatus = "", fetchError = err.message) }
+            }
+        }
+    }
+
+    fun dismissClipPicker() {
+        _state.update { it.copy(multiClipPicker = null) }
+    }
+
+    // ---- Media Loading ----
+    fun loadFromUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(isFetching = true, fetchStatus = "Importing…", fetchError = null, activeTab = AppTab.EDITOR) }
+            val files = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri -> copyUriToCache(uri) }
+            }
+            _state.update { it.copy(isFetching = false, fetchStatus = "") }
+            if (files.isNotEmpty()) {
+                loadSourceFiles(files, editingItem = null)
+            } else {
+                showToast("Couldn't read selected file")
+            }
+        }
+    }
+
+    fun openLibraryItemInEditor(item: LibraryItem) {
+        val file = File(item.absolutePath)
+        if (!file.exists()) {
+            showToast("File no longer exists")
+            refreshLibrary()
+            return
+        }
+        _state.update { it.copy(activeTab = AppTab.EDITOR, lightboxItem = null) }
+        loadSourceFiles(listOf(file), editingItem = item)
+    }
+
+    private fun loadSourceFiles(files: List<File>, editingItem: LibraryItem?) {
+        viewModelScope.launch {
+            runCatching {
+                val info = if (files.size > 1) {
+                    MediaConverter.inspectSequence(files)
+                } else {
+                    MediaConverter.inspect(files.first())
+                }
+                val thumb = MediaConverter.extractPreviewFrame(files.first(), 0L)
+                Triple(info, thumb, files)
+            }.onSuccess { (info, thumb, list) ->
+                val defaultFmt = if (editingItem?.extension == "gif") OutputFormat.GIF else OutputFormat.WEBP
+                val defaultStem = editingItem?.stem ?: list.first().nameWithoutExtension
+                val defaultFolder = editingItem?.folder ?: _state.value.settings.defaultFolder
+                _state.update {
+                    it.copy(
+                        sourceFiles = list,
+                        mediaInfo = info,
+                        sourcePreviewBitmap = thumb,
+                        options = ConvertOptions(
+                            outputFormat = defaultFmt,
+                            quality = 75,
+                            effort = EffortLevel.BALANCED,
+                            scalePercent = 100,
+                            trimStartSec = 0.0,
+                            trimEndSec = if (info.isAnimated) info.durationSec else null,
+                            crop = null,
+                        ),
+                        activePreset = if (editingItem != null) null else OptimizePreset.BALANCED,
+                        cropActive = false,
+                        cropAspect = null,
+                        previewPane = PreviewPane.SOURCE,
+                        convertResult = null,
+                        convertError = null,
+                        savedLibraryItem = null,
+                        outputFileName = defaultStem,
+                        outputFolder = defaultFolder,
+                        editingLibraryItem = editingItem,
+                        saveExtrasExpanded = false,
+                    )
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "Unsupported media file")
+            }
+        }
+    }
+
+    fun resetEditor() {
+        val editing = _state.value.editingLibraryItem
+        _state.update {
+            it.copy(
+                sourceFiles = emptyList(),
+                mediaInfo = null,
+                sourcePreviewBitmap = null,
+                cropActive = false,
+                convertResult = null,
+                convertError = null,
+                savedLibraryItem = null,
+                editingLibraryItem = null,
+                activeTab = if (editing != null) AppTab.LIBRARY else AppTab.EDITOR,
+                previewPane = PreviewPane.SOURCE,
+                fetchError = null,
+            )
+        }
+    }
+
+    // ---- Editor Controls ----
+    fun setPreviewPane(pane: PreviewPane) {
+        _state.update { it.copy(previewPane = pane) }
+    }
+
+    fun toggleCheckerboard() {
+        _state.update { it.copy(showCheckerboard = !it.showCheckerboard) }
+    }
+
+    fun toggleCropMode() {
+        val info = _state.value.mediaInfo ?: return
+        _state.update { s ->
+            val nextActive = !s.cropActive
+            val nextCrop = s.options.crop ?: CropRect(0, 0, info.width, info.height)
+            s.copy(
+                cropActive = nextActive,
+                previewPane = PreviewPane.SOURCE,
+                options = if (nextActive) s.options.copy(crop = nextCrop) else s.options,
+            )
+        }
+    }
+
+    fun setCropRect(rect: CropRect?) {
+        _state.update { it.copy(options = it.options.copy(crop = rect)) }
+    }
+
+    fun setCropAspect(aspect: Float?) {
+        val info = _state.value.mediaInfo ?: return
+        val current = _state.value.options.crop ?: CropRect(0, 0, info.width, info.height)
+        val clamped = ConvertMath.clampCropToAspect(current, info.width, info.height, aspect)
+        _state.update {
+            it.copy(cropAspect = aspect, options = it.options.copy(crop = clamped))
+        }
+    }
+
+    fun resetCrop() {
+        _state.update { it.copy(cropAspect = null, options = it.options.copy(crop = null)) }
+    }
+
+    fun updateOptions(transform: (ConvertOptions) -> ConvertOptions) {
+        _state.update { it.copy(options = transform(it.options)) }
+    }
+
+    fun applyPreset(preset: OptimizePreset) {
+        _state.update { s ->
+            val info = s.mediaInfo
+            val targetW = if (preset.maxWidth != null && info != null && info.width > preset.maxWidth) {
+                preset.maxWidth
+            } else {
+                null
+            }
+            s.copy(
+                activePreset = preset,
+                options = s.options.copy(
+                    quality = preset.quality,
+                    fps = preset.fps,
+                    effort = preset.effort,
+                    targetWidth = targetW,
+                    targetHeight = null,
+                    scalePercent = 100,
+                    lossless = false,
+                ),
+            )
+        }
+    }
+
+    fun setScalePercent(raw: Float) {
+        val snapped = ConvertMath.snapScalePercent(raw)
+        _state.update { s ->
+            s.copy(
+                activePreset = null,
+                options = s.options.copy(
+                    scalePercent = snapped,
+                    targetWidth = null,
+                    targetHeight = null,
+                ),
+            )
+        }
+    }
+
+    fun setWidthPreset(width: Int?) {
+        _state.update { s ->
+            s.copy(
+                activePreset = null,
+                options = s.options.copy(
+                    targetWidth = width,
+                    targetHeight = null,
+                    scalePercent = 100,
+                ),
+            )
+        }
+    }
+
+    fun toggleMoreOptions() {
+        _state.update { it.copy(moreOptionsExpanded = !it.moreOptionsExpanded) }
+    }
+
+    fun toggleSaveExtras() {
+        _state.update { it.copy(saveExtrasExpanded = !it.saveExtrasExpanded) }
+    }
+
+    fun setOutputFileName(name: String) {
+        _state.update { it.copy(outputFileName = name) }
+    }
+
+    fun setOutputFolder(folder: String) {
+        _state.update { it.copy(outputFolder = folder) }
+    }
+
+    fun scrubVideoPreview(sec: Double) {
+        val info = _state.value.mediaInfo ?: return
+        if (info.kind != MediaKind.VIDEO) return
+        val file = _state.value.sourceFiles.firstOrNull() ?: return
+        viewModelScope.launch {
+            val bmp = MediaConverter.extractPreviewFrame(file, (sec * 1000.0).toLong())
+            if (bmp != null) {
+                _state.update { it.copy(sourcePreviewBitmap = bmp) }
+            }
+        }
+    }
+
+    // ---- Conversion & Saving ----
+    fun convert(saveAsCopyInEditMode: Boolean = false) {
+        val s = _state.value
+        val info = s.mediaInfo ?: return
+        if (s.sourceFiles.isEmpty() || s.isConverting) return
+
+        val stem = s.outputFileName.ifBlank { info.name.substringBeforeLast(".") }.ifBlank { "ezwebp" }
+        val ext = s.options.outputFormat.ext
+        val outFile = File(exportsDir, "${stem}_${System.currentTimeMillis()}.$ext")
+
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isConverting = true,
+                    convertError = null,
+                    convertProgress = ConvertProgress("Starting…", fraction = 0.02f),
+                    cropActive = false,
+                )
+            }
+            val result = runCatching {
+                MediaConverter.convert(s.sourceFiles, info, s.options, outFile) { progress ->
+                    _state.update { it.copy(convertProgress = progress) }
+                }
+            }
+            result.onSuccess { res ->
+                var savedItem: LibraryItem? = null
+                val editing = s.editingLibraryItem
+                if (editing != null && !saveAsCopyInEditMode) {
+                    savedItem = withContext(Dispatchers.IO) {
+                        libraryRepo.overwriteItem(editing.relativePath, File(res.outputPath), res.outputFormat)
+                    }
+                    refreshLibrary()
+                    showToast("Changes saved")
+                } else if (editing != null && saveAsCopyInEditMode) {
+                    savedItem = withContext(Dispatchers.IO) {
+                        libraryRepo.saveToLibrary(File(res.outputPath), "${stem}_copy", editing.folder, ext)
+                    }
+                    refreshLibrary()
+                    showToast("Saved as copy")
+                } else if (s.settings.autoSaveToLibrary) {
+                    savedItem = withContext(Dispatchers.IO) {
+                        libraryRepo.saveToLibrary(File(res.outputPath), stem, s.outputFolder, ext)
+                    }
+                    refreshLibrary()
+                }
+
+                if (s.settings.autoSaveToGallery) {
+                    withContext(Dispatchers.IO) {
+                        LibraryRepository.exportToGallery(getApplication(), File(res.outputPath), s.outputFolder)
+                    }
+                }
+
+                if (s.settings.autoCopyOnConvert) {
+                    LibraryRepository.copyFileToClipboard(getApplication(), File(res.outputPath))
+                    showToast("Converted & copied")
+                }
+
+                _state.update {
+                    it.copy(
+                        isConverting = false,
+                        convertProgress = null,
+                        convertResult = res,
+                        previewPane = PreviewPane.OUTPUT,
+                        savedLibraryItem = savedItem,
+                        editingLibraryItem = if (editing != null && !saveAsCopyInEditMode) savedItem else editing,
+                        copyReadyPulse = it.copyReadyPulse + 1,
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isConverting = false,
+                        convertProgress = null,
+                        convertError = err.message ?: "Conversion failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveResultToLibrary() {
+        val s = _state.value
+        val res = s.convertResult ?: return
+        val stem = s.outputFileName.ifBlank { "ezwebp_${System.currentTimeMillis()}" }
+        viewModelScope.launch(Dispatchers.IO) {
+            val item = libraryRepo.saveToLibrary(File(res.outputPath), stem, s.outputFolder, res.outputFormat.ext)
+            refreshLibrary()
+            _state.update { it.copy(savedLibraryItem = item) }
+            showToast(if (s.outputFolder.isBlank()) "Saved to Library" else "Saved to ${s.outputFolder}")
+        }
+    }
+
+    fun saveResultToGallery() {
+        val s = _state.value
+        val res = s.convertResult ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = LibraryRepository.exportToGallery(getApplication(), File(res.outputPath), s.outputFolder)
+            showToast(if (ok) "Saved to Pictures/EzWEBP" else "Couldn't save to Gallery")
+        }
+    }
+
+    fun shareResult() {
+        val path = _state.value.convertResult?.outputPath ?: return
+        LibraryRepository.shareFile(getApplication(), File(path))
+    }
+
+    fun copyResult() {
+        val path = _state.value.convertResult?.outputPath ?: return
+        val ok = LibraryRepository.copyFileToClipboard(getApplication(), File(path))
+        showToast(if (ok) "Copied to clipboard" else "Copy failed")
+    }
+
+    // ---- Library Operations ----
+    fun refreshLibrary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = libraryRepo.scan()
+            _state.update { it.copy(library = snap) }
+        }
+    }
+
+    fun setLibraryFilter(filter: LibraryFilter) {
+        _state.update { it.copy(libraryFilter = filter, selectedRelPaths = emptySet()) }
+    }
+
+    fun setLibrarySearch(query: String) {
+        _state.update { it.copy(librarySearch = query) }
+    }
+
+    fun setLibrarySort(sort: LibrarySort) {
+        _state.update { it.copy(librarySort = sort) }
+    }
+
+    fun toggleSelectMode() {
+        _state.update { s ->
+            val next = !s.selectMode
+            s.copy(selectMode = next, selectedRelPaths = if (next) s.selectedRelPaths else emptySet())
+        }
+    }
+
+    fun toggleSelectItem(relPath: String) {
+        _state.update { s ->
+            val next = s.selectedRelPaths.toMutableSet()
+            if (!next.add(relPath)) next.remove(relPath)
+            s.copy(selectedRelPaths = next)
+        }
+    }
+
+    fun selectAllVisible(visiblePaths: List<String>) {
+        _state.update { s ->
+            val allSelected = visiblePaths.isNotEmpty() && visiblePaths.all { it in s.selectedRelPaths }
+            s.copy(selectedRelPaths = if (allSelected) emptySet() else visiblePaths.toSet())
+        }
+    }
+
+    fun toggleFavorite(item: LibraryItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val nowFav = libraryRepo.toggleFavorite(item.relativePath)
+            refreshLibrary()
+            showToast(if (nowFav) "Added to Favorites" else "Removed from Favorites")
+        }
+    }
+
+    fun renameLibraryItem(item: LibraryItem, newName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepo.renameItem(item.relativePath, newName) }
+                .onSuccess {
+                    refreshLibrary()
+                    showToast("Renamed")
+                }
+                .onFailure { showToast(it.message ?: "Rename failed") }
+        }
+    }
+
+    fun createFolder(name: String, alsoSelect: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepo.createFolder(name) }
+                .onSuccess { created ->
+                    refreshLibrary()
+                    if (alsoSelect) _state.update { it.copy(libraryFilter = LibraryFilter.Folder(created)) }
+                    showToast("Created folder \"$created\"")
+                }
+                .onFailure { showToast(it.message ?: "Could not create folder") }
+        }
+    }
+
+    fun moveSelectedItems(targetFolder: String) {
+        val selected = _state.value.selectedRelPaths.toList()
+        if (selected.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val moved = libraryRepo.moveItems(selected, targetFolder)
+            refreshLibrary()
+            _state.update { it.copy(selectMode = false, selectedRelPaths = emptySet()) }
+            val destLabel = if (targetFolder.isBlank()) "Unsorted" else targetFolder
+            showToast("Moved ${moved.size} to $destLabel")
+        }
+    }
+
+    fun deleteSelectedItems() {
+        val selected = _state.value.selectedRelPaths.toList()
+        if (selected.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = libraryRepo.deleteItems(selected)
+            refreshLibrary()
+            _state.update { it.copy(selectMode = false, selectedRelPaths = emptySet()) }
+            showToast("Deleted $count item${if (count == 1) "" else "s"}")
+        }
+    }
+
+    fun deleteLibraryItem(item: LibraryItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepo.deleteItems(listOf(item.relativePath))
+            refreshLibrary()
+            _state.update { it.copy(lightboxItem = null) }
+            showToast("Deleted ${item.name}")
+        }
+    }
+
+    fun shareLibraryItem(item: LibraryItem) {
+        LibraryRepository.shareFile(getApplication(), File(item.absolutePath))
+    }
+
+    fun copyLibraryItem(item: LibraryItem) {
+        val ok = LibraryRepository.copyFileToClipboard(getApplication(), File(item.absolutePath))
+        showToast(if (ok) "Copied to clipboard" else "Copy failed")
+    }
+
+    fun saveLibraryItemToGallery(item: LibraryItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = LibraryRepository.exportToGallery(getApplication(), File(item.absolutePath), item.folder)
+            showToast(if (ok) "Saved to Pictures/EzWEBP" else "Couldn't save to Gallery")
+        }
+    }
+
+    fun openLightbox(item: LibraryItem) {
+        _state.update { it.copy(lightboxItem = item) }
+    }
+
+    fun closeLightbox() {
+        _state.update { it.copy(lightboxItem = null) }
+    }
+
+    // ---- Library Frame Trim Sheet ----
+    fun openTrimSheet(item: LibraryItem) {
+        val file = File(item.absolutePath)
+        if (!file.exists()) return
+        _state.update {
+            it.copy(
+                lightboxItem = null,
+                trimSheet = TrimSheetState(
+                    item = item,
+                    frames = emptyList(),
+                    isLoading = true,
+                    isSaving = false,
+                    startIdx = 0,
+                    endIdx = 0,
+                    statusText = "Decoding frames…",
+                ),
+            )
+        }
+        viewModelScope.launch {
+            runCatching { MediaConverter.decodeFramesForTrim(file) }
+                .onSuccess { frames ->
+                    if (frames.size < 2) {
+                        _state.update { it.copy(trimSheet = null) }
+                        showToast("This file has only 1 frame")
+                    } else {
+                        _state.update {
+                            it.copy(
+                                trimSheet = it.trimSheet?.copy(
+                                    frames = frames,
+                                    isLoading = false,
+                                    startIdx = 0,
+                                    endIdx = frames.lastIndex,
+                                    statusText = "",
+                                ),
+                            )
+                        }
+                    }
+                }
+                .onFailure {
+                    _state.update { it.copy(trimSheet = null) }
+                    showToast("Couldn't open trim editor")
+                }
+        }
+    }
+
+    fun updateTrimSheetRange(startIdx: Int, endIdx: Int) {
+        _state.update { s ->
+            val ts = s.trimSheet ?: return@update s
+            s.copy(trimSheet = ts.copy(startIdx = startIdx, endIdx = endIdx))
+        }
+    }
+
+    fun closeTrimSheet() {
+        _state.value.trimSheet?.frames?.forEach { if (!it.isRecycled) it.recycle() }
+        _state.update { it.copy(trimSheet = null) }
+    }
+
+    fun applyTrimSheet(saveAsCopy: Boolean) {
+        val ts = _state.value.trimSheet ?: return
+        val file = File(ts.item.absolutePath)
+        val tmp = File(exportsDir, "trimmed_${System.currentTimeMillis()}.${ts.item.extension}")
+        viewModelScope.launch {
+            _state.update { it.copy(trimSheet = ts.copy(isSaving = true, statusText = "Trimming…")) }
+            runCatching {
+                MediaConverter.trimAnimatedFile(file, ts.startIdx, ts.endIdx, tmp) { p ->
+                    _state.update { s -> s.copy(trimSheet = s.trimSheet?.copy(statusText = p.stage)) }
+                }
+            }.onSuccess {
+                withContext(Dispatchers.IO) {
+                    if (saveAsCopy) {
+                        libraryRepo.saveToLibrary(tmp, "${ts.item.stem}_trim", ts.item.folder, ts.item.extension)
+                    } else {
+                        val fmt = if (ts.item.extension == "gif") OutputFormat.GIF else OutputFormat.WEBP
+                        libraryRepo.overwriteItem(ts.item.relativePath, tmp, fmt)
+                    }
+                }
+                refreshLibrary()
+                closeTrimSheet()
+                showToast(if (saveAsCopy) "Saved trimmed copy" else "Trim applied")
+            }.onFailure { err ->
+                _state.update { it.copy(trimSheet = it.trimSheet?.copy(isSaving = false, statusText = "")) }
+                showToast(err.message ?: "Trim failed")
+            }
+        }
+    }
+
+    private fun copyUriToCache(uri: Uri): File? {
+        return runCatching {
+            val cr = getApplication<Application>().contentResolver
+            var displayName = "import_${System.currentTimeMillis()}"
+            cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                }
+            }
+            val safeName = displayName.replace(Regex("""[^a-zA-Z0-9._-]+"""), "_")
+            val ext = safeName.substringAfterLast(".", "").lowercase()
+            val finalName = if (ext.isNotBlank()) safeName else {
+                val mime = cr.getType(uri).orEmpty()
+                val inferred = when {
+                    mime.contains("mp4") -> "mp4"
+                    mime.contains("webm") -> "webm"
+                    mime.contains("webp") -> "webp"
+                    mime.contains("gif") -> "gif"
+                    mime.contains("png") -> "png"
+                    else -> "jpg"
+                }
+                "$safeName.$inferred"
+            }
+            val outFile = File(importsDir, "${System.currentTimeMillis()}_$finalName")
+            cr.openInputStream(uri)?.use { input ->
+                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+            } ?: return null
+            outFile
+        }.getOrNull()
+    }
+}
