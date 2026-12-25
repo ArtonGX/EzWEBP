@@ -138,6 +138,25 @@ jobs:
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
           echo "Building Android APK for $TAG"
 
+      - name: Decode Android release keystore
+        env:
+          EZWEBP_KEYSTORE_BASE64: ${{ secrets.EZWEBP_KEYSTORE_BASE64 }}
+          EZWEBP_KEYSTORE_PASSWORD: ${{ secrets.EZWEBP_KEYSTORE_PASSWORD }}
+          EZWEBP_KEY_ALIAS: ${{ secrets.EZWEBP_KEY_ALIAS }}
+          EZWEBP_KEY_PASSWORD: ${{ secrets.EZWEBP_KEY_PASSWORD }}
+        run: |
+          if [ -n "$EZWEBP_KEYSTORE_BASE64" ]; then
+            KS_PATH="$RUNNER_TEMP/ezwebp-release.jks"
+            printf '%s' "$EZWEBP_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KS_PATH"
+            echo "EZWEBP_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "EZWEBP_KEYSTORE_PASSWORD=$EZWEBP_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "EZWEBP_KEY_ALIAS=$EZWEBP_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "EZWEBP_KEY_PASSWORD=$EZWEBP_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Configured permanent release keystore for signing."
+          else
+            echo "::warning::EZWEBP_KEYSTORE_BASE64 secret not set; falling back to debug signing."
+          fi
+
       - name: Build and test Android APK
         working-directory: android
         run: |
