@@ -269,8 +269,13 @@
               <button type="button" class="pill" data-width="240">240</button>
             </div>
 
-            <div class="slider-row">
+            <div class="slider-row scale-slider-wrap">
               <input type="range" id="scaleRange" min="10" max="100" step="1" value="100" aria-label="Resize percentage">
+              <div class="scale-ticks" aria-hidden="true">
+                <span class="scale-tick" style="left: calc(7px + (100% - 14px) * 0.1667)" title="25%"></span>
+                <span class="scale-tick scale-tick-major" style="left: calc(7px + (100% - 14px) * 0.4444)" title="50%"></span>
+                <span class="scale-tick" style="left: calc(7px + (100% - 14px) * 0.7222)" title="75%"></span>
+              </div>
             </div>
 
             <div class="dim-row">

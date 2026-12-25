@@ -1040,6 +1040,36 @@ html, body {
 .lock-btn:not(.active) .icon-unlocked { display: block; }
 
 /* Sliders */
+.scale-slider-wrap {
+  position: relative;
+  padding-bottom: 8px;
+}
+
+.scale-ticks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 7px;
+  pointer-events: none;
+}
+
+.scale-tick {
+  position: absolute;
+  bottom: 1px;
+  width: 1px;
+  height: 4px;
+  background: var(--border-strong);
+  transform: translateX(-50%);
+  border-radius: 1px;
+}
+
+.scale-tick-major {
+  height: 6px;
+  width: 1.5px;
+  background: var(--muted);
+}
+
 .slider-row input[type="range"] {
   width: 100%;
   margin: 0;
