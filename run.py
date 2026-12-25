@@ -81,6 +81,8 @@ def main() -> int:
             width=1100,
             height=720,
             min_size=(840, 580),
+            frameless=True,
+            easy_drag=False,
             shadow=False,
             background_color=bg,
         )

@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.1
+### What's New (Windows)
+- **Custom Frameless Toolbar**: Replaced the standard Windows titlebar with a unified custom command bar featuring integrated Minimize, Maximize/Restore, and Close controls, native-smooth dragging, drag-down restore from maximized, drag-to-top snap, and 8-edge resizing.
+- **Platform-Smart Updates**: Windows and Android now check updates independently by platform release assets, so Windows-only releases won't prompt Android devices (and vice versa).
+
 ## v1.4.0
 ### What's New
 - **Hardware & Multi-Core Acceleration (Windows & Android)**: Android now streams video frames in a single hardware `MediaCodec` pass (skipping unsampled frames on hardware with automatic `MediaMetadataRetriever` fallback) and runs frame crop/resize, WebP encoding, and GIF quantization/LZW across up to 6 CPU cores. Windows now runs multi-core parallel animated WebP encoding (Fast/Balanced effort; Max keeps inter-frame size minimization), parallel frame crop/resize, parallel GIF quantization, and multi-threaded `ffmpeg` (`-threads 0`).

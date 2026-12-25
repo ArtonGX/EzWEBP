@@ -138,6 +138,37 @@ def _pick_release_assets(assets: list[dict]) -> tuple[Optional[str], Optional[st
     return (installer_url or fallback_exe_url), zip_url
 
 
+def _release_has_apk(assets: list[dict]) -> bool:
+    for asset in assets or []:
+        name = str(asset.get("name") or "").lower()
+        url = str(asset.get("browser_download_url") or "")
+        if url.startswith("https://") and name.endswith(".apk"):
+            return True
+    return False
+
+
+def _pick_latest_windows_release(releases: list[dict]) -> Optional[dict]:
+    """Return highest-version non-draft release containing Windows assets (.exe/.zip)."""
+    candidates = [
+        r for r in (releases or [])
+        if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")
+    ]
+    candidates.sort(
+        key=lambda r: parse_version(str(r.get("tag_name") or "")),
+        reverse=True,
+    )
+    if not candidates:
+        return None
+    for rel in candidates:
+        inst_url, zip_url = _pick_release_assets(rel.get("assets") or [])
+        if inst_url or zip_url:
+            return rel
+    # Legacy fallback: only if no release contains any platform binary at all
+    if any(_release_has_apk(r.get("assets") or []) for r in candidates):
+        return None
+    return candidates[0]
+
+
 def _resolve_update_mode(
     git_ok: bool,
     installer_url: Optional[str],
@@ -191,7 +222,7 @@ def check_for_updates(
         "Accept": "application/vnd.github+json",
         "User-Agent": f"EzWEBP/{current_version}",
     }
-    api_url = f"https://api.github.com/repos/{target_repo}/releases/latest"
+    api_url = f"https://api.github.com/repos/{target_repo}/releases?per_page=15"
 
     try:
         resp = requests.get(api_url, headers=headers, timeout=8)
@@ -214,7 +245,37 @@ def check_for_updates(
         }
 
     if resp.status_code == 200:
-        data = resp.json()
+        payload = resp.json()
+        if isinstance(payload, list):
+            data = _pick_latest_windows_release(payload)
+        elif isinstance(payload, dict):
+            assets = payload.get("assets") or []
+            inst_check, zip_check = _pick_release_assets(assets)
+            if _release_has_apk(assets) and not (inst_check or zip_check):
+                data = None
+            else:
+                data = payload
+        else:
+            data = None
+
+        if data is None:
+            return {
+                "configured": True,
+                "repo": target_repo,
+                "current_version": current_version,
+                "latest_version": current_version,
+                "update_available": False,
+                "release_url": f"https://github.com/{target_repo}/releases",
+                "download_url": "",
+                "installer_url": "",
+                "zip_url": "",
+                "notes": "",
+                "can_git_update": git_ok,
+                "can_self_update": git_ok,
+                "update_mode": "git" if git_ok else "manual",
+                "message": f"You're up to date (v{current_version}).",
+            }
+
         tag = str(data.get("tag_name") or "").strip()
         latest_clean = tag.lstrip("vV") or current_version
         release_url = str(data.get("html_url") or f"https://github.com/{target_repo}/releases")

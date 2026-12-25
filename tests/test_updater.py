@@ -251,3 +251,70 @@ def test_get_changelog_for_version_features_and_fixes_only(tmp_path):
     missing = get_changelog_for_version("9.9.9", changelog_path=md)
     assert missing["has_notes"] is False
     assert missing["has_features"] is False
+
+
+def test_check_for_updates_skips_android_only_releases(monkeypatch):
+    import app.updater as updater_mod
+
+    releases = [
+        {
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/ArtonGX/EzWEBP/releases/tag/v1.5.0",
+            "body": "Android-only fix",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "EzWEBP-v1.5.0-android.apk",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.5.0/EzWEBP-v1.5.0-android.apk",
+                }
+            ],
+        },
+        {
+            "tag_name": "v1.4.1",
+            "html_url": "https://github.com/ArtonGX/EzWEBP/releases/tag/v1.4.1",
+            "body": "Windows custom toolbar",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "EzWEBP-Setup-v1.4.1.exe",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.1/EzWEBP-Setup-v1.4.1.exe",
+                },
+                {
+                    "name": "EzWEBP-v1.4.1-win64.zip",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.1/EzWEBP-v1.4.1-win64.zip",
+                },
+            ],
+        },
+        {
+            "tag_name": "v1.4.0",
+            "html_url": "https://github.com/ArtonGX/EzWEBP/releases/tag/v1.4.0",
+            "body": "Both platforms",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "EzWEBP-Setup-v1.4.0.exe",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.0/EzWEBP-Setup-v1.4.0.exe",
+                },
+                {
+                    "name": "EzWEBP-v1.4.0-android.apk",
+                    "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.4.0/EzWEBP-v1.4.0-android.apk",
+                },
+            ],
+        },
+    ]
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = releases
+    monkeypatch.setattr(updater_mod.requests, "get", lambda *a, **kw: fake_resp)
+
+    res_old = check_for_updates(repo="ArtonGX/EzWEBP", current_version="1.4.0")
+    assert res_old["update_available"] is True
+    assert res_old["latest_version"] == "1.4.1"
+    assert res_old["installer_url"].endswith("EzWEBP-Setup-v1.4.1.exe")
+
+    res_cur = check_for_updates(repo="ArtonGX/EzWEBP", current_version="1.4.1")
+    assert res_cur["update_available"] is False
+    assert res_cur["latest_version"] == "1.4.1"
