@@ -618,3 +618,63 @@ def test_edit_library_webp_crop_trim_and_save_changes(server: LocalMediaServer):
     by_name = {it["name"]: it for it in items_after_copy}
     assert by_name["clip_to_edit.webp"]["width"] == 100
     assert by_name["clip_copy.webp"]["width"] == 80
+
+
+def test_gif_export_hover_play_setting_and_card_thumb_endpoint(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+
+    # Hover-to-play defaults to True and persists False/True
+    st0 = requests.get(f"{base}/api/state", timeout=5).json()
+    assert st0["settings"]["library_hover_play"] is True
+    assert st0["version"] == "1.1.0"
+    st1 = requests.post(f"{base}/api/settings", json={"library_hover_play": False}, timeout=5).json()
+    assert st1["settings"]["library_hover_play"] is False
+
+    # Upload 3-frame GIF and export as GIF with boomerang
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("clip.gif", _make_gif_bytes(), "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+
+    conv = requests.post(
+        f"{base}/api/convert",
+        json={"output_format": "gif", "boomerang": True, "width": 80, "quality": 70},
+        timeout=5,
+    )
+    assert conv.status_code == 202
+    job_id = conv.json()["job_id"]
+    deadline = time.time() + 15
+    final = None
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            final = j
+            break
+        time.sleep(0.1)
+    assert final and final["status"] == "done", final
+    out = final["result"]["output"]
+    assert out["output_format"] == "gif"
+    assert out["frame_count"] == 4  # [0,1,2] -> [0,1,2,1]
+    assert final["result"]["suggested_name"].endswith(".gif")
+
+    # /media/output serves image/gif
+    out_resp = requests.get(f"{base}/media/output?download=1&name=my_boom", timeout=5)
+    assert out_resp.status_code == 200
+    assert out_resp.headers["Content-Type"] == "image/gif"
+    assert 'filename="my_boom.gif"' in out_resp.headers.get("Content-Disposition", "")
+
+    # Save to Library -> served as image/gif & card thumbnail endpoint works
+    qs = requests.post(f"{base}/api/quick-save", json={"destination": "library", "filename": "boom_out"}, timeout=5)
+    assert qs.status_code == 200
+    rel = qs.json()["item"]["rel_path"]
+    assert rel.endswith(".gif")
+
+    lib_resp = requests.get(f"{base}/media/library/{rel}", timeout=5)
+    assert lib_resp.status_code == 200
+    assert lib_resp.headers["Content-Type"] == "image/gif"
+
+    thumb_resp = requests.get(f"{base}/media/library-frame/0", params={"rel_path": rel, "thumb": "card"}, timeout=5)
+    assert thumb_resp.status_code == 200
+    assert thumb_resp.headers["Content-Type"] == "image/webp"

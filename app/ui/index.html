@@ -42,7 +42,7 @@
       <div class="topbar-actions">
         <button type="button" class="update-pill hidden" id="updateNoticePill" title="A new version of EzWEBP is available">Update</button>
 
-        <button type="button" class="btn btn-ghost btn-sm" id="openBtn" title="Open local files">
+        <button type="button" class="btn btn-ghost btn-sm btn-intent-fresh" id="openBtn" title="Open local files">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
           </svg>
@@ -140,7 +140,7 @@
           <div class="clip-pills hidden" id="clipPills"></div>
 
           <div class="stage-toolbar-right">
-            <button type="button" class="icon-btn btn-bordered crop-toggle-btn" id="cropBtn" aria-pressed="false" title="Crop frame">
+            <button type="button" class="icon-btn btn-bordered crop-toggle-btn btn-intent-edit" id="cropBtn" aria-pressed="false" title="Crop frame">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M6 2v14a2 2 0 0 0 2 2h14"/>
                 <path d="M18 22V8a2 2 0 0 0-2-2H2"/>
@@ -156,7 +156,7 @@
                 <rect x="10" y="10" width="4" height="4" fill="currentColor" opacity="0.35"/>
               </svg>
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" id="clearBtn" title="Clear and start over">New</button>
+            <button type="button" class="btn btn-ghost btn-sm btn-intent-fresh" id="clearBtn" title="Clear and start a new project">New</button>
           </div>
         </div>
 
@@ -200,7 +200,7 @@
             <label class="crop-num-field"><span>H</span><input type="number" id="cropHInput" class="input input-xs" min="16" step="1" value="0" aria-label="Crop Height"></label>
           </div>
           <div class="crop-bar-actions">
-            <button type="button" class="btn btn-ghost btn-xs" id="cropResetBtn" title="Reset crop">Reset</button>
+            <button type="button" class="btn btn-ghost btn-xs btn-intent-reset" id="cropResetBtn" title="Reset crop">Reset</button>
             <button type="button" class="btn btn-primary btn-xs" id="cropDoneBtn">Done</button>
           </div>
         </div>
@@ -226,13 +226,13 @@
             <span class="trim-label">End</span>
           </div>
 
-          <button type="button" class="btn btn-ghost btn-xs" id="trimResetBtn" title="Reset trim">Reset</button>
+          <button type="button" class="btn btn-ghost btn-xs btn-intent-reset" id="trimResetBtn" title="Reset trim">Reset</button>
         </div>
 
         <!-- Sequence Frame Strip -->
         <div class="sequence-bar hidden" id="sequenceBar">
           <div class="sequence-strip" id="sequenceStrip"></div>
-          <button type="button" class="btn btn-secondary btn-sm add-frames-btn" id="addFramesBtn">+ Add</button>
+          <button type="button" class="btn btn-secondary btn-sm add-frames-btn btn-intent-fresh" id="addFramesBtn">+ Add</button>
         </div>
 
         <!-- Comparison Footer -->
@@ -243,7 +243,7 @@
           </div>
           <div class="compare-arrow hidden" id="compareArrow">→</div>
           <div class="compare-item hidden" id="outputCompareItem">
-            <span class="compare-label">WebP</span>
+            <span class="compare-label" id="outputCompareLabel">WebP</span>
             <span class="compare-stats" id="outputStats">—</span>
           </div>
           <span class="savings-pill hidden" id="savingsPill"></span>
@@ -396,6 +396,16 @@
           <details class="panel-details" id="moreOptionsDetails">
             <summary>More options</summary>
             <div class="details-body">
+              <div class="field" id="outputFormatField">
+                <div class="field-label-row">
+                  <span class="field-label">Output format</span>
+                  <div class="segmented segmented-sm" id="outputFormatSeg">
+                    <button type="button" class="seg-btn active" data-format="webp">WebP</button>
+                    <button type="button" class="seg-btn" data-format="gif">GIF</button>
+                  </div>
+                </div>
+              </div>
+
               <div class="field" id="speedField">
                 <span class="field-label">Playback speed</span>
                 <div class="pill-row" id="speedPills">
@@ -424,6 +434,11 @@
               <label class="switch-row">
                 <input type="checkbox" id="reverseToggle">
                 <span>Reverse playback</span>
+              </label>
+
+              <label class="switch-row" id="boomerangWrap">
+                <input type="checkbox" id="boomerangToggle">
+                <span>Boomerang (ping-pong) loop</span>
               </label>
 
               <div class="field hidden" id="frameDelayField">
@@ -462,7 +477,7 @@
           <button type="button" class="btn btn-primary btn-block" id="convertBtn">Convert to WebP</button>
 
           <div class="edit-lib-actions hidden" id="editLibActions">
-            <button type="button" class="btn btn-secondary btn-sm" id="saveAsCopyBtn" title="Save edited WebP as a new copy in the same folder">Save as Copy</button>
+            <button type="button" class="btn btn-secondary btn-sm btn-intent-save" id="saveAsCopyBtn" title="Save edited output as a new copy in the same folder">Save as Copy</button>
             <button type="button" class="btn btn-ghost btn-sm" id="backToLibFooterBtn">Back to Library</button>
           </div>
 
@@ -476,17 +491,17 @@
                 aria-label="Output filename"
                 spellcheck="false"
               >
-              <span class="rename-ext">.webp</span>
+              <span class="rename-ext" id="outputExtLabel">.webp</span>
             </div>
             <div class="save-folder-row" id="saveFolderRow">
               <select id="saveFolderSelect" class="select select-xs save-folder-select" aria-label="Library folder">
                 <option value="">Unsorted</option>
               </select>
-              <button type="button" class="btn btn-secondary btn-sm save-lib-btn" id="saveLibraryBtn">Save to Library</button>
+              <button type="button" class="btn btn-secondary btn-sm save-lib-btn btn-intent-save" id="saveLibraryBtn">Save to Library</button>
             </div>
             <div class="save-btn-row save-btn-row-3">
-              <button type="button" class="btn btn-secondary btn-sm" id="copyOutputBtn" title="Copy WebP file to clipboard (paste in Discord, etc.)">Copy</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="quickSaveBtn" title="Save directly to your custom save folder">Quick Save</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-intent-save" id="copyOutputBtn" title="Copy file to clipboard (paste in Discord, etc.)">Copy</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-intent-save" id="quickSaveBtn" title="Save directly to your custom save folder">Quick Save</button>
               <button type="button" class="btn btn-secondary btn-sm" id="saveAsBtn">Save As…</button>
             </div>
           </div>
@@ -510,7 +525,7 @@
 
         <div class="rail-header">
           <span>Folders</span>
-          <button type="button" class="btn btn-ghost btn-xs" id="newFolderBtn">+ New</button>
+          <button type="button" class="btn btn-ghost btn-xs btn-intent-fresh" id="newFolderBtn">+ New</button>
         </div>
 
         <form class="new-folder-form hidden" id="newFolderForm" autocomplete="off">
@@ -551,7 +566,7 @@
               <option value="largest">Largest</option>
               <option value="name">Name A–Z</option>
             </select>
-            <button type="button" class="btn btn-secondary btn-sm" id="librarySelectBtn">Select</button>
+            <button type="button" class="btn btn-secondary btn-sm btn-intent-select" id="librarySelectBtn">Select</button>
             <button type="button" class="icon-btn btn-bordered" id="libraryRefreshBtn" title="Refresh Library" aria-label="Refresh Library">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="23 4 23 10 17 10"/>
@@ -668,6 +683,11 @@
             <span class="field-hint">Used for age-restricted or login-gated posts.</span>
           </label>
 
+          <label class="switch-row">
+            <input type="checkbox" id="libraryHoverPlayToggle" checked>
+            <span>Hover to play animations in Library</span>
+          </label>
+
           <div class="settings-bottom-row">
             <div class="field settings-theme-field">
               <span class="field-label">Theme</span>
@@ -744,9 +764,9 @@
         </select>
 
         <div class="lightbox-actions">
-          <button type="button" class="btn btn-primary btn-sm" id="lightboxCopyBtn">Copy</button>
-          <button type="button" class="btn btn-secondary btn-sm hidden" id="lightboxTrimBtn">Trim</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="lightboxEditBtn">Open in Converter</button>
+          <button type="button" class="btn btn-primary btn-sm btn-intent-save" id="lightboxCopyBtn">Copy</button>
+          <button type="button" class="btn btn-secondary btn-sm hidden btn-intent-edit" id="lightboxTrimBtn">Trim</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-intent-edit" id="lightboxEditBtn">Open in Editor</button>
           <button type="button" class="btn btn-secondary btn-sm" id="lightboxRevealBtn">Show in Folder</button>
           <button type="button" class="btn btn-danger btn-sm" id="lightboxDeleteBtn">Delete</button>
         </div>
@@ -832,7 +852,7 @@
         <div class="trim-save-bar">
           <div class="rename-row trim-copy-name">
             <input type="text" id="trimCopyNameInput" class="input input-sm rename-input" placeholder="Trimmed copy name" spellcheck="false">
-            <span class="rename-ext">.webp</span>
+            <span class="rename-ext" id="trimCopyExtLabel">.webp</span>
           </div>
           <div class="trim-save-actions">
             <button type="button" class="btn btn-primary btn-sm" id="trimSaveCopyBtn">Save as Copy</button>

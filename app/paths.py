@@ -168,6 +168,7 @@ class AppSettings:
     has_seen_tutorial: bool = False
     check_updates_on_startup: bool = True
     skipped_update_version: str = ""
+    library_hover_play: bool = True
     _config_path: Optional[Path] = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -240,6 +241,8 @@ class AppSettings:
             self.check_updates_on_startup = bool(patch["check_updates_on_startup"])
         if "skipped_update_version" in patch:
             self.skipped_update_version = str(patch["skipped_update_version"] or "").strip()[:32]
+        if "library_hover_play" in patch:
+            self.library_hover_play = bool(patch["library_hover_play"])
 
     def update(self, patch: dict) -> None:
         self._apply_dict(patch)
@@ -301,9 +304,10 @@ class SessionWorkspace:
         if register_atexit:
             atexit.register(self.cleanup)
 
-    def new_output_path(self, prefix: str = "output") -> str:
+    def new_output_path(self, prefix: str = "output", ext: str = "webp") -> str:
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
-        return str(self.outputs_dir / f"{prefix}_{uuid.uuid4().hex[:10]}.webp")
+        clean_ext = (ext or "webp").strip().lstrip(".").lower() or "webp"
+        return str(self.outputs_dir / f"{prefix}_{uuid.uuid4().hex[:10]}.{clean_ext}")
 
     def new_frame_dir(self, prefix: str = "frames") -> str:
         frame_dir = self.frames_dir / f"{prefix}_{uuid.uuid4().hex[:10]}"

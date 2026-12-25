@@ -255,3 +255,51 @@ def test_replace_webp_atomic(lib: LibraryManager, tmp_path: Path):
     leftover = [p.name for p in folder_path.iterdir() if p.name.startswith(".replace_")]
     assert leftover == []
     assert len(lib.list_items("Clips")) == 1
+
+
+def test_gif_library_crud_trim_replace_and_thumb_cache(lib: LibraryManager, tmp_path: Path):
+    gif_src = tmp_path / "loop.gif"
+    frames = [Image.new("RGBA", (80, 60), (40 * i % 255, 120, 200, 255)) for i in range(5)]
+    frames[0].save(
+        gif_src,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[90, 90, 90, 90, 90],
+        loop=0,
+    )
+    for f in frames:
+        f.close()
+
+    saved = lib.save_webp(str(gif_src), "my_gif.gif", folder="Gifs")
+    assert saved["item"]["name"] == "my_gif.gif"
+    assert saved["item"]["format"] == "gif"
+    rel = saved["item"]["rel_path"]
+
+    # Rename preserves .gif extension
+    ren = lib.rename_item(rel, "cool_gif")
+    assert ren["name"] == "cool_gif.gif"
+    rel = ren["rel_path"]
+
+    # Inspect frames and render cached card thumbnail
+    meta = lib.inspect_item_frames(rel)
+    assert meta["format"] == "gif"
+    assert meta["frame_count"] == 5
+
+    b1 = lib.render_item_frame(rel, 0, max_dim=420)
+    b2 = lib.render_item_frame(rel, 0, max_dim=420)
+    assert b1 == b2
+    assert b1[:4] == b"RIFF"
+
+    # Trim GIF as copy
+    tr = lib.trim_item(rel, start_frame=1, end_frame=3, replace=False, new_name="short_gif")
+    assert tr["item"]["name"] == "short_gif.gif"
+    assert lib.inspect_item_frames(tr["item"]["rel_path"])["frame_count"] == 3
+
+    # Replacing .gif with .webp switches extension cleanly and removes old file
+    webp_rep = _make_webp(tmp_path / "converted.webp", size=(64, 48), color=(20, 200, 80))
+    rep = lib.replace_webp(rel, webp_rep)
+    assert rep["item"]["name"] == "cool_gif.webp"
+    assert rep["item"]["format"] == "webp"
+    names = {i["name"] for i in lib.list_items("Gifs")}
+    assert names == {"cool_gif.webp", "short_gif.gif"}

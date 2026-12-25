@@ -353,3 +353,80 @@ def test_gif_crop_and_sequence_crop(tmp_path: Path, workspace: SessionWorkspace)
     assert seq_res.width == 80
     assert seq_res.height == 60
     assert seq_res.frame_count == 3
+
+
+def test_boomerang_loop_video_and_gif(tmp_path: Path, workspace: SessionWorkspace):
+    # Video boomerang via ffmpeg filter_complex: 10 frames -> 10 + 8 = 18 frames
+    mp4_path = _make_test_mp4(tmp_path / "boom.mp4", duration=1.0, width=160, height=120, fps=10)
+    v_info = probe_media(mp4_path)
+    v_res = convert_to_webp(
+        v_info,
+        ConvertOptions(fps=10.0, boomerang=True, quality=70, effort=3),
+        workspace,
+    )
+    assert v_res.output_format == "webp"
+    assert v_res.frame_count >= 16 and v_res.frame_count <= 20
+
+    # Animated GIF boomerang via Pillow: 6 frames -> 6 + 4 = 10 frames
+    gif_path = _make_test_gif(tmp_path / "boom.gif")
+    g_info = probe_media(gif_path)
+    g_res = convert_to_webp(
+        g_info,
+        ConvertOptions(boomerang=True, quality=70, effort=3),
+        workspace,
+    )
+    assert g_res.frame_count == 10
+
+
+def test_gif_export_video_and_animated_source(tmp_path: Path, workspace: SessionWorkspace):
+    # Video -> animated GIF with crop + resize + boomerang
+    mp4_path = _make_test_mp4(tmp_path / "togif.mp4", duration=1.0, width=240, height=160, fps=10)
+    v_info = probe_media(mp4_path)
+    res_v = convert_to_webp(
+        v_info,
+        ConvertOptions(
+            output_format="gif",
+            crop_x=40,
+            crop_y=20,
+            crop_w=160,
+            crop_h=120,
+            width=120,
+            keep_aspect=True,
+            fps=8.0,
+            boomerang=True,
+            quality=70,
+        ),
+        workspace,
+    )
+    assert res_v.output_format == "gif"
+    assert res_v.encoder_used == "ffmpeg/gif"
+    assert res_v.output_path.lower().endswith(".gif")
+    assert res_v.width == 120
+    assert res_v.height == 90
+    with Image.open(res_v.output_path) as im:
+        assert im.format == "GIF"
+        assert getattr(im, "n_frames", 1) > 8
+
+    # Animated GIF -> GIF preserving transparency and frame count
+    gif_path = _make_test_gif(tmp_path / "reexport.gif")
+    g_info = probe_media(gif_path)
+    res_g = convert_to_webp(
+        g_info,
+        ConvertOptions(output_format="gif", width=90, keep_aspect=True, quality=70),
+        workspace,
+    )
+    assert res_g.output_format == "gif"
+    assert res_g.encoder_used == "pillow/gif"
+    assert res_g.width == 90
+    assert res_g.height == 60
+    assert res_g.frame_count == 6
+
+    # Video -> GIF with drop_every uses ffmpeg+pillow/gif fallback
+    res_fb = convert_to_webp(
+        v_info,
+        ConvertOptions(output_format="gif", drop_every=2, quality=65),
+        workspace,
+    )
+    assert res_fb.encoder_used == "ffmpeg+pillow/gif"
+    assert res_fb.output_path.lower().endswith(".gif")
+    assert res_fb.frame_count >= 2
