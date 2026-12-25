@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.1
+### Fixes & Polish
+- **Redesigned Android Icon**: Updated the Android adaptive launcher icon to the new **Dark Glass Stack** design sized cleanly for circular and rounded-square launchers (with Material You monochrome support).
+- **Android Settings & Trim Sheets Fixed**: Pinned sheet headers, added status-bar padding and drag handles, and tightened spacing so sheets never overlap the status bar or block taps.
+- **Android Media Engine Fixes**: Fixed animated WebP `ANMF` frame disposal order, accurate source frame mapping when trimming >180-frame animations, EXIF orientation on portrait phone photos, and highest-bitrate MP4 variant selection on X / Twitter links.
+- **Android Library & Resize Polish**: Added custom `W × H` sizing dialog, **Default save folder** in Settings, **Move to folder…** in card menus, long-press **Rename / Delete** on custom folder chips, and What's New persistence on dismiss.
+- **Windows Polish**: Pressing **New** clears prior fetch errors cleanly, and theme toggling behaves consistently across modes.
+
 ## v1.3.0
 ### What's New
 - **Android App**: Native Android companion app (`EzWEBP-v1.3.0-android.apk`) with Share Sheet support, visual Crop & Trim, sticky Resize slider, Optimize + Target file size, Boomerang, WebP/GIF export, folder Library with Favorites & bulk select, and in-app APK auto-updates.
