@@ -18,6 +18,8 @@
     hasConverted: false,
     settingsDirty: false,
     customNameDirty: false,
+    savedOutputInfo: null,
+    saveStatusStale: false,
     toastTimer: null,
     toastActionFn: null,
     dragDepth: 0,
@@ -466,32 +468,96 @@
     updateConvertButtonLabel();
   }
 
+  function triggerCopyReadyAnimation() {
+    const btn = $("copyOutputBtn");
+    if (!btn) return;
+    btn.classList.remove("ready-pop");
+    void btn.offsetWidth;
+    btn.classList.add("ready-pop");
+    setTimeout(() => {
+      btn.classList.remove("ready-pop");
+    }, 900);
+  }
+
+  function renderSaveMenu() {
+    const out = state.app?.output;
+    const editItem = state.app?.editing_library_item || null;
+    const hasOut = Boolean(out);
+
+    $("saveActions").classList.toggle("hidden", !hasOut);
+    // Avoid duplicate footer row once output exists in Library edit mode
+    $("editLibActions").classList.toggle("hidden", !editItem || hasOut);
+
+    if (!hasOut) {
+      $("saveStatusBar").classList.add("hidden");
+      return;
+    }
+
+    const saved = state.savedOutputInfo;
+    const statusBar = $("saveStatusBar");
+    if (saved) {
+      $("saveStatusText").textContent = saved.label;
+      statusBar.classList.toggle("stale", Boolean(state.saveStatusStale));
+      statusBar.classList.remove("hidden");
+      const actBtn = $("saveStatusActionBtn");
+      if (saved.actionLabel && saved.actionFn) {
+        actBtn.textContent = saved.actionLabel;
+        actBtn.classList.remove("hidden");
+      } else {
+        actBtn.classList.add("hidden");
+      }
+    } else {
+      statusBar.classList.add("hidden");
+    }
+
+    const isSaved = Boolean(saved && !state.saveStatusStale);
+    const defaultTarget = state.app?.settings?.default_save_target || "library";
+    $("saveFolderRow").classList.toggle("hidden", Boolean(editItem));
+
+    if (editItem) {
+      $("savePrimaryBtn").classList.add("hidden");
+      $("saveAsQuickBtn").classList.add("hidden");
+      $("saveCopyPrimaryBtn").classList.remove("hidden");
+      $("saveMoreSummary").textContent = "Export or rename";
+    } else if (isSaved) {
+      $("savePrimaryBtn").classList.add("hidden");
+      $("saveCopyPrimaryBtn").classList.add("hidden");
+      $("saveAsQuickBtn").classList.remove("hidden");
+      $("saveMoreSummary").textContent = "Save another copy or rename";
+    } else {
+      $("saveAsQuickBtn").classList.add("hidden");
+      $("saveCopyPrimaryBtn").classList.add("hidden");
+      $("savePrimaryBtn").classList.remove("hidden");
+      $("savePrimaryBtn").textContent = defaultTarget === "custom" ? "Quick Save" : "Save to Library";
+      $("saveMoreSummary").textContent = "Rename or pick folder";
+    }
+  }
+
   function updateConvertButtonLabel() {
     const btn = $("convertBtn");
     if (state.busyConvert) return;
+    btn.classList.remove("dirty", "is-done");
     if (isEditingLibraryItem()) {
       if (!state.hasConverted) {
         btn.textContent = "Save Changes";
-        btn.classList.remove("dirty");
       } else if (state.settingsDirty) {
         btn.textContent = "Save Changes";
         btn.classList.add("dirty");
       } else {
-        btn.textContent = "Saved";
-        btn.classList.remove("dirty");
+        btn.textContent = "Saved ✓";
+        btn.classList.add("is-done");
       }
       return;
     }
     const fmtLabel = state.outputFormat === "gif" ? "GIF" : "WebP";
     if (!state.hasConverted) {
       btn.textContent = `Convert to ${fmtLabel}`;
-      btn.classList.remove("dirty");
     } else if (state.settingsDirty) {
       btn.textContent = `Re-convert to ${fmtLabel}`;
       btn.classList.add("dirty");
     } else {
-      btn.textContent = "Converted";
-      btn.classList.remove("dirty");
+      btn.textContent = "Converted ✓";
+      btn.classList.add("is-done");
     }
   }
 
@@ -501,7 +567,9 @@
     }
     if (state.hasConverted && !state.settingsDirty) {
       state.settingsDirty = true;
+      state.saveStatusStale = true;
       updateConvertButtonLabel();
+      renderSaveMenu();
     }
   }
 
@@ -617,6 +685,8 @@
     state.hasConverted = false;
     state.settingsDirty = false;
     state.customNameDirty = false;
+    state.savedOutputInfo = null;
+    state.saveStatusStale = false;
     $("convertError").classList.add("hidden");
     $("convertError").textContent = "";
     $("convertProgress").classList.add("hidden");
@@ -828,6 +898,8 @@
       state.viewMode = "source";
       state.hasConverted = false;
       state.settingsDirty = false;
+      state.savedOutputInfo = null;
+      state.saveStatusStale = false;
       state.cropMode = false;
       state.cropRatio = null;
       state.crop = null;
@@ -847,8 +919,6 @@
     const src = appData.source;
     const editItem = appData.editing_library_item || null;
     $("editingLibPill").classList.toggle("hidden", !editItem);
-    $("editLibActions").classList.toggle("hidden", !editItem);
-    $("saveFolderRow").classList.toggle("hidden", Boolean(editItem));
     if (editItem) {
       $("editingLibLabel").textContent = editItem.name;
       $("editingLibLabel").title = editItem.rel_path;
@@ -921,7 +991,7 @@
     $("compareArrow").classList.toggle("hidden", !out);
     $("outputCompareItem").classList.toggle("hidden", !out);
     $("savingsPill").classList.toggle("hidden", !out);
-    $("saveActions").classList.toggle("hidden", !out);
+    renderSaveMenu();
 
     if (out) {
       if (!state.customNameDirty || !$("outputNameInput").value.trim()) {
@@ -1151,14 +1221,20 @@
             state.app = res.state;
             syncSettingsUI(res.state);
           }
-          showToast(
-            `Saved copy ${res.item.name}`,
-            "View in Library",
-            () => {
-              state.libFolder = editItem.folder || "__all__";
+          const folder = res.item.folder || editItem.folder;
+          state.savedOutputInfo = {
+            label: folder ? `Saved copy to ${folder}` : "Saved copy to Library",
+            actionLabel: "View",
+            actionFn: () => {
+              state.libFolder = folder || "__all__";
               switchNav("library");
-            }
-          );
+            },
+          };
+          state.saveStatusStale = false;
+          $("saveMoreDetails").open = false;
+          renderSaveMenu();
+          triggerCopyReadyAnimation();
+          showToast(`Saved copy ${res.item.name}`);
         } catch (err) {
           showToast(err.message);
         }
@@ -1171,14 +1247,20 @@
             state.app = res.state;
             syncSettingsUI(res.state);
           }
-          showToast(
-            `Saved changes to ${res.item.name}`,
-            "View in Library",
-            () => {
-              state.libFolder = editItem.folder || "__all__";
+          const folder = res.item.folder || editItem.folder;
+          state.savedOutputInfo = {
+            label: "Changes saved",
+            actionLabel: "View",
+            actionFn: () => {
+              state.libFolder = folder || "__all__";
               switchNav("library");
-            }
-          );
+            },
+          };
+          state.saveStatusStale = false;
+          $("saveMoreDetails").open = false;
+          renderSaveMenu();
+          triggerCopyReadyAnimation();
+          showToast(`Saved changes to ${res.item.name}`);
         } catch (err) {
           showToast(err.message);
         }
@@ -1187,8 +1269,11 @@
     }
 
     state.busyConvert = true;
+    state.savedOutputInfo = null;
+    state.saveStatusStale = false;
     $("convertBtn").disabled = true;
     $("saveAsCopyBtn").disabled = true;
+    $("saveCopyPrimaryBtn").disabled = true;
     $("convertError").classList.add("hidden");
     $("convertProgress").classList.remove("hidden");
     $("convertProgressFill").style.width = "8%";
@@ -1215,43 +1300,58 @@
       state.viewMode = "output";
       state.hasConverted = true;
       state.settingsDirty = false;
-      renderApp(updated);
-      $("convertProgress").classList.add("hidden");
+      state.saveStatusStale = false;
 
       if (updated.saved_edit?.destination === "library_replace") {
-        showToast(
-          `Saved changes to ${updated.saved_edit.item.name} · ${formatBytes(updated.output?.file_size)}`,
-          "View in Library",
-          () => {
-            state.libFolder = updated.saved_edit.folder || "__all__";
+        const folder = updated.saved_edit.folder || "";
+        state.savedOutputInfo = {
+          label: "Changes saved",
+          actionLabel: "View",
+          actionFn: () => {
+            state.libFolder = folder || "__all__";
             switchNav("library");
-          }
-        );
+          },
+        };
+        $("saveMoreDetails").open = false;
       } else if (updated.saved_edit?.destination === "library") {
-        showToast(
-          `Saved copy ${updated.saved_edit.item.name}`,
-          "View in Library",
-          () => {
-            state.libFolder = updated.saved_edit.folder || "__all__";
+        const folder = updated.saved_edit.folder || "";
+        state.savedOutputInfo = {
+          label: folder ? `Saved copy to ${folder}` : "Saved copy to Library",
+          actionLabel: "View",
+          actionFn: () => {
+            state.libFolder = folder || "__all__";
             switchNav("library");
-          }
-        );
+          },
+        };
+        $("saveMoreDetails").open = false;
       } else if (updated.last_auto_saved?.destination === "library") {
-        showToast(
-          `Converted & saved to Library · ${formatBytes(updated.output?.file_size)}`,
-          "View in Library",
-          () => switchNav("library")
-        );
+        const folder = updated.last_auto_saved.folder || "";
+        state.savedOutputInfo = {
+          label: folder ? `Auto-saved to ${folder}` : "Auto-saved to Library",
+          actionLabel: "View",
+          actionFn: () => {
+            state.libFolder = folder || "__all__";
+            switchNav("library");
+          },
+        };
+        $("saveMoreDetails").open = false;
       } else if (updated.last_auto_saved?.saved_path) {
         const sp = updated.last_auto_saved.saved_path;
-        showToast(
-          `Converted & auto-saved · ${formatBytes(updated.output?.file_size)}`,
-          hasBridge() ? "Show in Folder" : null,
-          hasBridge() ? () => window.pywebview.api.reveal_in_explorer(sp) : null
-        );
+        state.savedOutputInfo = {
+          label: "Auto-saved to folder",
+          actionLabel: hasBridge() ? "Show" : null,
+          actionFn: hasBridge() ? () => window.pywebview.api.reveal_in_explorer(sp) : null,
+        };
+        $("saveMoreDetails").open = false;
       } else {
-        showToast(`Converted · ${formatBytes(updated.output?.file_size)}`);
+        state.savedOutputInfo = null;
+        $("saveMoreDetails").open = true;
       }
+
+      renderApp(updated);
+      $("convertProgress").classList.add("hidden");
+      triggerCopyReadyAnimation();
+      showToast(`Ready · ${formatBytes(updated.output?.file_size)}`);
     } catch (err) {
       $("convertProgress").classList.add("hidden");
       $("convertError").textContent = err.message;
@@ -1260,6 +1360,7 @@
       state.busyConvert = false;
       $("convertBtn").disabled = false;
       $("saveAsCopyBtn").disabled = false;
+      $("saveCopyPrimaryBtn").disabled = false;
       updateConvertButtonLabel();
     }
   }
@@ -1312,10 +1413,18 @@
         syncSettingsUI(res.state);
       }
       const label = res.folder ? `Saved to ${res.folder}` : "Saved to Library";
-      showToast(label, "View in Library", () => {
-        state.libFolder = res.folder || "__all__";
-        switchNav("library");
-      });
+      state.savedOutputInfo = {
+        label,
+        actionLabel: "View",
+        actionFn: () => {
+          state.libFolder = res.folder || "__all__";
+          switchNav("library");
+        },
+      };
+      state.saveStatusStale = false;
+      $("saveMoreDetails").open = false;
+      renderSaveMenu();
+      showToast(label);
     } catch (err) {
       showToast(err.message);
     }
@@ -1324,15 +1433,17 @@
   async function handleCopyOutput() {
     if (!state.app?.output) return;
     const btn = $("copyOutputBtn");
+    const lbl = $("copyOutputLabel");
     try {
       await apiFetch("/api/output/copy", { method: "POST" });
-      btn.textContent = "Copied!";
+      btn.classList.remove("ready-pop");
+      lbl.textContent = "Copied!";
       btn.classList.add("copied");
       setTimeout(() => {
-        btn.textContent = "Copy";
+        lbl.textContent = "Copy";
         btn.classList.remove("copied");
       }, 1400);
-      showToast("Copied — paste into Discord or any app (Ctrl+V)");
+      showToast("Copied to clipboard");
     } catch (err) {
       showToast(`Copy failed: ${err.message}`);
     }
@@ -1354,11 +1465,16 @@
         state.app = res.state;
         syncSettingsUI(res.state);
       }
-      showToast(
-        "Quick saved to folder",
-        hasBridge() ? "Show in Folder" : null,
-        hasBridge() ? () => window.pywebview.api.reveal_in_explorer(res.saved_path) : null
-      );
+      const sp = res.saved_path;
+      state.savedOutputInfo = {
+        label: "Saved to folder",
+        actionLabel: hasBridge() ? "Show" : null,
+        actionFn: hasBridge() ? () => window.pywebview.api.reveal_in_explorer(sp) : null,
+      };
+      state.saveStatusStale = false;
+      $("saveMoreDetails").open = false;
+      renderSaveMenu();
+      showToast("Saved to folder");
     } catch (err) {
       showToast(err.message);
     }
@@ -1835,7 +1951,7 @@
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "lib-copy-btn btn-intent-save";
-        copyBtn.title = "Copy file to clipboard (paste in Discord, etc.)";
+        copyBtn.title = "Copy file to clipboard";
         copyBtn.textContent = "Copy";
         copyBtn.addEventListener("click", () => copyLibraryItem(item.rel_path, copyBtn));
         leftGroup.appendChild(copyBtn);
@@ -1904,7 +2020,7 @@
           btnEl.classList.remove("copied");
         }, 1400);
       }
-      showToast("Copied — paste into Discord or any app (Ctrl+V)");
+      showToast("Copied to clipboard");
     } catch (err) {
       showToast(`Copy failed: ${err.message}`);
     }
@@ -2960,6 +3076,16 @@
     // Convert & Save
     $("convertBtn").addEventListener("click", () => handleConvert());
     $("saveAsCopyBtn").addEventListener("click", () => handleConvert("copy"));
+    $("saveCopyPrimaryBtn").addEventListener("click", () => handleConvert("copy"));
+    $("savePrimaryBtn").addEventListener("click", () => {
+      const target = state.app?.settings?.default_save_target || "library";
+      if (target === "custom") handleQuickSave();
+      else handleSaveToLibrary();
+    });
+    $("saveAsQuickBtn").addEventListener("click", handleSaveAs);
+    $("saveStatusActionBtn").addEventListener("click", () => {
+      if (state.savedOutputInfo?.actionFn) state.savedOutputInfo.actionFn();
+    });
     $("backToLibraryBtn").addEventListener("click", () => switchNav("library"));
     $("backToLibFooterBtn").addEventListener("click", () => switchNav("library"));
     $("outputNameInput").addEventListener("input", () => {

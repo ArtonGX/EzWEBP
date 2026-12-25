@@ -482,28 +482,53 @@
           </div>
 
           <div class="save-actions hidden" id="saveActions">
-            <div class="rename-row">
-              <input
-                type="text"
-                id="outputNameInput"
-                class="input input-sm rename-input"
-                placeholder="Filename"
-                aria-label="Output filename"
-                spellcheck="false"
-              >
-              <span class="rename-ext" id="outputExtLabel">.webp</span>
+            <div class="save-status-bar hidden" id="saveStatusBar" role="status">
+              <div class="save-status-left">
+                <span class="save-status-icon" aria-hidden="true">✓</span>
+                <span class="save-status-text" id="saveStatusText">Saved</span>
+              </div>
+              <button type="button" class="save-status-action hidden" id="saveStatusActionBtn">View</button>
             </div>
-            <div class="save-folder-row" id="saveFolderRow">
-              <select id="saveFolderSelect" class="select select-xs save-folder-select" aria-label="Library folder">
-                <option value="">Unsorted</option>
-              </select>
-              <button type="button" class="btn btn-secondary btn-sm save-lib-btn btn-intent-save" id="saveLibraryBtn">Save to Library</button>
+
+            <div class="save-primary-row" id="savePrimaryRow">
+              <button type="button" class="btn btn-secondary btn-sm btn-intent-save copy-ready-btn" id="copyOutputBtn" title="Copy file to clipboard">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+                <span id="copyOutputLabel">Copy</span>
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm btn-intent-save" id="savePrimaryBtn">Save to Library</button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="saveAsQuickBtn">Save As…</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-intent-save hidden" id="saveCopyPrimaryBtn" title="Save edited output as a new copy in the same folder">Save as Copy</button>
             </div>
-            <div class="save-btn-row save-btn-row-3">
-              <button type="button" class="btn btn-secondary btn-sm btn-intent-save" id="copyOutputBtn" title="Copy file to clipboard (paste in Discord, etc.)">Copy</button>
-              <button type="button" class="btn btn-secondary btn-sm btn-intent-save" id="quickSaveBtn" title="Save directly to your custom save folder">Quick Save</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="saveAsBtn">Save As…</button>
-            </div>
+
+            <details class="save-more-details" id="saveMoreDetails">
+              <summary id="saveMoreSummary">Save another copy or rename</summary>
+              <div class="save-more-body">
+                <div class="rename-row">
+                  <input
+                    type="text"
+                    id="outputNameInput"
+                    class="input input-sm rename-input"
+                    placeholder="Filename"
+                    aria-label="Output filename"
+                    spellcheck="false"
+                  >
+                  <span class="rename-ext" id="outputExtLabel">.webp</span>
+                </div>
+                <div class="save-folder-row" id="saveFolderRow">
+                  <select id="saveFolderSelect" class="select select-xs save-folder-select" aria-label="Library folder">
+                    <option value="">Unsorted</option>
+                  </select>
+                  <button type="button" class="btn btn-secondary btn-sm save-lib-btn btn-intent-save" id="saveLibraryBtn">Save to Library</button>
+                </div>
+                <div class="save-btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm btn-intent-save" id="quickSaveBtn" title="Save directly to your custom save folder">Quick Save</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="saveAsBtn">Save As…</button>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       </aside>
@@ -895,7 +920,7 @@
           <p>Rename your WebP right below the Convert button, then choose:</p>
           <ul class="tutorial-list">
             <li><strong>Save to Library</strong> — organize directly into a Library folder.</li>
-            <li><strong>Copy</strong> — paste the animated WebP straight into Discord (<kbd>Ctrl+V</kbd>).</li>
+            <li><strong>Copy</strong> — copy the file directly to your clipboard.</li>
             <li><strong>Quick Save</strong> — save straight to your custom folder.</li>
             <li><strong>Save As…</strong> — pick any destination on your PC.</li>
           </ul>
@@ -904,7 +929,7 @@
         <div class="tutorial-step hidden" data-step="3">
           <div class="tutorial-badge">Step 4 of 4</div>
           <h3>Manage &amp; trim inside Library</h3>
-          <p>In the <strong>Library</strong> tab you can create folders, inline-rename cards, use <strong>Select</strong> mode to bulk move or create folders, click <strong>Copy</strong> to paste anywhere, and click <strong>Trim</strong> on any animated WebP for a frame-by-frame editor.</p>
+          <p>In the <strong>Library</strong> tab you can create folders, inline-rename cards, use <strong>Select</strong> mode to bulk move or create folders, click <strong>Copy</strong> to copy any item to your clipboard, and click <strong>Trim</strong> on any animated WebP for a frame-by-frame editor.</p>
           <p class="tutorial-tip">You can replay this guide anytime with the <strong>?</strong> button in the top bar.</p>
         </div>
       </div>
