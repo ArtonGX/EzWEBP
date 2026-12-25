@@ -3,6 +3,9 @@
     <external-files-path
         name="library"
         path="Pictures/EzWEBP/" />
+    <files-path
+        name="internal_library"
+        path="EzWEBP/" />
     <cache-path
         name="exports"
         path="exports/" />
