@@ -894,58 +894,27 @@
     </div>
   </div>
 
-  <!-- First-Startup Tutorial Modal -->
-  <div class="modal-backdrop hidden" id="tutorialModal" role="dialog" aria-modal="true" aria-labelledby="tutorialTitle">
-    <div class="modal-card tutorial-card">
-      <div class="modal-head">
-        <div class="brand">
-          <img src="logo.svg" class="brand-logo" width="20" height="20" alt="">
-          <h2 id="tutorialTitle">Welcome to EzWEBP</h2>
+  <!-- Interactive Spotlight Guided Tour -->
+  <div class="tour-layer hidden" id="tutorialModal" role="dialog" aria-modal="true" aria-labelledby="tutorialTitle">
+    <div class="tour-click-shield" id="tourBackdrop"></div>
+    <div class="tour-spotlight hidden" id="tourSpotlight" aria-hidden="true"></div>
+    <div class="tour-card" id="tourCard">
+      <div class="tour-head">
+        <div class="tour-head-left">
+          <img src="logo.svg" class="brand-logo" width="18" height="18" alt="">
+          <span class="tutorial-badge" id="tourStepBadge">Step 1 of 6</span>
         </div>
         <button type="button" class="btn btn-ghost btn-xs" id="tutorialSkipBtn">Skip</button>
       </div>
 
-      <div class="tutorial-body">
-        <div class="tutorial-step" data-step="0">
-          <div class="tutorial-badge">Step 1 of 4</div>
-          <h3>Grab videos, GIFs, or images</h3>
-          <p>Paste any <strong>X / Twitter</strong>, Reddit, YouTube, TikTok, Giphy, or direct media link — or drag and drop local videos, GIFs, WebPs, and PNG sequences right onto the window.</p>
-          <p class="tutorial-tip">Tip: For age-restricted or login-gated X posts, pick your browser under <strong>Settings → Browser cookies</strong>.</p>
-        </div>
-
-        <div class="tutorial-step hidden" data-step="1">
-          <div class="tutorial-badge">Step 2 of 4</div>
-          <h3>Crop, trim, resize &amp; tune</h3>
-          <p>Use the <strong>Crop</strong> icon (with aspect ratio presets), the inline <strong>Trim</strong> bar under the preview, the sticky <strong>Resize % slider</strong> (snaps to <strong>25% / 50% / 75%</strong>; hold <kbd>Shift</kbd> for free drag), presets, or <strong>Target file size</strong>.</p>
-          <p class="tutorial-tip">Open <strong>More options</strong> for <strong>Boomerang (ping-pong) loop</strong>, speed, reverse, and optional <strong>GIF</strong> export.</p>
-        </div>
-
-        <div class="tutorial-step hidden" data-step="2">
-          <div class="tutorial-badge">Step 3 of 4</div>
-          <h3>Clean saving &amp; 1-click Copy</h3>
-          <p>After converting, the save menu shows right away whether your file is already saved or still needs saving:</p>
-          <ul class="tutorial-list">
-            <li><strong>Copy</strong> — flashes when ready; copies the file straight to your clipboard.</li>
-            <li><strong>Status strip</strong> — confirms auto-save or manual save with a quick <strong>View</strong> / <strong>Show</strong> link.</li>
-            <li><strong>Save another copy or rename</strong> — tucked cleanly underneath whenever you want extra copies.</li>
-          </ul>
-        </div>
-
-        <div class="tutorial-step hidden" data-step="3">
-          <div class="tutorial-badge">Step 4 of 4</div>
-          <h3>Organize, edit &amp; stay updated</h3>
-          <p>In <strong>Library</strong>, animated items play on hover (toggleable in Settings). Create folders, inline-rename cards, use <strong>Select</strong> mode for bulk moves, click <strong>Trim</strong> for frame-by-frame cutting, or click <strong>Open in Editor</strong> to crop, trim, and <strong>Save Changes</strong> in place.</p>
-          <p class="tutorial-tip">EzWEBP checks GitHub for updates on startup — click <strong>Update now</strong> anytime to update automatically. Replay this guide with <strong>?</strong> in the top bar.</p>
-        </div>
+      <div class="tour-body">
+        <h3 id="tutorialTitle">Welcome to EzWEBP</h3>
+        <p id="tourCopy"></p>
+        <p class="tutorial-tip hidden" id="tourTip"></p>
       </div>
 
       <div class="tutorial-footer">
-        <div class="tutorial-dots" id="tutorialDots">
-          <span class="tut-dot active"></span>
-          <span class="tut-dot"></span>
-          <span class="tut-dot"></span>
-          <span class="tut-dot"></span>
-        </div>
+        <div class="tutorial-dots" id="tutorialDots"></div>
         <div class="tutorial-nav">
           <button type="button" class="btn btn-ghost btn-sm hidden" id="tutorialBackBtn">Back</button>
           <button type="button" class="btn btn-primary btn-sm" id="tutorialNextBtn">Next</button>

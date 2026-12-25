@@ -2367,67 +2367,122 @@ kbd {
   gap: 6px;
 }
 
-/* First-Startup Tutorial Modal */
-.tutorial-card {
-  max-width: 470px;
+/* Interactive Spotlight Guided Tour */
+.tour-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  pointer-events: none;
 }
 
-.tutorial-body {
-  padding: 20px 22px 12px;
-  min-height: 185px;
+.tour-click-shield {
+  position: fixed;
+  inset: 0;
+  pointer-events: auto;
+  background: transparent;
 }
 
-.tutorial-step {
+@keyframes tourPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 9999px rgba(6, 6, 10, 0.72), 0 0 0 3px var(--fresh-bg);
+  }
+  50% {
+    box-shadow: 0 0 0 9999px rgba(6, 6, 10, 0.72), 0 0 0 7px var(--fresh-bg);
+  }
+}
+
+.tour-spotlight {
+  position: fixed;
+  pointer-events: none;
+  border-radius: 10px;
+  border: 2px solid var(--fresh);
+  box-shadow: 0 0 0 9999px rgba(6, 6, 10, 0.72), 0 0 0 4px var(--fresh-bg);
+  transition: left 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              top 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              width 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              height 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: tourPulse 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tour-spotlight {
+    transition: none;
+    animation: none;
+  }
+  .tour-card {
+    transition: none;
+  }
+}
+
+.tour-card {
+  position: fixed;
+  width: min(350px, calc(100vw - 24px));
+  pointer-events: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  transition: left 0.22s ease, top 0.22s ease;
 }
 
-.tutorial-badge {
-  align-self: flex-start;
-  padding: 2px 9px;
-  border-radius: 99px;
-  font-size: 11px;
-  font-weight: 600;
-  background: var(--success-bg);
-  color: var(--success);
+.tour-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px 8px;
 }
 
-.tutorial-step h3 {
+.tour-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tour-body {
+  padding: 2px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tour-body h3 {
   margin: 0;
-  font-size: 17px;
+  font-size: 15.5px;
   font-weight: 650;
   letter-spacing: -0.02em;
+  color: var(--ink);
 }
 
-.tutorial-step p {
+.tour-body p {
   margin: 0;
-  font-size: 13px;
+  font-size: 12.5px;
   line-height: 1.5;
   color: var(--ink-secondary);
 }
 
+.tutorial-badge {
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--fresh-bg);
+  color: var(--fresh);
+  border: 1px solid var(--fresh-border);
+}
+
 .tutorial-tip {
-  font-size: 12px !important;
+  font-size: 11.5px !important;
   color: var(--muted) !important;
-  padding: 8px 10px;
+  padding: 7px 9px;
   border-radius: var(--radius-sm);
   background: var(--bg);
   border: 1px solid var(--border);
 }
 
-.tutorial-list {
-  margin: 2px 0 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 13px;
-  color: var(--ink-secondary);
-}
-
 .tutorial-footer {
-  padding: 12px 22px 18px;
+  padding: 10px 14px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2436,21 +2491,21 @@ kbd {
 
 .tutorial-dots {
   display: flex;
-  gap: 6px;
+  gap: 5px;
 }
 
 .tut-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--border-strong);
   transition: background 0.15s ease, width 0.15s ease;
 }
 
 .tut-dot.active {
-  width: 18px;
+  width: 16px;
   border-radius: 99px;
-  background: var(--primary);
+  background: var(--fresh);
 }
 
 .tutorial-nav {
