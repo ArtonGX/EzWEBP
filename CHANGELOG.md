@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.0
+### What's New
+- **Android App**: Native Android companion app (`EzWEBP-v1.3.0-android.apk`) with Share Sheet support, visual Crop & Trim, sticky Resize slider, Optimize + Target file size, Boomerang, WebP/GIF export, folder Library with Favorites & bulk select, and in-app APK auto-updates.
+- **Library Favorites**: Star any clip in your Library to pin it into the dedicated **★ Favorites** filter rail (synced across renames, moves, and folder changes).
+- **Auto-Copy After Convert**: Optional setting in **Settings** to automatically copy finished outputs right after conversion.
+- **Interactive Guided Tour**: Spotlight tutorial that steps across Converter and Library and highlights each button directly.
+- **Automatic What's New Popup**: Shows a quick summary of new features automatically after updating to a feature release (or anytime by clicking the version badge in Settings).
+- **Polish & Fixes**: Clears the previous fetch link when pressing **New**, 2-click confirm for bulk deletes, GIF-aware Library copy, and short-clip boomerang guard.
+
 ## v1.2.1
 ### Fixes
 - **File & Folder Dialogs Fixed**: Fixed **Open**, the dropzone, **+ Add**, **Save As…**, and **Browse** buttons not opening the Windows file picker (fixed an invalid filter string and ran dialogs on the Windows UI thread, with a safe browser picker fallback).

@@ -116,7 +116,9 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install Android API 37 platform & build tools
-        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" || sdkmanager "platforms;android-36" "build-tools;36.0.0"
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" || sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
