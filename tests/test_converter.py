@@ -443,3 +443,62 @@ def test_convert_to_webp_respects_cancel_event(tmp_path: Path, workspace: Sessio
     ev.set()
     with pytest.raises(ConversionCancelled):
         convert_to_webp(g_info, ConvertOptions(quality=70), workspace, cancel_event=ev)
+
+
+def _make_transparent_gif(path: Path, count: int = 10, size: tuple[int, int] = (96, 64)) -> Path:
+    frames = []
+    for i in range(count):
+        im = Image.new("RGBA", size, (0, 0, 0, 0))
+        for x in range(i * 6, min(size[0], i * 6 + 24)):
+            for y in range(12, 44):
+                im.putpixel((x, y), (30 + i * 20, 180, 120, 255))
+        frames.append(im)
+    frames[0].save(
+        path,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[70 + (i % 3) * 10 for i in range(count)],
+        loop=0,
+        transparency=0,
+        disposal=2,
+    )
+    return path
+
+
+def test_parallel_webp_mux_preserves_alpha_durations_and_loop(tmp_path: Path, workspace: SessionWorkspace):
+    gif_path = _make_transparent_gif(tmp_path / "par_alpha.gif", count=10)
+    info = probe_media(gif_path)
+    res = convert_to_webp(
+        info,
+        ConvertOptions(output_format="webp", quality=75, effort=4, loop=3, width=64, keep_aspect=True),
+        workspace,
+    )
+    assert res.frame_count == 10
+    assert res.width == 64
+    with Image.open(res.output_path) as im:
+        assert im.format == "WEBP"
+        assert getattr(im, "n_frames", 1) == 10
+        assert im.info.get("loop") == 3
+        im.seek(0)
+        px = im.convert("RGBA").getpixel((0, 0))
+        assert px[3] < 20  # Top-left corner stays transparent
+
+
+def test_parallel_gif_quantize_preserves_alpha_and_frames(tmp_path: Path, workspace: SessionWorkspace):
+    gif_path = _make_transparent_gif(tmp_path / "par_gif.gif", count=10)
+    info = probe_media(gif_path)
+    res = convert_to_webp(
+        info,
+        ConvertOptions(output_format="gif", quality=70, width=64, keep_aspect=True),
+        workspace,
+    )
+    assert res.output_format == "gif"
+    assert res.frame_count == 10
+    assert res.width == 64
+    with Image.open(res.output_path) as im:
+        assert im.format == "GIF"
+        assert getattr(im, "n_frames", 1) == 10
+        im.seek(0)
+        px = im.convert("RGBA").getpixel((0, 0))
+        assert px[3] < 20

@@ -2,6 +2,8 @@ package com.artongx.ezwebp.core
 
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
 
@@ -62,8 +64,10 @@ object GifEncoder {
         }
 
         val pixelCount = width * height
-        for (frame in frames) {
+
+        fun encodeOneFrame(frame: Frame): ByteArray {
             require(frame.argb.size >= pixelCount) { "Frame pixel buffer smaller than ${width}x$height" }
+            val buf = ByteArrayOutputStream()
             val hasTransparency = frame.argb.any { (it ushr 24) < 128 }
             val targetColors = if (hasTransparency) colorBudget else min(256, colorBudget + 1)
             val quantized = quantizeMedianCut(frame.argb, pixelCount, targetColors, hasTransparency)
@@ -73,35 +77,31 @@ object GifEncoder {
 
             // Graphics Control Extension
             val delayCs = max(2, (frame.delayMs + 5) / 10)
-            out.write(0x21)
-            out.write(0xF9)
-            out.write(4)
-            // Disposal: restore to background (2) if transparency present, else none (1)
+            buf.write(0x21)
+            buf.write(0xF9)
+            buf.write(4)
             val disposal = if (hasTransparency) 2 else 1
             val gceFlags = (disposal shl 2) or (if (hasTransparency) 1 else 0)
-            out.write(gceFlags)
-            writeShortLE(out, delayCs)
-            out.write(if (transparentIdx >= 0) transparentIdx else 0)
-            out.write(0)
+            buf.write(gceFlags)
+            writeShortLE(buf, delayCs)
+            buf.write(if (transparentIdx >= 0) transparentIdx else 0)
+            buf.write(0)
 
             // Image Descriptor
-            out.write(0x2C)
-            writeShortLE(out, 0)
-            writeShortLE(out, 0)
-            writeShortLE(out, width)
-            writeShortLE(out, height)
-            // Local color table flag (0x80) | (tableBits - 1)
-            out.write(0x80 or (tableBits - 1))
+            buf.write(0x2C)
+            writeShortLE(buf, 0)
+            writeShortLE(buf, 0)
+            writeShortLE(buf, width)
+            writeShortLE(buf, height)
+            buf.write(0x80 or (tableBits - 1))
 
-            // Write padded local color table
             for (i in 0 until paddedSize) {
                 val rgb = if (i < quantized.palette.size) quantized.palette[i] else 0
-                out.write((rgb ushr 16) and 0xFF)
-                out.write((rgb ushr 8) and 0xFF)
-                out.write(rgb and 0xFF)
+                buf.write((rgb ushr 16) and 0xFF)
+                buf.write((rgb ushr 8) and 0xFF)
+                buf.write(rgb and 0xFF)
             }
 
-            // Map frame pixels to palette indices
             val indices = quantized.indices
             if (hasTransparency && transparentIdx >= 0) {
                 for (i in 0 until pixelCount) {
@@ -111,11 +111,30 @@ object GifEncoder {
                 }
             }
 
-            // LZW encode pixels
             val minCodeSize = max(2, tableBits)
-            out.write(minCodeSize)
-            lzwEncode(out, indices, minCodeSize)
-            out.write(0) // Block terminator
+            buf.write(minCodeSize)
+            lzwEncode(buf, indices, minCodeSize)
+            buf.write(0)
+            return buf.toByteArray()
+        }
+
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, 6)
+        if (frames.size >= 4 && workers > 1) {
+            val pool = Executors.newFixedThreadPool(workers)
+            try {
+                val futures = frames.map { frame ->
+                    pool.submit(Callable { encodeOneFrame(frame) })
+                }
+                for (f in futures) {
+                    out.write(f.get())
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+        } else {
+            for (frame in frames) {
+                out.write(encodeOneFrame(frame))
+            }
         }
 
         // Trailer
