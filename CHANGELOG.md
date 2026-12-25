@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.4.0
+### What's New
+- **Hardware & Multi-Core Acceleration (Windows & Android)**: Android now streams video frames in a single hardware `MediaCodec` pass (skipping unsampled frames on hardware with automatic `MediaMetadataRetriever` fallback) and runs frame crop/resize, WebP encoding, and GIF quantization/LZW across up to 6 CPU cores. Windows now runs multi-core parallel animated WebP encoding (Fast/Balanced effort; Max keeps inter-frame size minimization), parallel frame crop/resize, parallel GIF quantization, and multi-threaded `ffmpeg` (`-threads 0`).
+- **Instant Cancel Button**: Cancel long conversions immediately on both Windows and Android — plus cancel active link downloads on Android — without closing the app.
+
+### Conversion Speed Comparison (Old vs. New)
+- **Animated WebP re-encode (120 frames, 640×360, Balanced — Windows 8 workers)**: `1.11s` → `0.31s` (**3.6× faster**)
+- **GIF → WebP resize & convert (100 frames, 720p → 480p — Windows 8 workers)**: `0.94s` → `0.27s` (**3.4× faster**)
+- **Video Boomerang to WebP (6s 720p → 480p, 15 fps, ~178 frames — Windows 8 workers)**: `2.84s` → `0.88s` (**3.2× faster**)
+- **Animated GIF export (80 frames, 480×360 — Windows 8 workers)**: `0.27s` → `0.14s` (**1.9× faster**)
+- **MP4 → WebP direct video (10s 1080p → 480p, 15 fps — Windows multi-threaded ffmpeg)**: `0.78s` (kept GPU-to-RAM readback off to avoid a 22% slowdown on Windows)
+- **Android Video & Multi-Core Pipeline**: Replaces per-frame keyframe seeking (`MediaMetadataRetriever`) with single-pass hardware `MediaCodec` streaming plus up to 6-core parallel crop/resize, WebP, and GIF encoding.
+
+### Fixes
+- **Android Library Storage Hardening**: Added a writability probe with automatic internal-storage fallback and error-safe auto-save so conversions never crash on restricted or mismatched external folder permissions.
+
 ## v1.3.1
 ### Fixes & Polish
 - **Redesigned Android Icon**: Updated the Android adaptive launcher icon to the new **Dark Glass Stack** design sized cleanly for circular and rounded-square launchers (with Material You monochrome support).
