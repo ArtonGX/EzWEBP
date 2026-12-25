@@ -16,7 +16,7 @@ from typing import Callable, Optional
 import requests
 
 from app import GITHUB_REPO, __version__
-from app.paths import _subprocess_kwargs
+from app.paths import _subprocess_kwargs, get_changelog_path
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -549,6 +549,81 @@ def apply_git_update(
         "updated": True,
         "will_restart": False,
         "message": "Updated! Close and reopen EzWEBP to run the new version.",
+    }
+
+
+def _parse_changelog_section(body: str) -> list[dict]:
+    """Parse `### Heading` subsections and bullet items from a version changelog block."""
+    sections: list[dict] = []
+    cur_title = "Changes"
+    cur_items: list[dict] = []
+
+    def _flush() -> None:
+        nonlocal cur_items
+        if cur_items:
+            sections.append({"heading": cur_title, "items": cur_items})
+            cur_items = []
+
+    bold_bullet = re.compile(r"^[-*]\s+\*\*([^*]+)\*\*\s*[:—-]?\s*(.*)$")
+    plain_bullet = re.compile(r"^[-*]\s+(.+)$")
+
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("### "):
+            _flush()
+            cur_title = s[4:].strip()
+            continue
+        bm = bold_bullet.match(s)
+        if bm:
+            cur_items.append({"title": bm.group(1).strip(), "text": bm.group(2).strip()})
+            continue
+        pm = plain_bullet.match(s)
+        if pm:
+            cur_items.append({"title": "", "text": pm.group(1).strip()})
+
+    _flush()
+    return sections
+
+
+def get_changelog_for_version(
+    version_str: str = __version__,
+    changelog_path: Optional[Path] = None,
+) -> dict:
+    """Return structured release notes for `version_str` from CHANGELOG.md."""
+    clean_ver = (version_str or "").strip().lstrip("vV")
+    empty = {
+        "version": clean_ver,
+        "has_notes": False,
+        "has_features": False,
+        "sections": [],
+    }
+    path = changelog_path if changelog_path is not None else get_changelog_path()
+    if not path or not Path(path).is_file():
+        return empty
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+    except Exception:
+        return empty
+
+    escaped = re.escape(clean_ver)
+    pattern = re.compile(rf"(?ms)^##\s+v?{escaped}\s*\r?\n(.*?)(?=^##\s+|\Z)")
+    match = pattern.search(content)
+    if not match:
+        return empty
+
+    sections = _parse_changelog_section(match.group(1))
+    has_features = any(
+        any(tok in sec["heading"].lower() for tok in ("what's new", "new", "feature"))
+        and len(sec["items"]) > 0
+        for sec in sections
+    )
+    return {
+        "version": clean_ver,
+        "has_notes": bool(sections),
+        "has_features": has_features,
+        "sections": sections,
     }
 
 

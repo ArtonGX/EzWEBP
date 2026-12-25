@@ -168,6 +168,7 @@ class AppSettings:
     has_seen_tutorial: bool = False
     check_updates_on_startup: bool = True
     skipped_update_version: str = ""
+    last_seen_version: str = ""
     library_hover_play: bool = True
     _config_path: Optional[Path] = field(default=None, repr=False, compare=False)
 
@@ -241,6 +242,8 @@ class AppSettings:
             self.check_updates_on_startup = bool(patch["check_updates_on_startup"])
         if "skipped_update_version" in patch:
             self.skipped_update_version = str(patch["skipped_update_version"] or "").strip()[:32]
+        if "last_seen_version" in patch:
+            self.last_seen_version = str(patch["last_seen_version"] or "").strip()[:32]
         if "library_hover_play" in patch:
             self.library_hover_play = bool(patch["library_hover_play"])
 
@@ -267,6 +270,18 @@ def get_ui_dir() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(getattr(sys, "_MEIPASS")) / "app" / "ui"
     return Path(__file__).resolve().parent / "ui"
+
+
+def get_changelog_path() -> Optional[Path]:
+    """Return path to CHANGELOG.md (bundled in _MEIPASS when frozen, or repo root)."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(getattr(sys, "_MEIPASS")) / "CHANGELOG.md"
+        if bundled.is_file():
+            return bundled
+    local = Path(__file__).resolve().parent.parent / "CHANGELOG.md"
+    if local.is_file():
+        return local
+    return None
 
 
 def make_unique_save_path(directory: str, base_name: str, ext: str = ".webp") -> str:

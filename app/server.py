@@ -43,7 +43,7 @@ from app.paths import (
     get_ui_dir,
     make_unique_save_path,
 )
-from app.updater import apply_update, check_for_updates, detect_github_repo
+from app.updater import apply_update, check_for_updates, detect_github_repo, get_changelog_for_version
 
 UI_DIR = get_ui_dir()
 
@@ -466,6 +466,7 @@ class AppState:
                 lib_total = 0
             return {
                 "version": __version__,
+                "changelog": get_changelog_for_version(__version__),
                 "github_repo": detect_github_repo(),
                 "source": source_dict,
                 "source_id": self.source_id,

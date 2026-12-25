@@ -2451,6 +2451,85 @@
     renderTutorialStep();
   }
 
+  function compareSemver(a, b) {
+    const parse = (v) =>
+      String(v || "0")
+        .trim()
+        .replace(/^v/i, "")
+        .split(/[-+]/)[0]
+        .split(".")
+        .map((n) => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i += 1) {
+      const da = pa[i] || 0;
+      const db = pb[i] || 0;
+      if (da !== db) return da > db ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function cleanMdText(str) {
+    return String(str || "").replace(/\*\*/g, "").replace(/`/g, "");
+  }
+
+  function openWhatsNewModal() {
+    const log = state.app?.changelog;
+    const ver = log?.version || state.app?.version || "1.0.0";
+    $("whatsNewVersionPill").textContent = `v${ver}`;
+    const container = $("whatsNewContent");
+    container.innerHTML = "";
+
+    const sections = log?.sections || [];
+    if (!sections.length) {
+      const empty = document.createElement("p");
+      empty.className = "whats-new-empty";
+      empty.textContent = `You're running EzWEBP v${ver}.`;
+      container.appendChild(empty);
+    } else {
+      sections.forEach((sec) => {
+        const secEl = document.createElement("div");
+        secEl.className = "whats-new-section";
+
+        const heading = document.createElement("h3");
+        heading.className = "whats-new-heading";
+        heading.textContent = sec.heading || "Changes";
+        secEl.appendChild(heading);
+
+        const ul = document.createElement("ul");
+        ul.className = "whats-new-list";
+        (sec.items || []).forEach((item) => {
+          const li = document.createElement("li");
+          if (item.title) {
+            const strong = document.createElement("strong");
+            strong.className = "whats-new-item-title";
+            strong.textContent = `${cleanMdText(item.title)}: `;
+            li.appendChild(strong);
+          }
+          li.appendChild(document.createTextNode(cleanMdText(item.text)));
+          ul.appendChild(li);
+        });
+        secEl.appendChild(ul);
+        container.appendChild(secEl);
+      });
+    }
+
+    $("whatsNewModal").classList.remove("hidden");
+  }
+
+  async function closeWhatsNewModal(persist = true) {
+    $("whatsNewModal").classList.add("hidden");
+    const ver = state.app?.version || "";
+    if (persist && ver && state.app?.settings?.last_seen_version !== ver) {
+      await patchSettings({ last_seen_version: ver });
+    }
+    if (state.pendingUpdateModal) {
+      state.pendingUpdateModal = false;
+      openUpdateModal();
+    }
+  }
+
   async function closeTutorialModal(persist = true) {
     clearTimeout(state.tourRepositionTimer);
     $("tutorialModal").classList.add("hidden");
@@ -2615,7 +2694,10 @@
 
         const skipped = (state.app?.settings?.skipped_update_version || "").trim();
         if (promptOnStartup && info.latest_version !== skipped) {
-          if (!$("tutorialModal").classList.contains("hidden")) {
+          const modalOpen =
+            !$("tutorialModal").classList.contains("hidden") ||
+            !$("whatsNewModal").classList.contains("hidden");
+          if (modalOpen) {
             state.pendingUpdateModal = true;
           } else {
             openUpdateModal();
@@ -2820,6 +2902,19 @@
     });
     $("settingsReplayTutBtn").addEventListener("click", () => {
       closeSettingsModal();
+      openTutorialModal();
+    });
+    $("settingsVersionBadge").addEventListener("click", () => {
+      closeSettingsModal();
+      openWhatsNewModal();
+    });
+    $("closeWhatsNewBtn").addEventListener("click", () => closeWhatsNewModal(true));
+    $("whatsNewOkBtn").addEventListener("click", () => closeWhatsNewModal(true));
+    $("whatsNewModal").addEventListener("click", (e) => {
+      if (e.target === $("whatsNewModal")) closeWhatsNewModal(true);
+    });
+    $("whatsNewTourBtn").addEventListener("click", async () => {
+      await closeWhatsNewModal(true);
       openTutorialModal();
     });
     $("chooseFolderBtn").addEventListener("click", async () => {
@@ -3660,6 +3755,10 @@
           closeTrimModal();
           return;
         }
+        if (!$("whatsNewModal").classList.contains("hidden")) {
+          closeWhatsNewModal(true);
+          return;
+        }
         if (!$("tutorialModal").classList.contains("hidden")) {
           closeTutorialModal(true);
           return;
@@ -3772,9 +3871,20 @@
     try {
       const data = await apiFetch("/api/state");
       renderApp(data);
-      if (data.settings && !data.settings.has_seen_tutorial && !state.tutorialAutoShown) {
+      const settings = data.settings || {};
+      const curVer = data.version || "1.0.0";
+      if (!settings.has_seen_tutorial && !state.tutorialAutoShown) {
         state.tutorialAutoShown = true;
+        if (!settings.last_seen_version) {
+          patchSettings({ last_seen_version: curVer });
+        }
         openTutorialModal();
+      } else if (compareSemver(curVer, settings.last_seen_version || "0.0.0") > 0) {
+        if (data.changelog?.has_features) {
+          openWhatsNewModal();
+        } else {
+          patchSettings({ last_seen_version: curVer });
+        }
       }
       if (data.github_repo && data.settings?.check_updates_on_startup !== false && !state.updateCheckedSilent) {
         state.updateCheckedSilent = true;

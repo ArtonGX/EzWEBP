@@ -219,3 +219,35 @@ def test_clean_git_error_and_apply_git_update_explicit_origin(monkeypatch, tmp_p
     res = apply_git_update(repo_root=tmp_path)
     assert res["updated"] is True
     assert ["git", "pull", "--ff-only", "origin", "main"] in calls
+
+
+def test_get_changelog_for_version_features_and_fixes_only(tmp_path):
+    from app.updater import get_changelog_for_version
+
+    md = tmp_path / "CHANGELOG.md"
+    md.write_text(
+        "# Changelog\n\n"
+        "## v2.1.0\n"
+        "### What's New\n"
+        "- **Interactive Tour**: Highlights controls step by step.\n"
+        "- **What's New Popup**: Shows release notes after updating.\n\n"
+        "## v2.0.1\n"
+        "### Fixes\n"
+        "- **Crash Fix**: Resolved startup issue.\n",
+        encoding="utf-8",
+    )
+
+    feat_log = get_changelog_for_version("2.1.0", changelog_path=md)
+    assert feat_log["has_notes"] is True
+    assert feat_log["has_features"] is True
+    assert len(feat_log["sections"]) == 1
+    assert feat_log["sections"][0]["items"][0]["title"] == "Interactive Tour"
+
+    fix_log = get_changelog_for_version("2.0.1", changelog_path=md)
+    assert fix_log["has_notes"] is True
+    assert fix_log["has_features"] is False
+    assert fix_log["sections"][0]["heading"] == "Fixes"
+
+    missing = get_changelog_for_version("9.9.9", changelog_path=md)
+    assert missing["has_notes"] is False
+    assert missing["has_features"] is False
