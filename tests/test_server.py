@@ -679,3 +679,16 @@ def test_gif_export_hover_play_setting_and_card_thumb_endpoint(server: LocalMedi
     thumb_resp = requests.get(f"{base}/media/library-frame/0", params={"rel_path": rel, "thumb": "card"}, timeout=5)
     assert thumb_resp.status_code == 200
     assert thumb_resp.headers["Content-Type"] == "image/webp"
+
+
+def test_bridge_file_dialog_filters_valid():
+    from webview.util import parse_file_type
+
+    from app.bridge import OPEN_FILE_TYPES, SAVE_GIF_FILE_TYPES, SAVE_WEBP_FILE_TYPES
+
+    for group in (OPEN_FILE_TYPES, SAVE_WEBP_FILE_TYPES, SAVE_GIF_FILE_TYPES):
+        assert len(group) > 0
+        for f in group:
+            desc, exts = parse_file_type(f)
+            assert desc
+            assert exts

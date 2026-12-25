@@ -1112,9 +1112,9 @@
 
   async function handleOpenFiles() {
     if (hasBridge()) {
-      const paths = await window.pywebview.api.open_files();
-      if (!paths || !paths.length) return;
       try {
+        const paths = await window.pywebview.api.open_files();
+        if (!paths || !paths.length) return;
         const data = await apiFetch("/api/load-local", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1122,33 +1122,39 @@
         });
         switchNav("converter");
         renderApp(data);
+        return;
       } catch (err) {
-        showToast(err.message);
+        console.warn("Native open dialog failed, falling back to browser picker:", err);
+        $("fileInput").value = "";
+        $("fileInput").click();
+        return;
       }
-    } else {
-      $("fileInput").value = "";
-      $("fileInput").click();
     }
+    $("fileInput").value = "";
+    $("fileInput").click();
   }
 
   async function handleAddFrames() {
     if (hasBridge()) {
-      const paths = await window.pywebview.api.open_files();
-      if (!paths || !paths.length) return;
       try {
+        const paths = await window.pywebview.api.open_files();
+        if (!paths || !paths.length) return;
         const data = await apiFetch("/api/load-local", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ paths, append: true }),
         });
         renderApp(data);
+        return;
       } catch (err) {
-        showToast(err.message);
+        console.warn("Native open dialog failed, falling back to browser picker:", err);
+        $("addFramesInput").value = "";
+        $("addFramesInput").click();
+        return;
       }
-    } else {
-      $("addFramesInput").value = "";
-      $("addFramesInput").click();
     }
+    $("addFramesInput").value = "";
+    $("addFramesInput").click();
   }
 
   function gatherConvertOptions() {
@@ -1389,13 +1395,17 @@
     if (!state.app?.output) return;
     const suggested = getDesiredFilename();
     if (hasBridge()) {
-      const res = await window.pywebview.api.save_output(suggested);
-      if (res?.cancelled) return;
-      if (res?.error) {
-        showToast(res.error);
-        return;
+      try {
+        const res = await window.pywebview.api.save_output(suggested);
+        if (res?.cancelled) return;
+        if (res?.error) {
+          showToast(res.error);
+          return;
+        }
+        showToast("Saved", "Show in Folder", () => window.pywebview.api.reveal_in_explorer(res.saved_path));
+      } catch (err) {
+        showToast(err?.message || "Could not open save dialog.");
       }
-      showToast("Saved WebP", "Show in Folder", () => window.pywebview.api.reveal_in_explorer(res.saved_path));
     } else {
       const a = document.createElement("a");
       a.href = `/media/output?download=1&name=${encodeURIComponent(suggested)}&v=${state.app.output_version}`;
@@ -2615,11 +2625,15 @@
         showToast("Folder picker is available in desktop mode.");
         return;
       }
-      const folder = await window.pywebview.api.choose_save_folder();
-      if (folder) {
-        const refreshed = await apiFetch("/api/state");
-        renderApp(refreshed);
-        showToast("Custom save folder updated");
+      try {
+        const folder = await window.pywebview.api.choose_save_folder();
+        if (folder) {
+          const refreshed = await apiFetch("/api/state");
+          renderApp(refreshed);
+          showToast("Custom save folder updated");
+        }
+      } catch (err) {
+        showToast(err?.message || "Could not open folder picker.");
       }
     });
     $("chooseLibraryDirBtn").addEventListener("click", async () => {
@@ -2627,12 +2641,16 @@
         showToast("Folder picker is available in desktop mode.");
         return;
       }
-      const folder = await window.pywebview.api.choose_library_folder();
-      if (folder) {
-        const refreshed = await apiFetch("/api/state");
-        renderApp(refreshed);
-        if (state.activeNav === "library") loadLibrary();
-        showToast("Library folder updated");
+      try {
+        const folder = await window.pywebview.api.choose_library_folder();
+        if (folder) {
+          const refreshed = await apiFetch("/api/state");
+          renderApp(refreshed);
+          if (state.activeNav === "library") loadLibrary();
+          showToast("Library folder updated");
+        }
+      } catch (err) {
+        showToast(err?.message || "Could not open folder picker.");
       }
     });
 
