@@ -3297,6 +3297,8 @@
 
     $("clearBtn").addEventListener("click", async () => {
       const data = await apiFetch("/api/clear", { method: "POST" });
+      $("heroUrlInput").value = "";
+      $("headerUrlInput").value = "";
       renderApp(data);
     });
 

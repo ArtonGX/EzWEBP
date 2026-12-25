@@ -1,7 +1,5 @@
 package com.artongx.ezwebp.ui.components
 
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +25,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -36,7 +35,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -53,15 +51,17 @@ fun SettingsSheet(
     updateChecking: Boolean,
     updateInfo: UpdateInfo?,
     updateError: String?,
+    updateDownloading: Boolean,
+    updateDownloadProgress: Float,
     onDismiss: () -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onCheckUpdates: () -> Unit,
+    onInstallUpdate: () -> Unit,
     onStartTour: () -> Unit,
     onOpenWhatsNew: () -> Unit,
 ) {
     val ez = EzTheme.colors
-    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -90,32 +90,22 @@ fun SettingsSheet(
                 }
             }
 
-            // Appearance
+            // Appearance (OLED stays hidden — hold theme icon)
             SettingSection("Appearance") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    ThemeMode.entries.forEach { mode ->
+                    listOf(ThemeMode.DARK, ThemeMode.LIGHT).forEach { mode ->
                         val active = settings.theme == mode
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    when {
-                                        active && mode == ThemeMode.OLED -> ez.accentBg
-                                        active -> ez.primary
-                                        else -> ez.surfaceSubtle
-                                    },
-                                )
+                                .background(if (active) ez.primary else ez.surfaceSubtle)
                                 .border(
                                     width = 1.dp,
-                                    color = when {
-                                        active && mode == ThemeMode.OLED -> ez.accentBorder
-                                        active -> ez.primary
-                                        else -> ez.border
-                                    },
+                                    color = if (active) ez.primary else ez.border,
                                     shape = RoundedCornerShape(10.dp),
                                 )
                                 .clickable { onSelectTheme(mode) }
@@ -126,21 +116,11 @@ fun SettingsSheet(
                                 text = mode.label,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = when {
-                                    active && mode == ThemeMode.OLED -> ez.accent
-                                    active -> ez.primaryInk
-                                    else -> ez.inkSecondary
-                                },
+                                color = if (active) ez.primaryInk else ez.inkSecondary,
                             )
                         }
                     }
                 }
-                Text(
-                    text = "Tip: press & hold the theme icon in the top bar for the OLED eclipse animation.",
-                    fontSize = 11.5.sp,
-                    color = ez.muted,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
             }
 
             // Saving & Library
@@ -216,21 +196,40 @@ fun SettingsSheet(
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(ez.successBg)
                                 .border(1.dp, ez.successBorder, RoundedCornerShape(10.dp))
-                                .clickable {
-                                    val url = updateInfo.apkDownloadUrl ?: updateInfo.releaseUrl
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                }
+                                .clickable(enabled = !updateDownloading, onClick = onInstallUpdate)
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp), tint = ez.success)
-                                Text("Get v${updateInfo.latestVersion}", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ez.success)
+                                if (updateDownloading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = ez.success,
+                                    )
+                                    Text(
+                                        "Downloading ${(updateDownloadProgress * 100).toInt()}%",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = ez.success,
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp), tint = ez.success)
+                                    Text("Update v${updateInfo.latestVersion}", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ez.success)
+                                }
                             }
                         }
                     }
+                }
+                if (updateDownloading) {
+                    LinearProgressIndicator(
+                        progress = { updateDownloadProgress.coerceIn(0.02f, 1f) },
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp).height(4.dp).clip(RoundedCornerShape(99.dp)),
+                        color = ez.success,
+                        trackColor = ez.surfaceHover,
+                    )
                 }
                 if (updateError != null) {
                     Text(updateError, fontSize = 12.sp, color = ez.danger, modifier = Modifier.padding(top = 6.dp))

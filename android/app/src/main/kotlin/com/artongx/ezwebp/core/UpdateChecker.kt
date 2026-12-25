@@ -5,7 +5,10 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
 data class ChangelogSection(
     val version: String,
@@ -143,6 +146,49 @@ object UpdateChecker {
                     updateAvailable = latest.isNotBlank() && compareSemver(latest, currentVersion) > 0,
                 )
             }
+        }
+    }
+
+    suspend fun downloadApk(
+        url: String,
+        destFile: File,
+        onProgress: (Float) -> Unit,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            destFile.parentFile?.mkdirs()
+            val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
+            val downloadClient = httpClient.newBuilder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .readTimeout(90, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "EzWEBP-Android")
+                .build()
+            downloadClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) error("Download failed (HTTP ${res.code})")
+                val body = res.body ?: error("Empty APK response")
+                val total = max(1L, body.contentLength())
+                val hasLength = body.contentLength() > 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        var copied = 0L
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            copied += read
+                            val frac = if (hasLength) (copied.toFloat() / total).coerceIn(0f, 1f) else 0.5f
+                            onProgress(frac)
+                        }
+                    }
+                }
+            }
+            if (destFile.exists()) destFile.delete()
+            check(tmpFile.renameTo(destFile)) { "Could not finalize update APK" }
+            destFile
         }
     }
 }

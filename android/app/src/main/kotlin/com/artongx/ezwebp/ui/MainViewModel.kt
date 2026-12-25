@@ -123,6 +123,9 @@ data class EzUiState(
     val updateChecking: Boolean = false,
     val updateInfo: UpdateInfo? = null,
     val updateError: String? = null,
+    val updateDownloading: Boolean = false,
+    val updateDownloadProgress: Float = 0f,
+    val updateBannerDismissed: Boolean = false,
     val eclipseEvent: OledEclipseEvent? = null,
     val toastMessage: String? = null,
     val toastId: Long = 0L,
@@ -133,6 +136,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val libraryRepo = LibraryRepository(LibraryRepository.defaultRoot(application))
     private val importsDir = File(application.cacheDir, "imports").also { it.mkdirs() }
     private val exportsDir = File(application.cacheDir, "exports").also { it.mkdirs() }
+    private val updatesDir = File(application.cacheDir, "updates").also { it.mkdirs() }
+    private var pendingUpdateApk: File? = null
 
     private val _state = MutableStateFlow(EzUiState(settings = settingsStore.settings.value))
     val state: StateFlow<EzUiState> = _state.asStateFlow()
@@ -277,7 +282,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(updateChecking = true, updateError = null) }
             val result = UpdateChecker.checkForUpdates(BuildConfig.GITHUB_REPO, BuildConfig.VERSION_NAME)
             result.onSuccess { info ->
-                _state.update { it.copy(updateChecking = false, updateInfo = info) }
+                _state.update {
+                    it.copy(
+                        updateChecking = false,
+                        updateInfo = info,
+                        updateBannerDismissed = if (info.updateAvailable) false else it.updateBannerDismissed,
+                    )
+                }
                 if (!silentIfCurrent) {
                     showToast(if (info.updateAvailable) "Update v${info.latestVersion} available" else "You're up to date")
                 }
@@ -287,6 +298,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("Couldn't check updates")
                 }
             }
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _state.update { it.copy(updateBannerDismissed = true) }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val info = _state.value.updateInfo ?: return
+        if (_state.value.updateDownloading) return
+        val app = getApplication<Application>()
+        val apkUrl = info.apkDownloadUrl
+        if (apkUrl.isNullOrBlank()) {
+            runCatching {
+                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(info.releaseUrl))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                app.startActivity(browserIntent)
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    updateDownloading = true,
+                    updateDownloadProgress = 0.02f,
+                    updateError = null,
+                )
+            }
+            val destApk = File(updatesDir, "EzWEBP-update.apk")
+            val result = UpdateChecker.downloadApk(apkUrl, destApk) { prog ->
+                _state.update { it.copy(updateDownloadProgress = prog) }
+            }
+            result.onSuccess { apk ->
+                _state.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateDownloadProgress = 1f,
+                    )
+                }
+                launchApkInstaller(apk)
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateDownloadProgress = 0f,
+                        updateError = err.message ?: "Update download failed",
+                    )
+                }
+                showToast("Update download failed")
+            }
+        }
+    }
+
+    fun retryPendingInstallIfPermitted() {
+        val apk = pendingUpdateApk ?: return
+        if (!apk.exists()) {
+            pendingUpdateApk = null
+            return
+        }
+        val app = getApplication<Application>()
+        if (app.packageManager.canRequestPackageInstalls()) {
+            launchApkInstaller(apk)
+        }
+    }
+
+    private fun launchApkInstaller(apk: File) {
+        val app = getApplication<Application>()
+        if (!app.packageManager.canRequestPackageInstalls()) {
+            pendingUpdateApk = apk
+            showToast("Enable install permission, then return to update")
+            runCatching {
+                val permIntent = Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${app.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                app.startActivity(permIntent)
+            }
+            return
+        }
+        pendingUpdateApk = null
+        runCatching {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                app,
+                "${app.packageName}.fileprovider",
+                apk,
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(installIntent)
+        }.onFailure { err ->
+            showToast(err.message ?: "Could not open installer")
         }
     }
 
@@ -465,6 +570,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         outputFolder = defaultFolder,
                         editingLibraryItem = editingItem,
                         saveExtrasExpanded = false,
+                        urlInput = "",
+                        fetchError = null,
                     )
                 }
             }.onFailure { err ->
@@ -487,6 +594,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 editingLibraryItem = null,
                 activeTab = if (editing != null) AppTab.LIBRARY else AppTab.EDITOR,
                 previewPane = PreviewPane.SOURCE,
+                urlInput = "",
                 fetchError = null,
             )
         }

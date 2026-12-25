@@ -32,12 +32,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -122,6 +126,11 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         viewModel.handleIncomingIntent(intent)
     }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.retryPendingInstallIfPermitted()
+    }
 }
 
 @Composable
@@ -200,6 +209,83 @@ fun EzWebpAppShell(
                         onQuickToggle = vm::quickToggleTheme,
                         onTriggerOled = vm::triggerOledEclipse,
                     )
+                }
+            }
+
+            // Compact in-app Update Available banner
+            val update = state.updateInfo
+            AnimatedVisibility(visible = update?.updateAvailable == true && !state.updateBannerDismissed) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(ez.successBg)
+                        .border(width = 1.dp, color = ez.successBorder)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = ez.success,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (state.updateDownloading) {
+                                "Downloading v${update?.latestVersion}… ${(state.updateDownloadProgress * 100).toInt()}%"
+                            } else {
+                                "Update v${update?.latestVersion} available"
+                            },
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ez.success,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (state.updateDownloading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = ez.success,
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ez.success)
+                                    .clickable(onClick = vm::downloadAndInstallUpdate)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    "Update now",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF0A0A0C),
+                                )
+                            }
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Dismiss update",
+                                tint = ez.muted,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clickable(onClick = vm::dismissUpdateBanner),
+                            )
+                        }
+                    }
+                    if (state.updateDownloading) {
+                        LinearProgressIndicator(
+                            progress = { state.updateDownloadProgress.coerceIn(0.02f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(99.dp)),
+                            color = ez.success,
+                            trackColor = ez.surfaceHover,
+                        )
+                    }
                 }
             }
 
@@ -360,10 +446,13 @@ fun EzWebpAppShell(
                 updateChecking = state.updateChecking,
                 updateInfo = state.updateInfo,
                 updateError = state.updateError,
+                updateDownloading = state.updateDownloading,
+                updateDownloadProgress = state.updateDownloadProgress,
                 onDismiss = vm::closeSettings,
                 onSelectTheme = vm::setThemeMode,
                 onUpdateSettings = vm::updateSettings,
                 onCheckUpdates = { vm.checkForUpdates(silentIfCurrent = false) },
+                onInstallUpdate = vm::downloadAndInstallUpdate,
                 onStartTour = vm::startTour,
                 onOpenWhatsNew = vm::openWhatsNew,
             )
