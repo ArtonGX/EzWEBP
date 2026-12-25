@@ -2354,3 +2354,134 @@ kbd {
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
+
+/* Visual Crop Editor */
+.crop-toggle-btn {
+  position: relative;
+}
+
+.crop-toggle-btn.has-crop::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 1.5px var(--surface);
+}
+
+.crop-toggle-btn.active.has-crop::after,
+.crop-toggle-btn[aria-pressed="true"].has-crop::after {
+  box-shadow: 0 0 0 1.5px var(--primary);
+}
+
+.crop-overlay {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: auto;
+  z-index: 6;
+  border-radius: 6px;
+  user-select: none;
+  touch-action: none;
+}
+
+.crop-box {
+  position: absolute;
+  border: 1.5px solid #22c55e;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.56);
+  cursor: move;
+  touch-action: none;
+}
+
+.crop-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.crop-grid::before {
+  content: "";
+  position: absolute;
+  left: 33.333%;
+  right: 33.333%;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.34);
+  border-right: 1px solid rgba(255, 255, 255, 0.34);
+}
+
+.crop-grid::after {
+  content: "";
+  position: absolute;
+  top: 33.333%;
+  bottom: 33.333%;
+  left: 0;
+  right: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.34);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.34);
+}
+
+.crop-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: #ffffff;
+  border: 1.5px solid #16a34a;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transform: translate(-50%, -50%);
+}
+
+.crop-handle-nw { left: 0%; top: 0%; cursor: nwse-resize; }
+.crop-handle-n  { left: 50%; top: 0%; cursor: ns-resize; }
+.crop-handle-ne { left: 100%; top: 0%; cursor: nesw-resize; }
+.crop-handle-e  { left: 100%; top: 50%; cursor: ew-resize; }
+.crop-handle-se { left: 100%; top: 100%; cursor: nwse-resize; }
+.crop-handle-s  { left: 50%; top: 100%; cursor: ns-resize; }
+.crop-handle-sw { left: 0%; top: 100%; cursor: nesw-resize; }
+.crop-handle-w  { left: 0%; top: 50%; cursor: ew-resize; }
+
+.crop-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.crop-ratio-pills {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.crop-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.crop-num-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.crop-num-field .input-xs {
+  width: 54px;
+  padding: 0 5px;
+  text-align: right;
+}
+
+.crop-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

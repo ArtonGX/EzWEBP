@@ -13,6 +13,7 @@ from app.converter import (
     ConvertOptions,
     compute_target_dimensions,
     convert_to_webp,
+    normalize_crop,
 )
 from app.media_info import probe_media, probe_sequence
 from app.paths import SessionWorkspace, get_ffmpeg_path
@@ -260,3 +261,95 @@ def test_gif_target_kb_and_custom_loop(tmp_path: Path, workspace: SessionWorkspa
     with Image.open(res.output_path) as im:
         assert im.format == "WEBP"
         assert im.info.get("loop") == 2
+
+
+def test_normalize_crop():
+    # No crop or full frame returns None
+    assert normalize_crop(360, 240, None, None, None, None) is None
+    assert normalize_crop(360, 240, 0, 0, 360, 240) is None
+    # Valid interior crop
+    assert normalize_crop(360, 240, 80, 40, 160, 160) == (80, 40, 160, 160)
+    # Out-of-bounds shifted inside source
+    assert normalize_crop(360, 240, 300, 200, 120, 100) == (240, 140, 120, 100)
+    # Oversized dimensions clamped to source
+    assert normalize_crop(360, 240, 50, 50, 500, 500) is None
+    # Minimum 16px enforced
+    assert normalize_crop(360, 240, 10, 20, 4, 8) == (10, 20, 16, 16)
+
+
+def test_video_crop_and_resize(tmp_path: Path, workspace: SessionWorkspace):
+    mp4_path = _make_test_mp4(tmp_path / "crop.mp4", duration=1.0, width=360, height=240, fps=10)
+    info = probe_media(mp4_path)
+    opts = ConvertOptions(
+        crop_x=80,
+        crop_y=40,
+        crop_w=160,
+        crop_h=160,
+        width=80,
+        keep_aspect=True,
+        quality=70,
+        effort=3,
+    )
+    res = convert_to_webp(info, opts, workspace)
+    assert res.width == 80
+    assert res.height == 80
+    assert res.frame_count > 1
+    with Image.open(res.output_path) as im:
+        assert im.format == "WEBP"
+        assert im.size == (80, 80)
+
+    # Also verify Pillow fallback path (drop_every=2)
+    opts_fb = ConvertOptions(
+        crop_x=80,
+        crop_y=40,
+        crop_w=160,
+        crop_h=160,
+        drop_every=2,
+        quality=70,
+        effort=3,
+    )
+    res_fb = convert_to_webp(info, opts_fb, workspace)
+    assert res_fb.encoder_used == "ffmpeg+pillow/webp"
+    assert res_fb.width == 160
+    assert res_fb.height == 160
+
+
+def test_gif_crop_and_sequence_crop(tmp_path: Path, workspace: SessionWorkspace):
+    # Animated GIF crop (180x120 -> 100x80)
+    gif_path = _make_test_gif(tmp_path / "crop_anim.gif")
+    gif_info = probe_media(gif_path)
+    gif_res = convert_to_webp(
+        gif_info,
+        ConvertOptions(crop_x=40, crop_y=20, crop_w=100, crop_h=80, quality=70, effort=3),
+        workspace,
+    )
+    assert gif_res.width == 100
+    assert gif_res.height == 80
+    assert gif_res.frame_count == 6
+
+    # Static image crop (300x200 -> 120x90)
+    png_path = tmp_path / "crop_still.png"
+    img = Image.new("RGBA", (300, 200), (20, 120, 220, 255))
+    img.save(png_path, format="PNG")
+    img.close()
+    png_info = probe_media(str(png_path))
+    png_res = convert_to_webp(
+        png_info,
+        ConvertOptions(crop_x=50, crop_y=30, crop_w=120, crop_h=90, quality=75),
+        workspace,
+    )
+    assert png_res.width == 120
+    assert png_res.height == 90
+    assert png_res.frame_count == 1
+
+    # Multi-image sequence crop (first frame 160x120 -> 80x60)
+    paths = _make_png_sequence(tmp_path / "crop_seq", count=3)
+    seq_info = probe_sequence(paths, default_delay_ms=100)
+    seq_res = convert_to_webp(
+        seq_info,
+        ConvertOptions(crop_x=20, crop_y=15, crop_w=80, crop_h=60, quality=75),
+        workspace,
+    )
+    assert seq_res.width == 80
+    assert seq_res.height == 60
+    assert seq_res.frame_count == 3

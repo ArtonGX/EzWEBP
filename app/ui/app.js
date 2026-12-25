@@ -34,6 +34,13 @@
     libSelected: new Set(),
     searchDebounce: null,
 
+    // Crop editor state
+    cropMode: false,
+    cropRatio: null,
+    crop: null, // { x, y, w, h } in source pixel coordinates
+    cropDrag: null,
+    cropOverlayRect: null,
+
     // Trim editor state
     trimMeta: null,
     trimStart: 0,
@@ -152,6 +159,7 @@
     $("navLibraryBtn").setAttribute("aria-selected", String(isLib));
 
     if (isLib) {
+      if (state.cropMode) setCropMode(false);
       $("landingView").classList.add("hidden");
       $("editorView").classList.add("hidden");
       $("headerUrlForm").classList.add("hidden");
@@ -183,16 +191,243 @@
     selectEl.value = exists ? current : "";
   }
 
-  function updateScaleMeta() {
+  function isFullCrop(crop, src) {
+    if (!crop || !src) return true;
+    return (
+      crop.x <= 0 &&
+      crop.y <= 0 &&
+      crop.w >= src.width &&
+      crop.h >= src.height
+    );
+  }
+
+  function getActiveCrop() {
     const src = state.app?.source;
-    if (!src) {
+    if (!src || !state.crop || isFullCrop(state.crop, src)) return null;
+    return state.crop;
+  }
+
+  function getEffectiveSourceDims() {
+    const src = state.app?.source;
+    if (!src) return null;
+    const crop = getActiveCrop();
+    if (crop) return { width: crop.w, height: crop.h };
+    return { width: src.width, height: src.height };
+  }
+
+  function normalizeCropRect(rect, src) {
+    const minW = Math.min(16, src.width);
+    const minH = Math.min(16, src.height);
+    let w = Math.max(minW, Math.min(src.width, Math.round(rect.w)));
+    let h = Math.max(minH, Math.min(src.height, Math.round(rect.h)));
+    let x = Math.max(0, Math.min(src.width - w, Math.round(rect.x)));
+    let y = Math.max(0, Math.min(src.height - h, Math.round(rect.y)));
+    return { x, y, w, h };
+  }
+
+  function updateCropIndicator() {
+    const btn = $("cropBtn");
+    const hasCrop = Boolean(getActiveCrop());
+    btn.classList.toggle("has-crop", hasCrop);
+    btn.classList.toggle("active", state.cropMode);
+    btn.setAttribute("aria-pressed", String(state.cropMode));
+    btn.title = hasCrop
+      ? `Crop frame (${state.crop.w}×${state.crop.h})`
+      : "Crop frame";
+  }
+
+  function updateEffectiveDimUI() {
+    const dims = getEffectiveSourceDims();
+    if (!dims) return;
+    $("widthInput").placeholder = String(dims.width);
+    $("heightInput").placeholder = String(dims.height);
+    updateScaleMeta();
+    const src = state.app?.source;
+    if (src) {
+      $("sourceStats").textContent = formatSourceStats(src);
+    }
+  }
+
+  function formatSourceStats(info) {
+    if (!info) return "—";
+    const crop = getActiveCrop();
+    const dimLabel = crop
+      ? `${info.width}×${info.height} → ${crop.w}×${crop.h}`
+      : `${info.width}×${info.height}`;
+    const parts = [dimLabel];
+    if (info.fps) parts.push(`${Number(info.fps).toFixed(info.fps % 1 === 0 ? 0 : 1)} fps`);
+    if (info.duration) parts.push(`${Number(info.duration).toFixed(1)}s`);
+    parts.push(formatBytes(info.file_size));
+    return parts.join(" · ");
+  }
+
+  function syncCropInputs() {
+    const src = state.app?.source;
+    if (!src) return;
+    const c = state.crop || { x: 0, y: 0, w: src.width, h: src.height };
+    $("cropXInput").value = String(c.x);
+    $("cropYInput").value = String(c.y);
+    $("cropWInput").value = String(c.w);
+    $("cropHInput").value = String(c.h);
+    $("cropXInput").max = String(Math.max(0, src.width - Math.min(16, src.width)));
+    $("cropYInput").max = String(Math.max(0, src.height - Math.min(16, src.height)));
+    $("cropWInput").max = String(src.width);
+    $("cropHInput").max = String(src.height);
+  }
+
+  function renderCropBox() {
+    const src = state.app?.source;
+    const rect = state.cropOverlayRect;
+    if (!src || !rect || !state.cropMode) return;
+    const c = state.crop || { x: 0, y: 0, w: src.width, h: src.height };
+    const box = $("cropBox");
+    box.style.left = `${(c.x / src.width) * 100}%`;
+    box.style.top = `${(c.y / src.height) * 100}%`;
+    box.style.width = `${(c.w / src.width) * 100}%`;
+    box.style.height = `${(c.h / src.height) * 100}%`;
+    syncCropInputs();
+  }
+
+  function syncCropOverlayBounds() {
+    const overlay = $("cropOverlay");
+    const src = state.app?.source;
+    if (!state.cropMode || !src || state.viewMode !== "source" || state.activeNav !== "converter") {
+      overlay.classList.add("hidden");
+      return;
+    }
+
+    const canvas = $("previewCanvas");
+    const media = src.kind === "video" ? $("previewVideo") : $("previewImage");
+    if (!media || media.classList.contains("hidden")) {
+      overlay.classList.add("hidden");
+      return;
+    }
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const mediaRect = media.getBoundingClientRect();
+    if (mediaRect.width < 4 || mediaRect.height < 4) {
+      overlay.classList.add("hidden");
+      return;
+    }
+
+    const natW = src.kind === "video" ? (media.videoWidth || src.width) : (media.naturalWidth || src.width);
+    const natH = src.kind === "video" ? (media.videoHeight || src.height) : (media.naturalHeight || src.height);
+    if (!natW || !natH) {
+      overlay.classList.add("hidden");
+      return;
+    }
+
+    // Compute exact rendered content rectangle inside object-fit: contain box
+    const mediaAspect = natW / natH;
+    const boxAspect = mediaRect.width / mediaRect.height;
+    let drawW = mediaRect.width;
+    let drawH = mediaRect.height;
+    let offX = 0;
+    let offY = 0;
+    if (boxAspect > mediaAspect) {
+      drawW = mediaRect.height * mediaAspect;
+      offX = (mediaRect.width - drawW) / 2;
+    } else {
+      drawH = mediaRect.width / mediaAspect;
+      offY = (mediaRect.height - drawH) / 2;
+    }
+
+    const left = mediaRect.left - canvasRect.left + offX;
+    const top = mediaRect.top - canvasRect.top + offY;
+    overlay.style.left = `${left}px`;
+    overlay.style.top = `${top}px`;
+    overlay.style.width = `${drawW}px`;
+    overlay.style.height = `${drawH}px`;
+    overlay.classList.remove("hidden");
+    state.cropOverlayRect = { left, top, width: drawW, height: drawH };
+    renderCropBox();
+  }
+
+  function setCropMode(enabled) {
+    const src = state.app?.source;
+    const next = Boolean(enabled && src);
+    if (next && state.viewMode !== "source") {
+      state.viewMode = "source";
+      renderApp(state.app);
+    }
+    state.cropMode = next;
+    if (next && src && !state.crop) {
+      state.crop = { x: 0, y: 0, w: src.width, h: src.height };
+    }
+    $("cropBar").classList.toggle("hidden", !next);
+    updateCropIndicator();
+    if (next) {
+      requestAnimationFrame(() => syncCropOverlayBounds());
+    } else {
+      $("cropOverlay").classList.add("hidden");
+      if (getActiveCrop() === null) state.crop = null;
+    }
+  }
+
+  function applyCropAspectRatio(ratioStr) {
+    const src = state.app?.source;
+    if (!src) return;
+    if (!ratioStr) {
+      state.cropRatio = null;
+      setActivePill($("cropRatioPills"), (b) => b.dataset.ratio === "");
+      return;
+    }
+    const [rw, rh] = ratioStr.split(":").map(Number);
+    if (!rw || !rh) return;
+    const ratio = rw / rh;
+    state.cropRatio = ratio;
+    setActivePill($("cropRatioPills"), (b) => b.dataset.ratio === ratioStr);
+
+    const cur = state.crop || { x: 0, y: 0, w: src.width, h: src.height };
+    const cx = cur.x + cur.w / 2;
+    const cy = cur.y + cur.h / 2;
+
+    let w = cur.w;
+    let h = w / ratio;
+    if (h > src.height) {
+      h = src.height;
+      w = h * ratio;
+    }
+    if (w > src.width) {
+      w = src.width;
+      h = w / ratio;
+    }
+    state.crop = normalizeCropRect({ x: cx - w / 2, y: cy - h / 2, w, h }, src);
+    renderCropBox();
+    updateCropIndicator();
+    updateEffectiveDimUI();
+    markDirty(false);
+  }
+
+  function resetCrop(clearMode = false) {
+    const src = state.app?.source;
+    state.cropRatio = null;
+    setActivePill($("cropRatioPills"), (b) => b.dataset.ratio === "");
+    state.crop = (src && state.cropMode && !clearMode)
+      ? { x: 0, y: 0, w: src.width, h: src.height }
+      : null;
+    if (clearMode) {
+      state.cropMode = false;
+      $("cropBar").classList.add("hidden");
+      $("cropOverlay").classList.add("hidden");
+    } else if (state.cropMode) {
+      renderCropBox();
+    }
+    updateCropIndicator();
+    updateEffectiveDimUI();
+    markDirty(false);
+  }
+
+  function updateScaleMeta() {
+    const dims = getEffectiveSourceDims();
+    if (!dims) {
       $("scaleMeta").textContent = "100%";
       $("scaleRange").value = "100";
       return;
     }
-    const w = parseInt($("widthInput").value, 10) || src.width;
-    const h = parseInt($("heightInput").value, 10) || src.height;
-    const pct = Math.round(((w / src.width) + (h / src.height)) * 50);
+    const w = parseInt($("widthInput").value, 10) || dims.width;
+    const h = parseInt($("heightInput").value, 10) || dims.height;
+    const pct = Math.round(((w / dims.width) + (h / dims.height)) * 50);
     $("scaleMeta").textContent = `${pct}%`;
     $("scaleRange").value = String(Math.max(10, Math.min(100, pct)));
   }
@@ -232,10 +467,11 @@
     const p = PRESETS[name];
     if (!p) return;
     const src = state.app?.source;
-    if (p.maxWidth && src && src.width > p.maxWidth) {
+    const dims = getEffectiveSourceDims();
+    if (p.maxWidth && dims && dims.width > p.maxWidth) {
       $("widthInput").value = String(p.maxWidth);
       if (state.keepAspect) {
-        $("heightInput").value = String(Math.max(16, Math.round((p.maxWidth * src.height) / src.width)));
+        $("heightInput").value = String(Math.max(16, Math.round((p.maxWidth * dims.height) / dims.width)));
       }
       setActivePill($("widthPills"), (b) => b.dataset.width === String(p.maxWidth));
     } else if (p.maxWidth === null) {
@@ -282,6 +518,16 @@
   }
 
   function initDefaultsForSource(src) {
+    state.cropMode = false;
+    state.cropRatio = null;
+    state.crop = null;
+    state.cropDrag = null;
+    state.cropOverlayRect = null;
+    $("cropBar").classList.add("hidden");
+    $("cropOverlay").classList.add("hidden");
+    setActivePill($("cropRatioPills"), (b) => b.dataset.ratio === "");
+    updateCropIndicator();
+
     $("widthInput").value = "";
     $("heightInput").value = "";
     $("widthInput").placeholder = String(src.width);
@@ -448,6 +694,7 @@
     }
 
     if (state.viewMode === "output" && out) {
+      $("cropOverlay").classList.add("hidden");
       video.pause();
       video.classList.add("hidden");
       placeholder.classList.add("hidden");
@@ -478,6 +725,9 @@
       placeholder.classList.add("hidden");
       img.src = state.app.source_url;
       img.classList.remove("hidden");
+    }
+    if (state.cropMode) {
+      requestAnimationFrame(() => syncCropOverlayBounds());
     }
   }
 
@@ -534,6 +784,12 @@
       state.viewMode = "source";
       state.hasConverted = false;
       state.settingsDirty = false;
+      state.cropMode = false;
+      state.cropRatio = null;
+      state.crop = null;
+      $("cropBar").classList.add("hidden");
+      $("cropOverlay").classList.add("hidden");
+      updateCropIndicator();
       const v = $("previewVideo");
       v.pause();
       v.removeAttribute("data-src");
@@ -551,8 +807,12 @@
       $("saveFolderSelect").value = appData.settings?.default_library_folder || "";
       initDefaultsForSource(src);
     } else if (src.kind === "sequence") {
-      $("widthInput").placeholder = String(src.width);
-      $("heightInput").placeholder = String(src.height);
+      if (state.crop) {
+        state.crop = normalizeCropRect(state.crop, src);
+      }
+      const dims = getEffectiveSourceDims() || src;
+      $("widthInput").placeholder = String(dims.width);
+      $("heightInput").placeholder = String(dims.height);
     }
 
     const clipPills = $("clipPills");
@@ -595,7 +855,8 @@
     $("tabOutput").classList.toggle("active", state.viewMode === "output");
     $("tabOutput").setAttribute("aria-selected", String(state.viewMode === "output"));
 
-    $("sourceStats").textContent = formatStats(src);
+    $("sourceStats").textContent = formatSourceStats(src);
+    updateCropIndicator();
     $("compareArrow").classList.toggle("hidden", !out);
     $("outputCompareItem").classList.toggle("hidden", !out);
     $("savingsPill").classList.toggle("hidden", !out);
@@ -782,6 +1043,14 @@
       reverse: $("reverseToggle").checked,
       frame_delay_ms: parseInt($("frameDelayInput").value, 10) || 100,
     };
+
+    const crop = getActiveCrop();
+    if (crop) {
+      opts.crop_x = crop.x;
+      opts.crop_y = crop.y;
+      opts.crop_w = crop.w;
+      opts.crop_h = crop.h;
+    }
 
     if (src?.kind === "video" && !$("trimBar").classList.contains("hidden")) {
       const st = parseFloat($("trimStartInput").value);
@@ -2067,9 +2336,183 @@
     });
     $("tabOutput").addEventListener("click", () => {
       if (!state.app?.output) return;
+      if (state.cropMode) setCropMode(false);
       state.viewMode = "output";
       renderApp(state.app);
     });
+
+    // Visual Crop controls
+    $("cropBtn").addEventListener("click", () => setCropMode(!state.cropMode));
+    $("cropDoneBtn").addEventListener("click", () => setCropMode(false));
+    $("cropResetBtn").addEventListener("click", () => resetCrop(false));
+    $("cropRatioPills").addEventListener("click", (e) => {
+      const pill = e.target.closest(".pill");
+      if (!pill) return;
+      applyCropAspectRatio(pill.dataset.ratio || "");
+    });
+
+    const syncCropFromInputs = () => {
+      const src = state.app?.source;
+      if (!src) return;
+      const next = normalizeCropRect({
+        x: parseInt($("cropXInput").value, 10) || 0,
+        y: parseInt($("cropYInput").value, 10) || 0,
+        w: parseInt($("cropWInput").value, 10) || src.width,
+        h: parseInt($("cropHInput").value, 10) || src.height,
+      }, src);
+      state.crop = next;
+      if (state.cropRatio && Math.abs((next.w / next.h) - state.cropRatio) > 0.03) {
+        state.cropRatio = null;
+        setActivePill($("cropRatioPills"), (b) => b.dataset.ratio === "");
+      }
+      renderCropBox();
+      updateCropIndicator();
+      updateEffectiveDimUI();
+      markDirty(false);
+    };
+    ["cropXInput", "cropYInput", "cropWInput", "cropHInput"].forEach((id) => {
+      $(id).addEventListener("change", syncCropFromInputs);
+    });
+
+    const cropBoxEl = $("cropBox");
+    cropBoxEl.addEventListener("pointerdown", (e) => {
+      const src = state.app?.source;
+      const rect = state.cropOverlayRect;
+      if (!src || !rect || !state.cropMode) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const handle = e.target.closest("[data-handle]")?.dataset.handle || "move";
+      const cur = state.crop || { x: 0, y: 0, w: src.width, h: src.height };
+      state.cropDrag = {
+        handle,
+        startX: e.clientX,
+        startY: e.clientY,
+        orig: { ...cur },
+      };
+      cropBoxEl.setPointerCapture(e.pointerId);
+    });
+
+    cropBoxEl.addEventListener("pointermove", (e) => {
+      const drag = state.cropDrag;
+      const src = state.app?.source;
+      const rect = state.cropOverlayRect;
+      if (!drag || !src || !rect) return;
+      e.preventDefault();
+      const dx = ((e.clientX - drag.startX) / rect.width) * src.width;
+      const dy = ((e.clientY - drag.startY) / rect.height) * src.height;
+      const o = drag.orig;
+      const minW = Math.min(16, src.width);
+      const minH = Math.min(16, src.height);
+      const h = drag.handle;
+
+      if (h === "move") {
+        state.crop = normalizeCropRect({ x: o.x + dx, y: o.y + dy, w: o.w, h: o.h }, src);
+      } else {
+        let left = o.x;
+        let top = o.y;
+        let right = o.x + o.w;
+        let bottom = o.y + o.h;
+
+        if (h.includes("w")) left = Math.max(0, Math.min(right - minW, o.x + dx));
+        if (h.includes("e")) right = Math.min(src.width, Math.max(left + minW, o.x + o.w + dx));
+        if (h.includes("n")) top = Math.max(0, Math.min(bottom - minH, o.y + dy));
+        if (h.includes("s")) bottom = Math.min(src.height, Math.max(top + minH, o.y + o.h + dy));
+
+        let nw = right - left;
+        let nh = bottom - top;
+        const ratio = state.cropRatio;
+
+        if (ratio) {
+          if (h === "n" || h === "s") {
+            const cx = (left + right) / 2;
+            nw = nh * ratio;
+            if (nw > src.width) {
+              nw = src.width;
+              nh = nw / ratio;
+            }
+            if (nw < minW) {
+              nw = minW;
+              nh = nw / ratio;
+            }
+            left = Math.max(0, Math.min(src.width - nw, cx - nw / 2));
+            right = left + nw;
+            if (h === "n") top = bottom - nh;
+            else bottom = top + nh;
+          } else if (h === "e" || h === "w") {
+            const cy = (top + bottom) / 2;
+            nh = nw / ratio;
+            if (nh > src.height) {
+              nh = src.height;
+              nw = nh * ratio;
+            }
+            if (nh < minH) {
+              nh = minH;
+              nw = nh * ratio;
+            }
+            top = Math.max(0, Math.min(src.height - nh, cy - nh / 2));
+            bottom = top + nh;
+            if (h === "w") left = right - nw;
+            else right = left + nw;
+          } else {
+            // Corner handles: derive height from width, clamp to anchor side
+            nh = nw / ratio;
+            const maxH = h.includes("n") ? bottom : (src.height - top);
+            if (nh > maxH) {
+              nh = maxH;
+              nw = nh * ratio;
+            }
+            const maxW = h.includes("w") ? right : (src.width - left);
+            if (nw > maxW) {
+              nw = maxW;
+              nh = nw / ratio;
+            }
+            if (nw < minW) {
+              nw = minW;
+              nh = nw / ratio;
+            }
+            if (nh < minH) {
+              nh = minH;
+              nw = nh * ratio;
+            }
+            if (h.includes("w")) left = right - nw;
+            else right = left + nw;
+            if (h.includes("n")) top = bottom - nh;
+            else bottom = top + nh;
+          }
+        }
+
+        state.crop = normalizeCropRect({ x: left, y: top, w: right - left, h: bottom - top }, src);
+      }
+
+      renderCropBox();
+      updateCropIndicator();
+      updateEffectiveDimUI();
+      markDirty(false);
+    });
+
+    const endCropDrag = (e) => {
+      if (!state.cropDrag) return;
+      state.cropDrag = null;
+      try { cropBoxEl.releasePointerCapture(e.pointerId); } catch (_) {}
+    };
+    cropBoxEl.addEventListener("pointerup", endCropDrag);
+    cropBoxEl.addEventListener("pointercancel", endCropDrag);
+
+    window.addEventListener("resize", () => {
+      if (state.cropMode) syncCropOverlayBounds();
+    });
+    $("previewVideo").addEventListener("loadedmetadata", () => {
+      if (state.cropMode) syncCropOverlayBounds();
+    });
+    $("previewImage").addEventListener("load", () => {
+      if (state.cropMode) syncCropOverlayBounds();
+    });
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => {
+        if (state.cropMode) syncCropOverlayBounds();
+      });
+      ro.observe($("previewCanvas"));
+    }
 
     $("checkerBtn").addEventListener("click", (e) => {
       const btn = e.currentTarget;
@@ -2093,15 +2536,15 @@
     // Resize controls
     $("scaleRange").addEventListener("input", (e) => {
       const pct = parseInt(e.target.value, 10) || 100;
-      const src = state.app?.source;
+      const dims = getEffectiveSourceDims();
       if (pct >= 100) {
         $("widthInput").value = "";
         $("heightInput").value = "";
         setActivePill($("widthPills"), (b) => b.dataset.width === "");
         $("scaleMeta").textContent = "100%";
-      } else if (src) {
-        const w = Math.max(16, Math.round((src.width * pct) / 100));
-        const h = Math.max(16, Math.round((src.height * pct) / 100));
+      } else if (dims) {
+        const w = Math.max(16, Math.round((dims.width * pct) / 100));
+        const h = Math.max(16, Math.round((dims.height * pct) / 100));
         $("widthInput").value = String(w);
         $("heightInput").value = String(h);
         setActivePill($("widthPills"), (b) => b.dataset.width === String(w));
@@ -2117,9 +2560,9 @@
       $("widthInput").value = w;
       if (!w) {
         $("heightInput").value = "";
-      } else if (state.keepAspect && state.app?.source) {
-        const src = state.app.source;
-        $("heightInput").value = String(Math.max(16, Math.round((parseInt(w, 10) * src.height) / src.width)));
+      } else if (state.keepAspect && getEffectiveSourceDims()) {
+        const dims = getEffectiveSourceDims();
+        $("heightInput").value = String(Math.max(16, Math.round((parseInt(w, 10) * dims.height) / dims.width)));
       }
       setActivePill($("widthPills"), (b) => b === pill);
       updateScaleMeta();
@@ -2129,9 +2572,9 @@
     $("widthInput").addEventListener("input", () => {
       const val = parseInt($("widthInput").value, 10);
       setActivePill($("widthPills"), (b) => b.dataset.width === ($("widthInput").value.trim() || ""));
-      if (state.keepAspect && val > 0 && state.app?.source) {
-        const src = state.app.source;
-        $("heightInput").value = String(Math.max(16, Math.round((val * src.height) / src.width)));
+      if (state.keepAspect && val > 0 && getEffectiveSourceDims()) {
+        const dims = getEffectiveSourceDims();
+        $("heightInput").value = String(Math.max(16, Math.round((val * dims.height) / dims.width)));
       } else if (!$("widthInput").value.trim() && state.keepAspect) {
         $("heightInput").value = "";
       }
@@ -2141,9 +2584,9 @@
 
     $("heightInput").addEventListener("input", () => {
       const val = parseInt($("heightInput").value, 10);
-      if (state.keepAspect && val > 0 && state.app?.source) {
-        const src = state.app.source;
-        const w = Math.max(16, Math.round((val * src.width) / src.height));
+      if (state.keepAspect && val > 0 && getEffectiveSourceDims()) {
+        const dims = getEffectiveSourceDims();
+        const w = Math.max(16, Math.round((val * dims.width) / dims.height));
         $("widthInput").value = String(w);
         setActivePill($("widthPills"), (b) => b.dataset.width === String(w));
       } else if (!$("heightInput").value.trim() && state.keepAspect) {
@@ -2667,6 +3110,10 @@
         }
         if (!$("newFolderForm").classList.contains("hidden")) {
           $("newFolderForm").classList.add("hidden");
+          return;
+        }
+        if (state.cropMode) {
+          setCropMode(false);
           return;
         }
         if (state.libSelectMode) {
