@@ -135,6 +135,12 @@
           <div class="clip-pills hidden" id="clipPills"></div>
 
           <div class="stage-toolbar-right">
+            <button type="button" class="icon-btn btn-bordered crop-toggle-btn" id="cropBtn" aria-pressed="false" title="Crop frame">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 2v14a2 2 0 0 0 2 2h14"/>
+                <path d="M18 22V8a2 2 0 0 0-2-2H2"/>
+              </svg>
+            </button>
             <button type="button" class="icon-btn btn-bordered" id="checkerBtn" aria-pressed="false" title="Toggle transparency grid">
               <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
                 <rect x="1" y="1" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
@@ -157,7 +163,41 @@
         <div class="preview-canvas" id="previewCanvas">
           <video id="previewVideo" controls muted loop playsinline class="preview-media hidden"></video>
           <img id="previewImage" alt="Media preview" class="preview-media hidden">
+          <div class="crop-overlay hidden" id="cropOverlay">
+            <div class="crop-box" id="cropBox">
+              <div class="crop-grid" aria-hidden="true"></div>
+              <span class="crop-handle crop-handle-nw" data-handle="nw"></span>
+              <span class="crop-handle crop-handle-n" data-handle="n"></span>
+              <span class="crop-handle crop-handle-ne" data-handle="ne"></span>
+              <span class="crop-handle crop-handle-e" data-handle="e"></span>
+              <span class="crop-handle crop-handle-se" data-handle="se"></span>
+              <span class="crop-handle crop-handle-s" data-handle="s"></span>
+              <span class="crop-handle crop-handle-sw" data-handle="sw"></span>
+              <span class="crop-handle crop-handle-w" data-handle="w"></span>
+            </div>
+          </div>
           <div class="preview-placeholder hidden" id="previewPlaceholder"></div>
+        </div>
+
+        <!-- Visual Crop Bar -->
+        <div class="crop-bar hidden" id="cropBar">
+          <div class="pill-row crop-ratio-pills" id="cropRatioPills">
+            <button type="button" class="pill active" data-ratio="">Free</button>
+            <button type="button" class="pill" data-ratio="1:1">1:1</button>
+            <button type="button" class="pill" data-ratio="16:9">16:9</button>
+            <button type="button" class="pill" data-ratio="4:3">4:3</button>
+            <button type="button" class="pill" data-ratio="9:16">9:16</button>
+          </div>
+          <div class="crop-inputs">
+            <label class="crop-num-field"><span>X</span><input type="number" id="cropXInput" class="input input-xs" min="0" step="1" value="0" aria-label="Crop X"></label>
+            <label class="crop-num-field"><span>Y</span><input type="number" id="cropYInput" class="input input-xs" min="0" step="1" value="0" aria-label="Crop Y"></label>
+            <label class="crop-num-field"><span>W</span><input type="number" id="cropWInput" class="input input-xs" min="16" step="1" value="0" aria-label="Crop Width"></label>
+            <label class="crop-num-field"><span>H</span><input type="number" id="cropHInput" class="input input-xs" min="16" step="1" value="0" aria-label="Crop Height"></label>
+          </div>
+          <div class="crop-bar-actions">
+            <button type="button" class="btn btn-ghost btn-xs" id="cropResetBtn" title="Reset crop">Reset</button>
+            <button type="button" class="btn btn-primary btn-xs" id="cropDoneBtn">Done</button>
+          </div>
         </div>
 
         <!-- Video Trim Bar -->

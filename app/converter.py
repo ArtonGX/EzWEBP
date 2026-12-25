@@ -34,6 +34,12 @@ class ConvertOptions:
     keep_aspect: bool = True
     fit_mode: str = "contain"  # "contain" | "stretch" | "cover"
 
+    # Cropping (in source pixel coordinates)
+    crop_x: Optional[int] = None
+    crop_y: Optional[int] = None
+    crop_w: Optional[int] = None
+    crop_h: Optional[int] = None
+
     # Optimization
     quality: int = 75
     effort: int = 4  # 0..6 (UI: Fast=2, Balanced=4, Max=6)
@@ -97,6 +103,10 @@ class ConvertOptions:
             height=_opt_int(data.get("height"), MIN_DIM, MAX_DIM),
             keep_aspect=bool(data.get("keep_aspect", True)),
             fit_mode=fit_mode,
+            crop_x=_opt_int(data.get("crop_x"), 0, MAX_DIM),
+            crop_y=_opt_int(data.get("crop_y"), 0, MAX_DIM),
+            crop_w=_opt_int(data.get("crop_w"), MIN_DIM, MAX_DIM),
+            crop_h=_opt_int(data.get("crop_h"), MIN_DIM, MAX_DIM),
             quality=_opt_int(data.get("quality", 75), 1, 100) or 75,
             effort=_opt_int(data.get("effort", 4), 0, 6) if data.get("effort") is not None else 4,
             lossless=bool(data.get("lossless", False)),
@@ -137,6 +147,38 @@ class ConvertResult:
 
 def _clamp_dim(val: int) -> int:
     return max(MIN_DIM, min(MAX_DIM, int(val)))
+
+
+def normalize_crop(
+    src_w: int,
+    src_h: int,
+    crop_x: Optional[int],
+    crop_y: Optional[int],
+    crop_w: Optional[int],
+    crop_h: Optional[int],
+) -> Optional[tuple[int, int, int, int]]:
+    """Return clamped (x, y, w, h) crop rectangle, or None for full frame / no crop."""
+    if src_w <= 0 or src_h <= 0:
+        return None
+    if crop_w is None or crop_h is None:
+        return None
+
+    min_w = min(MIN_DIM, src_w)
+    min_h = min(MIN_DIM, src_h)
+
+    x = max(0, min(src_w - 1, int(crop_x or 0)))
+    y = max(0, min(src_h - 1, int(crop_y or 0)))
+    w = max(min_w, min(src_w, int(crop_w)))
+    h = max(min_h, min(src_h, int(crop_h)))
+
+    if x + w > src_w:
+        x = max(0, src_w - w)
+    if y + h > src_h:
+        y = max(0, src_h - h)
+
+    if x == 0 and y == 0 and w == src_w and h == src_h:
+        return None
+    return (x, y, w, h)
 
 
 def compute_target_dimensions(
@@ -316,6 +358,12 @@ def _encode_video_ffmpeg(
     if trim_dur is not None:
         cmd.extend(["-t", f"{trim_dur:.3f}"])
 
+    crop_box = normalize_crop(
+        source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
+    )
+    in_w = crop_box[2] if crop_box else source.width
+    in_h = crop_box[3] if crop_box else source.height
+
     filters: list[str] = []
     if abs(opts.speed - 1.0) > 0.01:
         filters.append(f"setpts=(PTS-STARTPTS)/{opts.speed:.4f}")
@@ -323,7 +371,10 @@ def _encode_video_ffmpeg(
         filters.append("setpts=PTS-STARTPTS")
     if opts.fps:
         filters.append(f"fps={opts.fps:.3f}")
-    if target_w != source.width or target_h != source.height:
+    if crop_box:
+        cx, cy, cw, ch = crop_box
+        filters.append(f"crop={cw}:{ch}:{cx}:{cy}")
+    if target_w != in_w or target_h != in_h:
         filters.append(f"scale={target_w}:{target_h}:flags=lanczos")
     if opts.reverse:
         filters.append("reverse")
@@ -375,13 +426,22 @@ def _extract_video_frames(
     if trim_dur is not None:
         cmd.extend(["-t", f"{trim_dur:.3f}"])
 
+    crop_box = normalize_crop(
+        source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
+    )
+    in_w = crop_box[2] if crop_box else source.width
+    in_h = crop_box[3] if crop_box else source.height
+
     filters: list[str] = []
     if abs(opts.speed - 1.0) > 0.01:
         filters.append(f"setpts=(PTS-STARTPTS)/{opts.speed:.4f}")
     elif start is not None:
         filters.append("setpts=PTS-STARTPTS")
     filters.append(f"fps={effective_fps:.3f}")
-    if target_w != source.width or target_h != source.height:
+    if crop_box:
+        cx, cy, cw, ch = crop_box
+        filters.append(f"crop={cw}:{ch}:{cx}:{cy}")
+    if target_w != in_w or target_h != in_h:
         filters.append(f"scale={target_w}:{target_h}:flags=lanczos")
     if opts.reverse:
         filters.append("reverse")
@@ -445,10 +505,19 @@ def _load_animated_pillow_frames(
     frames: list[Image.Image] = []
     durations: list[int] = []
 
+    crop_box = normalize_crop(
+        source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
+    )
+
     with Image.open(source.path) as im:
         n_frames = int(getattr(im, "n_frames", 1) or 1)
         if n_frames <= 1:
             rgba = im.convert("RGBA")
+            if crop_box:
+                cx, cy, cw, ch = crop_box
+                cropped = rgba.crop((cx, cy, cx + cw, cy + ch))
+                rgba.close()
+                rgba = cropped
             resized = _fit_frame(rgba, target_w, target_h, opts.fit_mode if not opts.keep_aspect else "stretch")
             return [resized], [100]
 
@@ -503,10 +572,15 @@ def _load_animated_pillow_frames(
         frames.reverse()
         durations.reverse()
 
-    # Resize
+    # Crop & Resize
     fit_mode = opts.fit_mode if not opts.keep_aspect else "stretch"
     resized_frames: list[Image.Image] = []
     for f in frames:
+        if crop_box:
+            cx, cy, cw, ch = crop_box
+            cropped = f.crop((cx, cy, cx + cw, cy + ch))
+            f.close()
+            f = cropped
         if f.size != (target_w, target_h):
             r = _fit_frame(f, target_w, target_h, fit_mode)
             f.close()
@@ -534,11 +608,26 @@ def _load_sequence_frames(
     else:
         ordered = list(src_frames)
 
+    crop_box = normalize_crop(
+        source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
+    )
     frames: list[Image.Image] = []
     durations: list[int] = []
     for idx, meta in enumerate(ordered):
         with Image.open(meta["path"]) as im:
-            resized = _fit_frame(im.convert("RGBA"), target_w, target_h, opts.fit_mode)
+            frame = im.convert("RGBA")
+            if crop_box:
+                if frame.size != (source.width, source.height):
+                    aligned = _fit_frame(frame, source.width, source.height, opts.fit_mode)
+                    frame.close()
+                    frame = aligned
+                cx, cy, cw, ch = crop_box
+                cropped = frame.crop((cx, cy, cx + cw, cy + ch))
+                frame.close()
+                frame = cropped
+            resized = _fit_frame(frame, target_w, target_h, opts.fit_mode)
+            if resized is not frame:
+                frame.close()
             frames.append(resized)
         if opts.frame_delays and idx < len(opts.frame_delays):
             dur = opts.frame_delays[idx]
@@ -645,8 +734,13 @@ def convert_to_webp(
     progress_cb: Optional[ProgressCallback] = None,
 ) -> ConvertResult:
     """Convert `source` to an optimized WebP inside `workspace`."""
+    crop_box = normalize_crop(
+        source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
+    )
+    eff_w = crop_box[2] if crop_box else source.width
+    eff_h = crop_box[3] if crop_box else source.height
     base_w, base_h = compute_target_dimensions(
-        source.width, source.height, opts.width, opts.height, opts.keep_aspect
+        eff_w, eff_h, opts.width, opts.height, opts.keep_aspect
     )
     warnings: list[str] = []
 
