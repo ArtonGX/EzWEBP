@@ -730,3 +730,21 @@ def test_favorites_endpoint_oled_theme_and_auto_copy_setting(server: LocalMediaS
     assert t_off.status_code == 200
     assert t_off.json()["favorite"] is False
     assert requests.get(f"{base}/api/library", params={"folder": "__favorites__"}, timeout=5).json()["items"] == []
+
+
+def test_cancel_job_endpoint(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+    job_id = server.state.create_job("convert")
+    ev = server.state.get_cancel_event(job_id)
+    assert ev is not None and not ev.is_set()
+
+    resp = requests.post(f"{base}/api/jobs/{job_id}/cancel", timeout=5)
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "cancelled": True}
+    assert ev.is_set()
+    assert server.state.get_job(job_id)["status"] == "cancelled"
+
+    # Cancelling an already-cancelled job returns cancelled=False
+    resp2 = requests.post(f"{base}/api/jobs/{job_id}/cancel", timeout=5)
+    assert resp2.status_code == 200
+    assert resp2.json() == {"ok": True, "cancelled": False}

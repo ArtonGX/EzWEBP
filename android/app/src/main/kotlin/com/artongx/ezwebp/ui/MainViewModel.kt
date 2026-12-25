@@ -34,7 +34,9 @@ import com.artongx.ezwebp.data.LibrarySnapshot
 import com.artongx.ezwebp.data.SettingsStore
 import com.artongx.ezwebp.data.ThemeMode
 import com.artongx.ezwebp.ui.components.OledEclipseEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -140,6 +142,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val exportsDir = File(application.cacheDir, "exports").also { it.mkdirs() }
     private val updatesDir = File(application.cacheDir, "updates").also { it.mkdirs() }
     private var pendingUpdateApk: File? = null
+    private var convertJob: Job? = null
+    private var fetchJob: Job? = null
+    private var activeConvertOutFile: File? = null
 
     private val _state = MutableStateFlow(EzUiState(settings = settingsStore.settings.value))
     val state: StateFlow<EzUiState> = _state.asStateFlow()
@@ -453,7 +458,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(fetchError = "Paste a video, GIF, or image URL") }
             return
         }
-        viewModelScope.launch {
+        fetchJob?.cancel()
+        fetchJob = viewModelScope.launch {
             _state.update {
                 it.copy(
                     isFetching = true,
@@ -462,35 +468,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     fetchProgress = 0.05f,
                 )
             }
-            val result = MediaDownloader.resolveAndDownload(raw, importsDir) { status, prog ->
-                _state.update { it.copy(fetchStatus = status, fetchProgress = prog) }
-            }
-            result.onSuccess { resolved ->
-                when (resolved) {
-                    is ResolveResult.Ready -> {
-                        _state.update { it.copy(isFetching = false, fetchStatus = "", fetchProgress = 0f) }
-                        loadSourceFiles(listOf(resolved.file), editingItem = null)
-                    }
-                    is ResolveResult.MultipleClips -> {
-                        _state.update {
-                            it.copy(
-                                isFetching = false,
-                                fetchStatus = "",
-                                multiClipPicker = MultiClipPickerState(resolved.title, resolved.clips),
-                            )
+            try {
+                val result = MediaDownloader.resolveAndDownload(raw, importsDir) { status, prog ->
+                    _state.update { it.copy(fetchStatus = status, fetchProgress = prog) }
+                }
+                result.onSuccess { resolved ->
+                    when (resolved) {
+                        is ResolveResult.Ready -> {
+                            _state.update { it.copy(isFetching = false, fetchStatus = "", fetchProgress = 0f) }
+                            loadSourceFiles(listOf(resolved.file), editingItem = null)
+                        }
+                        is ResolveResult.MultipleClips -> {
+                            _state.update {
+                                it.copy(
+                                    isFetching = false,
+                                    fetchStatus = "",
+                                    multiClipPicker = MultiClipPickerState(resolved.title, resolved.clips),
+                                )
+                            }
                         }
                     }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _state.update {
+                        it.copy(
+                            isFetching = false,
+                            fetchStatus = "",
+                            fetchProgress = 0f,
+                            fetchError = err.message ?: "Failed to download media",
+                        )
+                    }
                 }
-            }.onFailure { err ->
-                _state.update {
-                    it.copy(
-                        isFetching = false,
-                        fetchStatus = "",
-                        fetchError = err.message ?: "Failed to download media",
-                    )
-                }
+            } catch (_: CancellationException) {
+                _state.update { it.copy(isFetching = false, fetchStatus = "", fetchProgress = 0f) }
+            } finally {
+                fetchJob = null
             }
         }
+    }
+
+    fun cancelFetch() {
+        val hadJob = fetchJob != null
+        fetchJob?.cancel()
+        fetchJob = null
+        _state.update { it.copy(isFetching = false, fetchStatus = "", fetchProgress = 0f) }
+        if (hadJob) showToast("Download cancelled")
     }
 
     fun pickClip(clip: MediaClipOption) {
@@ -756,7 +778,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ext = s.options.outputFormat.ext
         val outFile = File(exportsDir, "${stem}_${System.currentTimeMillis()}.$ext")
 
-        viewModelScope.launch {
+        activeConvertOutFile = outFile
+        convertJob?.cancel()
+        convertJob = viewModelScope.launch {
             _state.update {
                 it.copy(
                     isConverting = true,
@@ -765,10 +789,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     cropActive = false,
                 )
             }
-            val result = runCatching {
-                MediaConverter.convert(s.sourceFiles, info, s.options, outFile) { progress ->
-                    _state.update { it.copy(convertProgress = progress) }
+            val result = try {
+                Result.success(
+                    MediaConverter.convert(s.sourceFiles, info, s.options, outFile) { progress ->
+                        _state.update { it.copy(convertProgress = progress) }
+                    },
+                )
+            } catch (ce: CancellationException) {
+                if (outFile.exists()) outFile.delete()
+                _state.update {
+                    it.copy(
+                        isConverting = false,
+                        convertProgress = null,
+                        convertError = null,
+                    )
                 }
+                throw ce
+            } catch (err: Throwable) {
+                Result.failure(err)
+            } finally {
+                if (activeConvertOutFile == outFile) activeConvertOutFile = null
+                convertJob = null
             }
             result.onSuccess { res ->
                 var savedItem: LibraryItem? = null
@@ -824,6 +865,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun cancelConvert() {
+        val job = convertJob
+        convertJob = null
+        job?.cancel()
+        activeConvertOutFile?.let { f ->
+            if (f.exists()) f.delete()
+        }
+        activeConvertOutFile = null
+        _state.update {
+            it.copy(
+                isConverting = false,
+                convertProgress = null,
+                convertError = null,
+            )
+        }
+        if (job != null) showToast("Conversion cancelled")
     }
 
     fun saveResultToLibrary() {

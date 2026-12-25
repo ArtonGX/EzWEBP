@@ -482,7 +482,10 @@
         <div class="inspector-footer">
           <div class="convert-progress hidden" id="convertProgress">
             <div class="progress-track"><div class="progress-fill" id="convertProgressFill"></div></div>
-            <div class="status-text" id="convertStatusText">Encoding...</div>
+            <div class="convert-progress-row">
+              <div class="status-text" id="convertStatusText">Encoding...</div>
+              <button type="button" class="btn btn-ghost btn-xs btn-intent-danger" id="cancelConvertBtn">Cancel</button>
+            </div>
           </div>
           <div class="error-inline hidden" id="convertError"></div>
 

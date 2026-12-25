@@ -11,9 +11,11 @@ import android.graphics.PorterDuffXfermode
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -420,28 +422,36 @@ object MediaConverter {
         )
 
         val speed = options.speed.coerceIn(0.25, 4.0)
-        val prepared = orderedIndices.map { idx ->
-            val src = rawFrames[idx]
-            val cropped = if (crop != null) {
-                Bitmap.createBitmap(
-                    src.bitmap,
-                    crop.x.coerceIn(0, src.bitmap.width - 1),
-                    crop.y.coerceIn(0, src.bitmap.height - 1),
-                    crop.width.coerceIn(1, src.bitmap.width - crop.x.coerceIn(0, src.bitmap.width - 1)),
-                    crop.height.coerceIn(1, src.bitmap.height - crop.y.coerceIn(0, src.bitmap.height - 1)),
-                )
-            } else {
-                src.bitmap
-            }
-            val scaled = if (cropped.width != targetW || cropped.height != targetH) {
-                Bitmap.createScaledBitmap(cropped, targetW, targetH, true).also {
-                    if (cropped !== src.bitmap) cropped.recycle()
+        val prepared = mutableListOf<DecodedBitmapFrame>()
+        try {
+            for (idx in orderedIndices) {
+                coroutineContext.ensureActive()
+                val src = rawFrames[idx]
+                val cropped = if (crop != null) {
+                    Bitmap.createBitmap(
+                        src.bitmap,
+                        crop.x.coerceIn(0, src.bitmap.width - 1),
+                        crop.y.coerceIn(0, src.bitmap.height - 1),
+                        crop.width.coerceIn(1, src.bitmap.width - crop.x.coerceIn(0, src.bitmap.width - 1)),
+                        crop.height.coerceIn(1, src.bitmap.height - crop.y.coerceIn(0, src.bitmap.height - 1)),
+                    )
+                } else {
+                    src.bitmap
                 }
-            } else {
-                cropped
+                val scaled = if (cropped.width != targetW || cropped.height != targetH) {
+                    Bitmap.createScaledBitmap(cropped, targetW, targetH, true).also {
+                        if (cropped !== src.bitmap) cropped.recycle()
+                    }
+                } else {
+                    cropped
+                }
+                val dur = max(20, (src.durationMs / speed).roundToInt())
+                prepared += DecodedBitmapFrame(scaled, dur)
             }
-            val dur = max(20, (src.durationMs / speed).roundToInt())
-            DecodedBitmapFrame(scaled, dur)
+        } catch (t: Throwable) {
+            rawFrames.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+            prepared.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+            throw t
         }
 
         // Recycle any unused raw bitmaps
@@ -475,6 +485,7 @@ object MediaConverter {
                     var hi = usedQuality - 1
                     var foundUnder = false
                     while (lo <= hi) {
+                        coroutineContext.ensureActive()
                         val mid = (lo + hi) / 2
                         onProgress(ConvertProgress("Optimizing size (q$mid)…", fraction = 0.72f))
                         val candidate = encodeFrames(prepared, options, mid, onProgress = {})
@@ -496,6 +507,7 @@ object MediaConverter {
                     var scaleFactor = 0.85f
                     var attempts = 0
                     while (!foundUnder && bestBytes.size > targetBytes && attempts < 4) {
+                        coroutineContext.ensureActive()
                         attempts++
                         val newW = max(64, (targetW * scaleFactor).roundToInt() and 0xFFFE)
                         val newH = max(64, (targetH * scaleFactor).roundToInt() and 0xFFFE)
@@ -549,7 +561,7 @@ object MediaConverter {
         )
     }
 
-    private fun decodeFrames(
+    private suspend fun decodeFrames(
         sources: List<File>,
         info: MediaInfo,
         options: ConvertOptions,
@@ -574,7 +586,7 @@ object MediaConverter {
         }
     }
 
-    private fun decodeVideoFrames(
+    private suspend fun decodeVideoFrames(
         file: File,
         info: MediaInfo,
         options: ConvertOptions,
@@ -596,6 +608,7 @@ object MediaConverter {
             val frameDurMs = max(20, (1000.0 / effectiveFps).roundToInt())
 
             for (i in 0 until count) {
+                coroutineContext.ensureActive()
                 val timeUs = (startSec * 1_000_000.0).toLong() + i * stepUs
                 val bmp = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                     ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -604,13 +617,16 @@ object MediaConverter {
                 }
                 onProgress(ConvertProgress("Extracting video frames…", i + 1, count, 0.05f + 0.45f * (i + 1) / count))
             }
+        } catch (t: Throwable) {
+            frames.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+            throw t
         } finally {
             retriever.release()
         }
         return frames
     }
 
-    private fun decodeAnimatedWebpFrames(
+    private suspend fun decodeAnimatedWebpFrames(
         file: File,
         options: ConvertOptions,
         onProgress: (ConvertProgress) -> Unit,
@@ -629,33 +645,39 @@ object MediaConverter {
         var lastKeptElapsed = -10_000
         val minSpacingMs = options.fps?.let { (1000.0 / it).roundToInt() } ?: 0
 
-        for ((i, f) in extracted.withIndex()) {
-            val decoded = BitmapFactory.decodeByteArray(f.singleFrameWebp, 0, f.singleFrameWebp.size)
-            if (decoded != null) {
-                drawWebpFrame(canvas, decoded, f)
-                decoded.recycle()
-            }
-            val frameEnd = elapsed + f.durationMs
-            val inTrim = frameEnd >= startMs && elapsed <= endMs
-            if (inTrim) {
-                if (minSpacingMs > 0 && out.isNotEmpty() && (elapsed - lastKeptElapsed) < minSpacingMs) {
-                    // Fold skipped duration into previous frame
-                    val prev = out.removeAt(out.lastIndex)
-                    out += prev.copy(durationMs = prev.durationMs + f.durationMs)
-                } else {
-                    out += DecodedBitmapFrame(canvasBmp.copy(Bitmap.Config.ARGB_8888, false), f.durationMs)
-                    lastKeptElapsed = elapsed
+        try {
+            for ((i, f) in extracted.withIndex()) {
+                coroutineContext.ensureActive()
+                val decoded = BitmapFactory.decodeByteArray(f.singleFrameWebp, 0, f.singleFrameWebp.size)
+                if (decoded != null) {
+                    drawWebpFrame(canvas, decoded, f)
+                    decoded.recycle()
                 }
+                val frameEnd = elapsed + f.durationMs
+                val inTrim = frameEnd >= startMs && elapsed <= endMs
+                if (inTrim) {
+                    if (minSpacingMs > 0 && out.isNotEmpty() && (elapsed - lastKeptElapsed) < minSpacingMs) {
+                        val prev = out.removeAt(out.lastIndex)
+                        out += prev.copy(durationMs = prev.durationMs + f.durationMs)
+                    } else {
+                        out += DecodedBitmapFrame(canvasBmp.copy(Bitmap.Config.ARGB_8888, false), f.durationMs)
+                        lastKeptElapsed = elapsed
+                    }
+                }
+                disposeWebpFrame(canvas, f)
+                elapsed = frameEnd
+                onProgress(ConvertProgress("Reading WebP frames…", i + 1, extracted.size, 0.05f + 0.4f * (i + 1) / extracted.size))
             }
-            disposeWebpFrame(canvas, f)
-            elapsed = frameEnd
-            onProgress(ConvertProgress("Reading WebP frames…", i + 1, extracted.size, 0.05f + 0.4f * (i + 1) / extracted.size))
+        } catch (t: Throwable) {
+            out.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+            throw t
+        } finally {
+            canvasBmp.recycle()
         }
-        canvasBmp.recycle()
         return out
     }
 
-    private fun decodeAnimatedGifFrames(
+    private suspend fun decodeAnimatedGifFrames(
         file: File,
         options: ConvertOptions,
         onProgress: (ConvertProgress) -> Unit,
@@ -672,26 +694,32 @@ object MediaConverter {
         var lastKeptElapsed = -10_000
         val minSpacingMs = options.fps?.let { (1000.0 / it).roundToInt() } ?: 0
 
-        for ((i, f) in decoded.frames.withIndex()) {
-            val frameEnd = elapsed + f.delayMs
-            val inTrim = frameEnd >= startMs && elapsed <= endMs
-            if (inTrim) {
-                if (minSpacingMs > 0 && out.isNotEmpty() && (elapsed - lastKeptElapsed) < minSpacingMs) {
-                    val prev = out.removeAt(out.lastIndex)
-                    out += prev.copy(durationMs = prev.durationMs + f.delayMs)
-                } else {
-                    val bmp = Bitmap.createBitmap(f.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
-                    out += DecodedBitmapFrame(bmp, f.delayMs)
-                    lastKeptElapsed = elapsed
+        try {
+            for ((i, f) in decoded.frames.withIndex()) {
+                coroutineContext.ensureActive()
+                val frameEnd = elapsed + f.delayMs
+                val inTrim = frameEnd >= startMs && elapsed <= endMs
+                if (inTrim) {
+                    if (minSpacingMs > 0 && out.isNotEmpty() && (elapsed - lastKeptElapsed) < minSpacingMs) {
+                        val prev = out.removeAt(out.lastIndex)
+                        out += prev.copy(durationMs = prev.durationMs + f.delayMs)
+                    } else {
+                        val bmp = Bitmap.createBitmap(f.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                        out += DecodedBitmapFrame(bmp, f.delayMs)
+                        lastKeptElapsed = elapsed
+                    }
                 }
+                elapsed = frameEnd
+                onProgress(ConvertProgress("Reading GIF frames…", i + 1, decoded.frames.size, 0.05f + 0.4f * (i + 1) / decoded.frames.size))
             }
-            elapsed = frameEnd
-            onProgress(ConvertProgress("Reading GIF frames…", i + 1, decoded.frames.size, 0.05f + 0.4f * (i + 1) / decoded.frames.size))
+        } catch (t: Throwable) {
+            out.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+            throw t
         }
         return out
     }
 
-    private fun encodeFrames(
+    private suspend fun encodeFrames(
         frames: List<DecodedBitmapFrame>,
         options: ConvertOptions,
         quality: Int,
@@ -702,6 +730,7 @@ object MediaConverter {
         return when (options.outputFormat) {
             OutputFormat.WEBP -> {
                 val inputs = frames.mapIndexed { idx, f ->
+                    coroutineContext.ensureActive()
                     val bytes = compressSingleWebp(f.bitmap, quality, options.lossless)
                     onProgress(
                         ConvertProgress(
@@ -713,10 +742,12 @@ object MediaConverter {
                     )
                     WebpMuxer.FrameInput(bytes, f.durationMs, f.bitmap.width, f.bitmap.height)
                 }
+                coroutineContext.ensureActive()
                 WebpMuxer.muxAnimatedWebp(w, h, inputs, loopCount = options.loopCount)
             }
             OutputFormat.GIF -> {
                 val gifFrames = frames.mapIndexed { idx, f ->
+                    coroutineContext.ensureActive()
                     val pixels = IntArray(w * h)
                     f.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
                     onProgress(
@@ -729,6 +760,7 @@ object MediaConverter {
                     )
                     GifEncoder.Frame(pixels, f.durationMs)
                 }
+                coroutineContext.ensureActive()
                 val colorBudget = when {
                     quality >= 85 -> 255
                     quality >= 65 -> 160
