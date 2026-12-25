@@ -815,22 +815,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var savedItem: LibraryItem? = null
                 val editing = s.editingLibraryItem
                 if (editing != null && !saveAsCopyInEditMode) {
-                    savedItem = withContext(Dispatchers.IO) {
-                        libraryRepo.overwriteItem(editing.relativePath, File(res.outputPath), res.outputFormat)
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            libraryRepo.overwriteItem(editing.relativePath, File(res.outputPath), res.outputFormat)
+                        }
+                    }.onSuccess {
+                        savedItem = it
+                        refreshLibrary()
+                        showToast("Changes saved")
+                    }.onFailure { err ->
+                        showToast("Converted, but couldn't save changes: ${err.message ?: "storage error"}")
                     }
-                    refreshLibrary()
-                    showToast("Changes saved")
                 } else if (editing != null && saveAsCopyInEditMode) {
-                    savedItem = withContext(Dispatchers.IO) {
-                        libraryRepo.saveToLibrary(File(res.outputPath), "${stem}_copy", editing.folder, ext)
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            libraryRepo.saveToLibrary(File(res.outputPath), "${stem}_copy", editing.folder, ext)
+                        }
+                    }.onSuccess {
+                        savedItem = it
+                        refreshLibrary()
+                        showToast("Saved as copy")
+                    }.onFailure { err ->
+                        showToast("Converted, but couldn't save copy: ${err.message ?: "storage error"}")
                     }
-                    refreshLibrary()
-                    showToast("Saved as copy")
                 } else if (s.settings.autoSaveToLibrary) {
-                    savedItem = withContext(Dispatchers.IO) {
-                        libraryRepo.saveToLibrary(File(res.outputPath), stem, s.outputFolder, ext)
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            libraryRepo.saveToLibrary(File(res.outputPath), stem, s.outputFolder, ext)
+                        }
+                    }.onSuccess {
+                        savedItem = it
+                        refreshLibrary()
+                    }.onFailure { err ->
+                        showToast("Converted, but Library save failed: ${err.message ?: "storage error"}")
                     }
-                    refreshLibrary()
                 }
 
                 if (s.settings.autoSaveToGallery) {

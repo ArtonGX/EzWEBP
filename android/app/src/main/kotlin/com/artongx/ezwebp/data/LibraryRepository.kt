@@ -378,8 +378,20 @@ class LibraryRepository(val rootDir: File) {
 
     companion object {
         fun defaultRoot(context: Context): File {
-            val base = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
-            return File(base, "EzWEBP").also { it.mkdirs() }
+            val externalBase = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+            if (externalBase != null) {
+                val candidate = File(externalBase, "EzWEBP")
+                val writable = runCatching {
+                    candidate.mkdirs()
+                    val probe = File(candidate, ".write_probe")
+                    probe.writeText("ok")
+                    val ok = probe.exists()
+                    probe.delete()
+                    ok
+                }.getOrDefault(false)
+                if (writable) return candidate
+            }
+            return File(context.filesDir, "EzWEBP").also { it.mkdirs() }
         }
 
         fun exportToGallery(context: Context, file: File, folder: String): Boolean {
