@@ -13,6 +13,7 @@
     prevLosslessBeforeGif: false,
     busyDownload: false,
     busyConvert: false,
+    activeConvertJobId: null,
     lastSourceId: null,
     selectedFrameIndex: 0,
     hasConverted: false,
@@ -141,6 +142,11 @@
       const job = await apiFetch(`/api/job/${jobId}`);
       if (onProgress) onProgress(job.progress || 0, job.message || "");
       if (job.status === "done") return job.result;
+      if (job.status === "cancelled") {
+        const cancelErr = new Error("Conversion cancelled");
+        cancelErr.cancelled = true;
+        throw cancelErr;
+      }
       if (job.status === "error") throw new Error(job.error || "Operation failed.");
       await new Promise((r) => setTimeout(r, 180));
     }
@@ -1324,6 +1330,8 @@
     $("convertBtn").disabled = true;
     $("saveAsCopyBtn").disabled = true;
     $("saveCopyPrimaryBtn").disabled = true;
+    $("cancelConvertBtn").disabled = false;
+    $("cancelConvertBtn").textContent = "Cancel";
     $("convertError").classList.add("hidden");
     $("convertProgress").classList.remove("hidden");
     $("convertProgressFill").style.width = "8%";
@@ -1343,6 +1351,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(opts),
       });
+      state.activeConvertJobId = job_id;
       const updated = await pollJob(job_id, (pct, msg) => {
         $("convertProgressFill").style.width = `${Math.max(8, Math.min(100, pct))}%`;
         $("convertStatusText").textContent = msg || "Encoding...";
@@ -1423,13 +1432,20 @@
       );
     } catch (err) {
       $("convertProgress").classList.add("hidden");
-      $("convertError").textContent = err.message;
-      $("convertError").classList.remove("hidden");
+      if (err && err.cancelled) {
+        showToast("Conversion cancelled");
+      } else {
+        $("convertError").textContent = err.message;
+        $("convertError").classList.remove("hidden");
+      }
     } finally {
       state.busyConvert = false;
+      state.activeConvertJobId = null;
       $("convertBtn").disabled = false;
       $("saveAsCopyBtn").disabled = false;
       $("saveCopyPrimaryBtn").disabled = false;
+      $("cancelConvertBtn").disabled = false;
+      $("cancelConvertBtn").textContent = "Cancel";
       updateConvertButtonLabel();
     }
   }
@@ -3566,6 +3582,15 @@
     // Convert & Save
     $("convertBtn").addEventListener("click", () => handleConvert());
     $("saveAsCopyBtn").addEventListener("click", () => handleConvert("copy"));
+    $("cancelConvertBtn").addEventListener("click", async () => {
+      const jobId = state.activeConvertJobId;
+      if (!jobId) return;
+      $("cancelConvertBtn").disabled = true;
+      $("cancelConvertBtn").textContent = "Cancelling...";
+      try {
+        await apiFetch(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+      } catch (_) {}
+    });
     $("saveCopyPrimaryBtn").addEventListener("click", () => handleConvert("copy"));
     $("savePrimaryBtn").addEventListener("click", () => {
       const target = state.app?.settings?.default_save_target || "library";

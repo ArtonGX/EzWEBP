@@ -430,3 +430,16 @@ def test_gif_export_video_and_animated_source(tmp_path: Path, workspace: Session
     assert res_fb.encoder_used == "ffmpeg+pillow/gif"
     assert res_fb.output_path.lower().endswith(".gif")
     assert res_fb.frame_count >= 2
+
+
+def test_convert_to_webp_respects_cancel_event(tmp_path: Path, workspace: SessionWorkspace):
+    import threading
+
+    from app.converter import ConversionCancelled
+
+    gif_path = _make_test_gif(tmp_path / "cancel.gif")
+    g_info = probe_media(gif_path)
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(ConversionCancelled):
+        convert_to_webp(g_info, ConvertOptions(quality=70), workspace, cancel_event=ev)

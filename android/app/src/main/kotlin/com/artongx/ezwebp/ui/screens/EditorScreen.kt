@@ -113,6 +113,7 @@ fun EditorScreen(
     onRegisterBounds: (String, Rect) -> Unit,
     onUrlChange: (String) -> Unit,
     onFetch: () -> Unit,
+    onCancelFetch: () -> Unit,
     onOpenDevicePicker: () -> Unit,
     onResetEditor: () -> Unit,
     onSetPreviewPane: (PreviewPane) -> Unit,
@@ -132,6 +133,7 @@ fun EditorScreen(
     onOutputNameChange: (String) -> Unit,
     onOutputFolderChange: (String) -> Unit,
     onConvert: (saveAsCopy: Boolean) -> Unit,
+    onCancelConvert: () -> Unit,
     onShareResult: () -> Unit,
     onCopyResult: () -> Unit,
     onSaveToLibrary: () -> Unit,
@@ -144,6 +146,7 @@ fun EditorScreen(
             onRegisterBounds = onRegisterBounds,
             onUrlChange = onUrlChange,
             onFetch = onFetch,
+            onCancelFetch = onCancelFetch,
             onOpenDevicePicker = onOpenDevicePicker,
         )
     } else {
@@ -167,6 +170,7 @@ fun EditorScreen(
             onOutputNameChange = onOutputNameChange,
             onOutputFolderChange = onOutputFolderChange,
             onConvert = onConvert,
+            onCancelConvert = onCancelConvert,
             onShareResult = onShareResult,
             onCopyResult = onCopyResult,
             onSaveToLibrary = onSaveToLibrary,
@@ -182,6 +186,7 @@ private fun EditorLandingView(
     onRegisterBounds: (String, Rect) -> Unit,
     onUrlChange: (String) -> Unit,
     onFetch: () -> Unit,
+    onCancelFetch: () -> Unit,
     onOpenDevicePicker: () -> Unit,
 ) {
     val ez = EzTheme.colors
@@ -298,12 +303,30 @@ private fun EditorLandingView(
                     }
 
                     if (state.isFetching && state.fetchProgress > 0f) {
-                        LinearProgressIndicator(
-                            progress = { state.fetchProgress.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(99.dp)),
-                            color = ez.fresh,
-                            trackColor = ez.surfaceHover,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LinearProgressIndicator(
+                                progress = { state.fetchProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.weight(1f).height(3.dp).clip(RoundedCornerShape(99.dp)),
+                                color = ez.fresh,
+                                trackColor = ez.surfaceHover,
+                            )
+                            Text(
+                                text = "Cancel",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ez.danger,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(ez.dangerBg)
+                                    .border(1.dp, ez.dangerBorder, RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onCancelFetch)
+                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
                     }
 
                     Text(
@@ -392,6 +415,7 @@ private fun EditorActiveView(
     onOutputNameChange: (String) -> Unit,
     onOutputFolderChange: (String) -> Unit,
     onConvert: (saveAsCopy: Boolean) -> Unit,
+    onCancelConvert: () -> Unit,
     onShareResult: () -> Unit,
     onCopyResult: () -> Unit,
     onSaveToLibrary: () -> Unit,
@@ -1040,14 +1064,37 @@ private fun EditorActiveView(
 
             if (state.isConverting) {
                 val prog = state.convertProgress
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(prog?.stage ?: "Converting…", fontSize = 12.sp, color = ez.inkSecondary)
+                        Text(
+                            text = prog?.stage ?: "Converting…",
+                            fontSize = 12.sp,
+                            color = ez.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
                         if (prog != null && prog.totalFrames > 0) {
                             Text("${prog.currentFrame}/${prog.totalFrames}", fontSize = 12.sp, color = ez.muted)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(ez.dangerBg)
+                                .border(1.dp, ez.dangerBorder, RoundedCornerShape(7.dp))
+                                .clickable(onClick = onCancelConvert)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ez.danger,
+                            )
                         }
                     }
                     LinearProgressIndicator(

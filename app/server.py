@@ -24,7 +24,7 @@ from PIL import Image
 
 from app import __version__
 from app.clipboard import copy_file_to_clipboard
-from app.converter import ConvertOptions, ConvertResult, convert_to_webp
+from app.converter import ConversionCancelled, ConvertOptions, ConvertResult, convert_to_webp
 from app.downloader import download_from_url
 from app.library import LibraryManager
 from app.media_info import (
@@ -96,6 +96,7 @@ class AppState:
         self.output_version: int = 0
         self.editing_library_item: Optional[dict] = None
         self.jobs: dict[str, dict] = {}
+        self._job_cancel_events: dict[str, threading.Event] = {}
         self.thumb_cache: dict[tuple[str, int], bytes] = {}
         self._capabilities: Optional[dict] = None
 
@@ -288,7 +289,25 @@ class AppState:
                 "error": None,
                 "created_at": time.time(),
             }
+            self._job_cancel_events[job_id] = threading.Event()
         return job_id
+
+    def get_cancel_event(self, job_id: str) -> Optional[threading.Event]:
+        with self.lock:
+            return self._job_cancel_events.get(job_id)
+
+    def cancel_job(self, job_id: str) -> bool:
+        with self.lock:
+            ev = self._job_cancel_events.get(job_id)
+            job = self.jobs.get(job_id)
+            if ev is None or job is None:
+                return False
+            if job.get("status") != "running":
+                return False
+            ev.set()
+            job["status"] = "cancelled"
+            job["message"] = "Cancelled"
+            return True
 
     def update_job(self, job_id: str, **kwargs) -> None:
         with self.lock:
@@ -911,6 +930,7 @@ def _make_handler(state: AppState):
                     save_folder = body.get("save_folder") if "save_folder" in body else None
                     opts = ConvertOptions.from_dict(body)
                     job_id = state.create_job("convert")
+                    cancel_event = state.get_cancel_event(job_id)
 
                     def _run_convert() -> None:
                         try:
@@ -921,7 +941,10 @@ def _make_handler(state: AppState):
                                 progress_cb=lambda pct, msg: state.update_job(
                                     job_id, progress=round(pct, 1), message=msg
                                 ),
+                                cancel_event=cancel_event,
                             )
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise ConversionCancelled("Conversion cancelled.")
                             with state.lock:
                                 state.output = result
                                 state.output_version += 1
@@ -960,6 +983,13 @@ def _make_handler(state: AppState):
                                 message="Done",
                                 result=payload,
                             )
+                        except ConversionCancelled:
+                            state.update_job(
+                                job_id,
+                                status="cancelled",
+                                progress=0.0,
+                                message="Cancelled",
+                            )
                         except Exception as exc:
                             state.update_job(
                                 job_id,
@@ -971,6 +1001,12 @@ def _make_handler(state: AppState):
 
                     threading.Thread(target=_run_convert, daemon=True).start()
                     self._send_json({"job_id": job_id}, 202)
+                    return
+
+                if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                    job_id = path[len("/api/jobs/"):-len("/cancel")].strip("/")
+                    cancelled = state.cancel_job(job_id)
+                    self._send_json({"ok": True, "cancelled": cancelled})
                     return
 
                 if path == "/api/settings":

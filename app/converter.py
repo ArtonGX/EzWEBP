@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,6 +26,54 @@ ProgressCallback = Callable[[float, str], None]
 
 MIN_DIM = 16
 MAX_DIM = 16383
+
+
+class ConversionCancelled(Exception):
+    """Raised when a conversion job is cancelled by the user."""
+
+
+def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ConversionCancelled("Conversion cancelled.")
+
+
+def _run_ffmpeg_cancelable(
+    cmd: list[str],
+    cancel_event: Optional[threading.Event] = None,
+    timeout: float = 300.0,
+) -> tuple[int, str]:
+    _check_cancel(cancel_event)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        **_subprocess_kwargs(),
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                err = proc.stderr.read() if proc.stderr else ""
+                return rc, err
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                raise ConversionCancelled("Conversion cancelled.")
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=2.0)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.1)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        raise
 
 
 @dataclass
@@ -452,6 +502,7 @@ def _encode_video_ffmpeg(
     effort: int,
     lossless: bool,
     encoder: str,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     ffmpeg = get_ffmpeg_path()
     start, trim_dur = _trim_args(source, opts)
@@ -518,15 +569,9 @@ def _encode_video_ffmpeg(
         ]
     )
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        **_subprocess_kwargs(),
-    )
-    if proc.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
-        err = (proc.stderr or "").strip()
+    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+    if rc != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        err = (stderr_text or "").strip()
         raise RuntimeError(f"ffmpeg WebP encoding failed: {err or 'unknown error'}")
 
 
@@ -537,6 +582,7 @@ def _encode_video_gif_ffmpeg(
     target_w: int,
     target_h: int,
     quality: int,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     ffmpeg = get_ffmpeg_path()
     start, trim_dur = _trim_args(source, opts)
@@ -593,15 +639,9 @@ def _encode_video_gif_ffmpeg(
 
     cmd.extend(["-filter_complex", fc, "-map", "[out]", "-an", "-loop", str(int(opts.loop)), output_path])
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        **_subprocess_kwargs(),
-    )
-    if proc.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
-        err = (proc.stderr or "").strip()
+    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+    if rc != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        err = (stderr_text or "").strip()
         raise RuntimeError(f"ffmpeg GIF encoding failed: {err or 'unknown error'}")
 
 
@@ -611,6 +651,7 @@ def _extract_video_frames(
     frame_dir: str,
     target_w: int,
     target_h: int,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[list[str], float]:
     ffmpeg = get_ffmpeg_path()
     start, trim_dur = _trim_args(source, opts)
@@ -646,15 +687,9 @@ def _extract_video_frames(
 
     cmd.extend(["-vf", ",".join(filters), "-an", os.path.join(frame_dir, "frame_%05d.png")])
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        **_subprocess_kwargs(),
-    )
-    if proc.returncode != 0:
-        err = (proc.stderr or "").strip()
+    rc, stderr_text = _run_ffmpeg_cancelable(cmd, cancel_event=cancel_event, timeout=300.0)
+    if rc != 0:
+        err = (stderr_text or "").strip()
         raise RuntimeError(f"ffmpeg frame extraction failed: {err or 'unknown error'}")
 
     frame_paths = sorted(str(p) for p in Path(frame_dir).glob("frame_*.png"))
@@ -673,28 +708,35 @@ def _encode_video_via_pillow(
     effort: int,
     lossless: bool,
     workspace: SessionWorkspace,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     frame_dir = workspace.new_frame_dir("vid")
     try:
-        frame_paths, effective_fps = _extract_video_frames(source, opts, frame_dir, target_w, target_h)
+        frame_paths, effective_fps = _extract_video_frames(
+            source, opts, frame_dir, target_w, target_h, cancel_event=cancel_event
+        )
         # Speed is already applied via setpts before fps sampling in _extract_video_frames
         base_dur_ms = max(10, int(round(1000.0 / effective_fps)))
         frames: list[Image.Image] = []
         durations: list[int] = []
-        for fp in frame_paths:
-            with Image.open(fp) as im:
-                frames.append(im.convert("RGBA"))
-            durations.append(base_dur_ms)
-        if opts.drop_every >= 2:
-            frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
-        if opts.boomerang:
-            frames, durations = _apply_boomerang(frames, durations)
-        if opts.output_format == "gif":
-            _save_pillow_gif(frames, durations, output_path, quality, opts.loop)
-        else:
-            _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
-        for im in frames:
-            im.close()
+        try:
+            for fp in frame_paths:
+                _check_cancel(cancel_event)
+                with Image.open(fp) as im:
+                    frames.append(im.convert("RGBA"))
+                durations.append(base_dur_ms)
+            if opts.drop_every >= 2:
+                frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
+            if opts.boomerang:
+                frames, durations = _apply_boomerang(frames, durations)
+            _check_cancel(cancel_event)
+            if opts.output_format == "gif":
+                _save_pillow_gif(frames, durations, output_path, quality, opts.loop)
+            else:
+                _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
+        finally:
+            for im in frames:
+                im.close()
     finally:
         shutil.rmtree(frame_dir, ignore_errors=True)
 
@@ -705,6 +747,7 @@ def _load_animated_pillow_frames(
     target_w: int,
     target_h: int,
     progress_cb: Optional[ProgressCallback] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[list[Image.Image], list[int]]:
     frames: list[Image.Image] = []
     durations: list[int] = []
@@ -732,6 +775,7 @@ def _load_animated_pillow_frames(
 
         webp_durs = read_webp_frame_durations(source.path) if source.kind == "webp" else []
         for idx in range(n_frames):
+            _check_cancel(cancel_event)
             im.seek(idx)
             if idx < len(webp_durs):
                 dur = webp_durs[idx]
@@ -790,6 +834,7 @@ def _load_animated_pillow_frames(
     fit_mode = opts.fit_mode if not opts.keep_aspect else "stretch"
     resized_frames: list[Image.Image] = []
     for f in frames:
+        _check_cancel(cancel_event)
         if crop_box:
             cx, cy, cw, ch = crop_box
             cropped = f.crop((cx, cy, cx + cw, cy + ch))
@@ -877,29 +922,31 @@ def _run_single_pass(
     lossless: bool,
     workspace: SessionWorkspace,
     progress_cb: Optional[ProgressCallback] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> str:
     """Execute one encode pass (WebP or GIF) and return the encoder name used."""
+    _check_cancel(cancel_event)
     fmt = "gif" if opts.output_format == "gif" else "webp"
     if source.kind == "video":
         if fmt == "gif":
             if opts.drop_every < 2:
-                _encode_video_gif_ffmpeg(source, opts, output_path, target_w, target_h, quality)
+                _encode_video_gif_ffmpeg(source, opts, output_path, target_w, target_h, quality, cancel_event=cancel_event)
                 return "ffmpeg/gif"
             _encode_video_via_pillow(
                 source, opts, output_path, target_w, target_h,
-                quality, effort, lossless, workspace,
+                quality, effort, lossless, workspace, cancel_event=cancel_event,
             )
             return "ffmpeg+pillow/gif"
         has_libwebp, encoder_name = ffmpeg_supports_libwebp()
         if has_libwebp and opts.drop_every < 2:
             _encode_video_ffmpeg(
                 source, opts, output_path, target_w, target_h,
-                quality, effort, lossless, encoder_name,
+                quality, effort, lossless, encoder_name, cancel_event=cancel_event,
             )
             return f"ffmpeg/{encoder_name}"
         _encode_video_via_pillow(
             source, opts, output_path, target_w, target_h,
-            quality, effort, lossless, workspace,
+            quality, effort, lossless, workspace, cancel_event=cancel_event,
         )
         return "ffmpeg+pillow/webp"
 
@@ -907,6 +954,7 @@ def _run_single_pass(
         if progress_cb:
             progress_cb(15.0, "Reading sequence frames...")
         frames, durations = _load_sequence_frames(source, opts, target_w, target_h)
+        _check_cancel(cancel_event)
         if progress_cb:
             progress_cb(70.0, f"Encoding {'GIF' if fmt == 'gif' else 'WebP'} ({len(frames)} frames)...")
         try:
@@ -921,9 +969,10 @@ def _run_single_pass(
 
     # GIF, WebP, or static image
     frames, durations = _load_animated_pillow_frames(
-        source, opts, target_w, target_h, progress_cb=progress_cb
+        source, opts, target_w, target_h, progress_cb=progress_cb, cancel_event=cancel_event
     )
     try:
+        _check_cancel(cancel_event)
         if fmt == "gif":
             _save_pillow_gif(frames, durations, output_path, quality, opts.loop)
         else:
@@ -978,8 +1027,10 @@ def convert_to_webp(
     opts: ConvertOptions,
     workspace: SessionWorkspace,
     progress_cb: Optional[ProgressCallback] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> ConvertResult:
     """Convert `source` to an optimized WebP inside `workspace`."""
+    _check_cancel(cancel_event)
     crop_box = normalize_crop(
         source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
     )
@@ -1001,11 +1052,16 @@ def convert_to_webp(
     if not opts.target_kb:
         _report(10.0, f"Encoding {fmt_label}...")
         out_path = workspace.new_output_path(fmt, ext=fmt)
-        encoder_used = _run_single_pass(
-            source, opts, out_path, base_w, base_h,
-            opts.quality, opts.effort, opts.lossless, workspace,
-            progress_cb=_report,
-        )
+        try:
+            encoder_used = _run_single_pass(
+                source, opts, out_path, base_w, base_h,
+                opts.quality, opts.effort, opts.lossless, workspace,
+                progress_cb=_report,
+                cancel_event=cancel_event,
+            )
+        except ConversionCancelled:
+            _safe_remove(out_path)
+            raise
         _report(100.0, "Conversion complete")
         return _build_result(source, out_path, opts.quality, 1.0, encoder_used, warnings, output_format=fmt)
 
@@ -1038,10 +1094,15 @@ def convert_to_webp(
     opt_effort = max(opts.effort, 5)
     _report(15.0, f"Optimizing toward {opts.target_kb} KB (pass 1)...")
     first_path = workspace.new_output_path("opt", ext=fmt)
-    enc = _run_single_pass(
-        source, opts, first_path, base_w, base_h,
-        opts.quality, opt_effort, opts.lossless, workspace,
-    )
+    try:
+        enc = _run_single_pass(
+            source, opts, first_path, base_w, base_h,
+            opts.quality, opt_effort, opts.lossless, workspace,
+            cancel_event=cancel_event,
+        )
+    except ConversionCancelled:
+        _safe_remove(first_path)
+        raise
     first_sz = _record_attempt(first_path, opts.quality, 1.0, enc)
     if first_sz <= target_bytes:
         _report(100.0, "Target size achieved")
@@ -1053,15 +1114,23 @@ def convert_to_webp(
     # Binary search quality at full requested resolution (effort=6 for max compression)
     lo, hi = 10, max(10, min(opts.quality, 95) - 1)
     for step in range(5):
+        _check_cancel(cancel_event)
         if lo > hi:
             break
         mid = (lo + hi) // 2
         _report(25.0 + step * 10.0, f"Optimizing quality ({mid})...")
         cand_path = workspace.new_output_path(f"opt_q{mid}", ext=fmt)
-        enc = _run_single_pass(
-            source, opts, cand_path, base_w, base_h,
-            mid, 6, False, workspace,
-        )
+        try:
+            enc = _run_single_pass(
+                source, opts, cand_path, base_w, base_h,
+                mid, 6, False, workspace,
+                cancel_event=cancel_event,
+            )
+        except ConversionCancelled:
+            _safe_remove(cand_path)
+            _safe_remove(best_under_path)
+            _safe_remove(smallest_path)
+            raise
         sz = _record_attempt(cand_path, mid, 1.0, enc)
         if sz <= target_bytes:
             lo = mid + 1
@@ -1085,16 +1154,24 @@ def convert_to_webp(
             lo, hi = 10, min(opts.quality, 80)
             scale_hit = False
             for step in range(3):
+                _check_cancel(cancel_event)
                 if lo > hi:
                     break
                 mid = (lo + hi) // 2
                 pct = 75.0 + (s_idx * 5.0) + step
                 _report(min(97.0, pct), f"Downscaling to {int(scale * 100)}% (q={mid})...")
                 cand_path = workspace.new_output_path(f"opt_s{int(scale*100)}_q{mid}", ext=fmt)
-                enc = _run_single_pass(
-                    source, opts, cand_path, sw, sh,
-                    mid, 6, False, workspace,
-                )
+                try:
+                    enc = _run_single_pass(
+                        source, opts, cand_path, sw, sh,
+                        mid, 6, False, workspace,
+                        cancel_event=cancel_event,
+                    )
+                except ConversionCancelled:
+                    _safe_remove(cand_path)
+                    _safe_remove(best_under_path)
+                    _safe_remove(smallest_path)
+                    raise
                 sz = _record_attempt(cand_path, mid, scale, enc)
                 if sz <= target_bytes:
                     scale_hit = True

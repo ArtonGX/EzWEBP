@@ -645,6 +645,13 @@ html, body {
   color: var(--muted);
 }
 
+.convert-progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .error-inline {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
