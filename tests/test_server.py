@@ -1,0 +1,527 @@
+"""End-to-end API and Range-streaming tests for app.server."""
+
+from __future__ import annotations
+
+import io
+import time
+from pathlib import Path
+
+import pytest
+import requests
+from PIL import Image
+
+from app.paths import AppSettings, SessionWorkspace
+from app.server import LocalMediaServer
+
+
+@pytest.fixture()
+def server(tmp_path: Path):
+    ws = SessionWorkspace(register_atexit=False)
+    saves = tmp_path / "saves"
+    lib_dir = tmp_path / "library"
+    saves.mkdir(parents=True, exist_ok=True)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    settings = AppSettings(
+        theme="light",
+        cookies_browser="",
+        save_dir=str(saves),
+        library_dir=str(lib_dir),
+        default_save_target="custom",
+        _config_path=tmp_path / "settings.json",
+    )
+    srv = LocalMediaServer(host="127.0.0.1", port=0, desktop_mode=False, workspace=ws, settings=settings)
+    srv.start()
+    yield srv
+    srv.stop()
+    ws.cleanup()
+
+
+def _make_gif_bytes() -> bytes:
+    buf = io.BytesIO()
+    frames = [
+        Image.new("RGB", (120, 80), (200, 40, 40)),
+        Image.new("RGB", (120, 80), (40, 120, 220)),
+        Image.new("RGB", (120, 80), (40, 200, 100)),
+    ]
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    for f in frames:
+        f.close()
+    return buf.getvalue()
+
+
+def test_static_assets_served(server: LocalMediaServer):
+    for asset, needle in [
+        ("/", "EzWEBP"),
+        ("/styles.css", "--primary"),
+        ("/app.js", "handleConvert"),
+        ("/logo.svg", "<svg"),
+    ]:
+        r = requests.get(f"{server.url.rstrip('/')}{asset}", timeout=5)
+        assert r.status_code == 200
+        assert needle in r.text
+
+
+def test_upload_convert_poll_range_and_quicksave(server: LocalMediaServer, tmp_path: Path):
+    base = server.url.rstrip("/")
+
+    # Initial state
+    st = requests.get(f"{base}/api/state", timeout=5)
+    assert st.status_code == 200
+    assert st.json()["source"] is None
+    assert st.json()["capabilities"]["ffmpeg"] is True
+
+    # Upload multipart GIF
+    gif_bytes = _make_gif_bytes()
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("clip.gif", gif_bytes, "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+    up_data = up.json()
+    assert up_data["source"]["kind"] == "gif"
+    assert up_data["source"]["frame_count"] == 3
+
+    # HTTP Range request on /media/source
+    rng = requests.get(f"{base}/media/source", headers={"Range": "bytes=0-127"}, timeout=5)
+    assert rng.status_code == 206
+    assert rng.headers["Accept-Ranges"] == "bytes"
+    assert rng.headers["Content-Range"].startswith("bytes 0-127/")
+    assert len(rng.content) == 128
+
+    # Convert asynchronously
+    conv = requests.post(
+        f"{base}/api/convert",
+        json={"width": 80, "keep_aspect": True, "quality": 70, "effort": 3},
+        timeout=5,
+    )
+    assert conv.status_code == 202
+    job_id = conv.json()["job_id"]
+
+    deadline = time.time() + 15
+    final_job = None
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            final_job = j
+            break
+        time.sleep(0.1)
+
+    assert final_job is not None
+    assert final_job["status"] == "done", final_job
+    out_meta = final_job["result"]["output"]
+    assert out_meta["width"] == 80
+    assert out_meta["file_size"] > 0
+
+    # Fetch converted WebP output
+    out_resp = requests.get(f"{base}/media/output?download=1", timeout=5)
+    assert out_resp.status_code == 200
+    assert out_resp.headers["Content-Type"] == "image/webp"
+    assert "attachment" in out_resp.headers.get("Content-Disposition", "")
+    with Image.open(io.BytesIO(out_resp.content)) as im:
+        assert im.format == "WEBP"
+        assert im.size == (80, 53)
+
+    # Quick save
+    qs = requests.post(f"{base}/api/quick-save", timeout=5)
+    assert qs.status_code == 200
+    saved_path = Path(qs.json()["saved_path"])
+    assert saved_path.is_file()
+    assert saved_path.suffix == ".webp"
+
+    # Load local file path
+    local_gif = tmp_path / "local.gif"
+    local_gif.write_bytes(gif_bytes)
+    ld = requests.post(f"{base}/api/load-local", json={"paths": [str(local_gif)]}, timeout=5)
+    assert ld.status_code == 200
+    assert ld.json()["source"]["filename"] == "local.gif"
+
+    # Clear workspace
+    cl = requests.post(f"{base}/api/clear", timeout=5)
+    assert cl.status_code == 200
+    assert cl.json()["source"] is None
+
+
+def test_default_theme_is_dark():
+    assert AppSettings().theme == "dark"
+
+
+def test_settings_respects_custom_config_path(tmp_path: Path):
+    import json
+
+    cfg = tmp_path / "custom_settings.json"
+    s = AppSettings(_config_path=cfg)
+    s.update({"theme": "dark", "filename_prefix": "demo"})
+    assert cfg.is_file()
+    raw = json.loads(cfg.read_text(encoding="utf-8"))
+    assert "_config_path" not in raw
+    assert raw["theme"] == "dark"
+    assert raw["filename_prefix"] == "demo"
+
+
+def test_output_rename_on_quicksave_and_download(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+    gif_bytes = _make_gif_bytes()
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("orig.gif", gif_bytes, "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+
+    conv = requests.post(
+        f"{base}/api/convert",
+        json={"quality": 70, "effort": 2},
+        timeout=5,
+    )
+    assert conv.status_code == 202
+    job_id = conv.json()["job_id"]
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            assert j["status"] == "done"
+            break
+        time.sleep(0.1)
+
+    # Quick save with custom name (without extension)
+    qs1 = requests.post(f"{base}/api/quick-save", json={"filename": "my_cool_clip"}, timeout=5)
+    assert qs1.status_code == 200
+    p1 = Path(qs1.json()["saved_path"])
+    assert p1.is_file()
+    assert p1.name == "my_cool_clip.webp"
+
+    # Quick save with explicit .webp suffix should not double-extend
+    qs2 = requests.post(f"{base}/api/quick-save", json={"filename": "my_cool_clip_2.webp"}, timeout=5)
+    assert qs2.status_code == 200
+    p2 = Path(qs2.json()["saved_path"])
+    assert p2.is_file()
+    assert p2.name == "my_cool_clip_2.webp"
+
+    # Browser download endpoint respects ?name=
+    dl = requests.get(f"{base}/media/output?download=1&name=renamed_anim.webp", timeout=5)
+    assert dl.status_code == 200
+    assert 'filename="renamed_anim.webp"' in dl.headers.get("Content-Disposition", "")
+
+
+def test_library_endpoints_and_auto_save_settings(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+
+    # Create folder & configure default saving to Library + auto-save + prefix naming
+    f_resp = requests.post(f"{base}/api/library/folders", json={"name": "Reactions"}, timeout=5)
+    assert f_resp.status_code == 201
+    assert f_resp.json()["folder"]["name"] == "Reactions"
+
+    s_resp = requests.post(
+        f"{base}/api/settings",
+        json={
+            "default_save_target": "library",
+            "default_library_folder": "Reactions",
+            "auto_save_on_convert": True,
+            "filename_mode": "prefix",
+            "filename_prefix": "clip",
+        },
+        timeout=5,
+    )
+    assert s_resp.status_code == 200
+    assert s_resp.json()["settings"]["default_save_target"] == "library"
+    assert s_resp.json()["suggested_name"].startswith("clip_")
+
+    # Upload GIF & convert -> should auto-save into Library/Reactions
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("auto.gif", _make_gif_bytes(), "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+
+    conv = requests.post(f"{base}/api/convert", json={"quality": 70, "effort": 2}, timeout=5)
+    assert conv.status_code == 202
+    job_id = conv.json()["job_id"]
+    deadline = time.time() + 15
+    final = None
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            final = j
+            break
+        time.sleep(0.1)
+    assert final and final["status"] == "done"
+    assert final["result"]["last_auto_saved"]["destination"] == "library"
+    assert final["result"]["last_auto_saved"]["folder"] == "Reactions"
+
+    # List library items & fetch via /media/library/
+    lib = requests.get(f"{base}/api/library?folder=Reactions", timeout=5).json()
+    assert len(lib["items"]) == 1
+    rel_path = lib["items"][0]["rel_path"]
+    media_resp = requests.get(f"{base}/media/library/{rel_path}", timeout=5)
+    assert media_resp.status_code == 200
+    assert media_resp.headers["Content-Type"] == "image/webp"
+
+    # Rename item, move to Unsorted, load back into Converter, then delete
+    ren = requests.post(
+        f"{base}/api/library/items/rename",
+        json={"rel_path": rel_path, "new_name": "fav_react"},
+        timeout=5,
+    )
+    assert ren.status_code == 200
+    new_rel = ren.json()["item"]["rel_path"]
+    assert new_rel == "Reactions/fav_react.webp"
+
+    mv = requests.post(
+        f"{base}/api/library/items/move",
+        json={"rel_path": new_rel, "target_folder": ""},
+        timeout=5,
+    )
+    assert mv.status_code == 200
+    assert mv.json()["item"]["rel_path"] == "fav_react.webp"
+
+    op = requests.post(
+        f"{base}/api/library/items/open",
+        json={"rel_path": "fav_react.webp"},
+        timeout=5,
+    )
+    assert op.status_code == 200
+    assert op.json()["source"]["kind"] == "webp"
+
+    dl_item = requests.post(
+        f"{base}/api/library/items/delete",
+        json={"rel_path": "fav_react.webp"},
+        timeout=5,
+    )
+    assert dl_item.status_code == 200
+    assert len(requests.get(f"{base}/api/library", timeout=5).json()["items"]) == 0
+
+
+def test_tutorial_flag_trim_endpoints_and_dual_save_destinations(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+
+    # Tutorial defaults to False and persists True
+    assert requests.get(f"{base}/api/state", timeout=5).json()["settings"]["has_seen_tutorial"] is False
+    upd = requests.post(f"{base}/api/settings", json={"has_seen_tutorial": True}, timeout=5)
+    assert upd.status_code == 200
+    assert upd.json()["settings"]["has_seen_tutorial"] is True
+
+    # Upload 3-frame GIF, convert, save to BOTH Library and Custom folder separately
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("trimme.gif", _make_gif_bytes(), "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+    conv = requests.post(f"{base}/api/convert", json={"quality": 70, "effort": 2}, timeout=5)
+    job_id = conv.json()["job_id"]
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            assert j["status"] == "done"
+            break
+        time.sleep(0.1)
+
+    r_lib = requests.post(
+        f"{base}/api/quick-save",
+        json={"filename": "in_lib", "destination": "library", "folder": ""},
+        timeout=5,
+    )
+    assert r_lib.status_code == 200
+    assert r_lib.json()["destination"] == "library"
+    rel = r_lib.json()["item"]["rel_path"]
+
+    r_cust = requests.post(
+        f"{base}/api/quick-save",
+        json={"filename": "in_custom", "destination": "custom"},
+        timeout=5,
+    )
+    assert r_cust.status_code == 200
+    assert r_cust.json()["destination"] == "custom"
+    assert Path(r_cust.json()["saved_path"]).is_file()
+
+    # Inspect frames & fetch frame 0 thumbnail
+    frames_meta = requests.get(f"{base}/api/library/items/frames", params={"rel_path": rel}, timeout=5)
+    assert frames_meta.status_code == 200
+    assert frames_meta.json()["frame_count"] == 3
+
+    fr = requests.get(f"{base}/media/library-frame/0", params={"rel_path": rel, "thumb": "1"}, timeout=5)
+    assert fr.status_code == 200
+    assert fr.headers["Content-Type"] == "image/webp"
+
+    # Trim [0..1] as copy via API
+    tr = requests.post(
+        f"{base}/api/library/items/trim",
+        json={"rel_path": rel, "start_frame": 0, "end_frame": 1, "replace": False, "new_name": "two_frames"},
+        timeout=5,
+    )
+    assert tr.status_code == 200
+    assert tr.json()["item"]["frame_count"] == 2
+    assert tr.json()["item"]["name"] == "two_frames.webp"
+
+
+def test_library_copy_endpoint(server: LocalMediaServer, monkeypatch, tmp_path: Path):
+    import app.server as server_mod
+
+    copied_paths: list[str] = []
+    monkeypatch.setattr(server_mod, "copy_file_to_clipboard", lambda p: copied_paths.append(p))
+
+    base = server.url.rstrip("/")
+    src_webp = tmp_path / "meme.webp"
+    Image.new("RGB", (32, 32), (10, 200, 90)).save(src_webp, format="WEBP")
+    saved = server.state.library.save_webp(str(src_webp), "meme", folder="")
+    rel = saved["item"]["rel_path"]
+
+    resp = requests.post(f"{base}/api/library/items/copy", json={"rel_path": rel}, timeout=5)
+    assert resp.status_code == 200
+    assert resp.json() == {"copied": True, "name": "meme.webp"}
+    assert len(copied_paths) == 1
+    assert Path(copied_paths[0]).name == "meme.webp"
+
+    missing = requests.post(f"{base}/api/library/items/copy", json={"rel_path": "nope.webp"}, timeout=5)
+    assert missing.status_code == 404
+
+
+def test_library_batch_move_and_delete_endpoints(server: LocalMediaServer, tmp_path: Path):
+    base = server.url.rstrip("/")
+    rels = []
+    for name in ("clip1", "clip2", "clip3"):
+        p = tmp_path / f"{name}.webp"
+        Image.new("RGB", (32, 32), (80, 120, 200)).save(p, format="WEBP")
+        rels.append(server.state.library.save_webp(str(p), name, folder="")["item"]["rel_path"])
+
+    mv = requests.post(
+        f"{base}/api/library/items/move-batch",
+        json={"rel_paths": rels[:2], "target_folder": "BatchFolder", "create_if_missing": True},
+        timeout=5,
+    )
+    assert mv.status_code == 200
+    assert mv.json()["moved_count"] == 2
+    assert mv.json()["target_folder"] == "BatchFolder"
+    assert "BatchFolder" in mv.json()["state"]["library_folders"]
+
+    moved_rels = [it["rel_path"] for it in mv.json()["items"]]
+    dl = requests.post(
+        f"{base}/api/library/items/delete-batch",
+        json={"rel_paths": moved_rels},
+        timeout=5,
+    )
+    assert dl.status_code == 200
+    assert dl.json()["deleted_count"] == 2
+    assert len(requests.get(f"{base}/api/library?folder=BatchFolder", timeout=5).json()["items"]) == 0
+
+
+def test_state_version_and_update_check_endpoint(server: LocalMediaServer):
+    from app import __version__
+
+    base = server.url.rstrip("/")
+    st = requests.get(f"{base}/api/state", timeout=5).json()
+    assert st["version"] == __version__
+    assert "github_repo" in st
+
+    upd = requests.get(f"{base}/api/update/check", timeout=5)
+    assert upd.status_code == 200
+    data = upd.json()
+    assert data["current_version"] == __version__
+    assert "update_available" in data
+
+
+def test_output_copy_endpoint(server: LocalMediaServer, monkeypatch):
+    import app.server as server_mod
+
+    copied: list[str] = []
+    monkeypatch.setattr(server_mod, "copy_file_to_clipboard", lambda p: copied.append(p))
+
+    base = server.url.rstrip("/")
+    # Before converting -> 400
+    before = requests.post(f"{base}/api/output/copy", timeout=5)
+    assert before.status_code == 400
+
+    # Upload & convert -> 200
+    up = requests.post(f"{base}/api/upload", files={"files": ("out.gif", _make_gif_bytes(), "image/gif")}, timeout=10)
+    assert up.status_code == 200
+    conv = requests.post(f"{base}/api/convert", json={"quality": 70, "effort": 2}, timeout=5)
+    job_id = conv.json()["job_id"]
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            assert j["status"] == "done"
+            break
+        time.sleep(0.1)
+
+    after = requests.post(f"{base}/api/output/copy", timeout=5)
+    assert after.status_code == 200
+    assert after.json() == {"copied": True}
+    assert len(copied) == 1
+    assert copied[0].endswith(".webp")
+
+
+def test_startup_update_settings_persistence(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+    initial = requests.get(f"{base}/api/state", timeout=5).json()["settings"]
+    assert initial["check_updates_on_startup"] is True
+    assert initial["skipped_update_version"] == ""
+
+    upd = requests.post(
+        f"{base}/api/settings",
+        json={"check_updates_on_startup": False, "skipped_update_version": "1.2.3"},
+        timeout=5,
+    )
+    assert upd.status_code == 200
+    settings = upd.json()["settings"]
+    assert settings["check_updates_on_startup"] is False
+    assert settings["skipped_update_version"] == "1.2.3"
+
+
+def test_unsupported_upload_returns_clean_error(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+    resp = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("not_media.png", b"this is definitely not an image", "image/png")},
+        timeout=5,
+    )
+    assert resp.status_code == 400
+    err = resp.json().get("error", "")
+    assert "Unsupported or unreadable media file" in err
+
+
+def test_sequence_source_id_stability_and_frame_endpoint(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+    pngs = []
+    for color in ((220, 40, 40), (40, 200, 80), (40, 100, 220)):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), color).save(buf, format="PNG")
+        pngs.append(("files", ("frame.png", buf.getvalue(), "image/png")))
+
+    up = requests.post(f"{base}/api/upload", files=pngs, timeout=10)
+    assert up.status_code == 200
+    data1 = up.json()
+    sid1 = data1["source_id"]
+    assert sid1
+    assert data1["source"]["kind"] == "sequence"
+
+    # Reorder sequence frames -> source_id must stay identical
+    upd = requests.post(
+        f"{base}/api/sequence/update",
+        json={"order": [2, 0, 1]},
+        timeout=5,
+    )
+    assert upd.status_code == 200
+    data2 = upd.json()
+    assert data2["source_id"] == sid1
+
+    # Full-res frame preview endpoint
+    frame_resp = requests.get(f"{base}/media/frame/0", timeout=5)
+    assert frame_resp.status_code == 200
+    assert frame_resp.headers["Content-Type"] == "image/png"
+    with Image.open(io.BytesIO(frame_resp.content)) as im:
+        # Original frame 2 (blue) is now at index 0
+        assert im.getpixel((10, 10)) == (40, 100, 220)
+
+    # Loading a brand new file -> source_id must change
+    gif_bytes = _make_gif_bytes()
+    up2 = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("new.gif", gif_bytes, "image/gif")},
+        timeout=10,
+    )
+    assert up2.status_code == 200
+    assert up2.json()["source_id"] != sid1

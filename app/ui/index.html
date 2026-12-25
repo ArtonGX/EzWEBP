@@ -1,0 +1,930 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EzWEBP</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <img src="logo.svg" class="brand-logo" width="22" height="22" alt="">
+          <span class="brand-name">EzWEBP</span>
+        </div>
+
+        <nav class="segmented nav-seg" role="tablist" aria-label="App view">
+          <button type="button" class="seg-btn active" id="navConverterBtn" role="tab" aria-selected="true">Converter</button>
+          <button type="button" class="seg-btn" id="navLibraryBtn" role="tab" aria-selected="false">
+            <span>Library</span>
+            <span class="nav-count" id="libraryCountBadge">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <form class="header-url-form hidden" id="headerUrlForm" autocomplete="off">
+        <input
+          type="text"
+          id="headerUrlInput"
+          class="url-input compact"
+          placeholder="Paste X / Twitter, video, or GIF URL..."
+          aria-label="Media URL"
+          spellcheck="false"
+        >
+        <button type="submit" class="btn btn-primary btn-sm" id="headerFetchBtn">Fetch</button>
+      </form>
+
+      <div class="topbar-actions">
+        <button type="button" class="update-pill hidden" id="updateNoticePill" title="A new version of EzWEBP is available">Update</button>
+
+        <button type="button" class="btn btn-ghost btn-sm" id="openBtn" title="Open local files">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+          </svg>
+          <span>Open</span>
+        </button>
+
+        <button type="button" class="icon-btn" id="helpBtn" title="Quick guide" aria-label="Quick guide">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9.5"/>
+            <path d="M9.5 9.2a2.6 2.6 0 0 1 5 .8c0 1.8-2.5 2.2-2.5 4"/>
+            <circle cx="12" cy="17.2" r="0.6" fill="currentColor"/>
+          </svg>
+        </button>
+
+        <button type="button" class="icon-btn" id="settingsBtn" title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+
+        <button type="button" class="icon-btn" id="themeBtn" title="Toggle theme" aria-label="Toggle theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Hidden file inputs for browser mode / adding frames -->
+    <input type="file" id="fileInput" multiple accept="video/*,image/*" class="hidden">
+    <input type="file" id="addFramesInput" multiple accept="image/png,image/jpeg,image/bmp,image/tiff" class="hidden">
+
+    <!-- Landing View -->
+    <main class="landing-view" id="landingView">
+      <div class="landing-card">
+        <div class="landing-head">
+          <img src="logo.svg" class="landing-logo" width="46" height="46" alt="">
+          <h1>Convert &amp; optimize WebP</h1>
+          <p class="landing-sub">Download videos or GIFs from X / Twitter and any site, resize cleanly, and save to your Library.</p>
+        </div>
+
+        <form class="hero-url-form" id="heroUrlForm" autocomplete="off">
+          <input
+            type="text"
+            id="heroUrlInput"
+            class="url-input hero"
+            placeholder="Paste X / Twitter, video, or GIF link..."
+            aria-label="Paste video or GIF link"
+            spellcheck="false"
+            autofocus
+          >
+          <button type="submit" class="btn btn-primary hero-btn" id="heroFetchBtn">Fetch</button>
+        </form>
+
+        <div class="supported-hint">X / Twitter · fxtwitter · Reddit · YouTube · TikTok · Giphy · Tenor · direct links</div>
+
+        <div class="status-banner hidden" id="landingStatus" role="status">
+          <div class="progress-track"><div class="progress-fill" id="landingProgressFill"></div></div>
+          <div class="status-text" id="landingStatusText"></div>
+        </div>
+
+        <div class="divider"><span>or</span></div>
+
+        <button type="button" class="dropzone" id="landingDropzone">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 16V4m0 0-4 4m4-4 4 4"/>
+            <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+          </svg>
+          <span class="dropzone-title">Drop video, GIF, WebP, or images</span>
+          <span class="dropzone-sub">or click to choose local files</span>
+        </button>
+      </div>
+    </main>
+
+    <!-- Active Editor View -->
+    <main class="editor-view hidden" id="editorView">
+      <!-- Left Preview Column -->
+      <section class="stage-col">
+        <div class="stage-toolbar">
+          <div class="segmented" role="tablist" aria-label="Preview mode">
+            <button type="button" class="seg-btn active" id="tabSource" role="tab" aria-selected="true">Source</button>
+            <button type="button" class="seg-btn" id="tabOutput" role="tab" aria-selected="false" disabled>WebP Output</button>
+          </div>
+
+          <div class="clip-pills hidden" id="clipPills"></div>
+
+          <div class="stage-toolbar-right">
+            <button type="button" class="icon-btn btn-bordered" id="checkerBtn" aria-pressed="false" title="Toggle transparency grid">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <rect x="1" y="1" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                <rect x="2" y="2" width="4" height="4" fill="currentColor" opacity="0.35"/>
+                <rect x="10" y="2" width="4" height="4" fill="currentColor" opacity="0.35"/>
+                <rect x="6" y="6" width="4" height="4" fill="currentColor" opacity="0.35"/>
+                <rect x="2" y="10" width="4" height="4" fill="currentColor" opacity="0.35"/>
+                <rect x="10" y="10" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              </svg>
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" id="clearBtn" title="Clear and start over">New</button>
+          </div>
+        </div>
+
+        <div class="stage-status hidden" id="stageStatus" role="status">
+          <div class="progress-track"><div class="progress-fill" id="stageProgressFill"></div></div>
+          <div class="status-text" id="stageStatusText"></div>
+        </div>
+
+        <div class="preview-canvas" id="previewCanvas">
+          <video id="previewVideo" controls muted loop playsinline class="preview-media hidden"></video>
+          <img id="previewImage" alt="Media preview" class="preview-media hidden">
+          <div class="preview-placeholder hidden" id="previewPlaceholder"></div>
+        </div>
+
+        <!-- Video Trim Bar -->
+        <div class="trim-bar hidden" id="trimBar">
+          <div class="trim-group">
+            <span class="trim-label">Start</span>
+            <input type="number" id="trimStartInput" class="input input-xs" min="0" step="0.1" value="0">
+            <button type="button" class="btn btn-ghost btn-xs" id="useStartBtn" title="Set from current video time">Set</button>
+          </div>
+
+          <div class="dual-range">
+            <div class="dual-range-track"></div>
+            <div class="dual-range-fill" id="trimFill"></div>
+            <input type="range" id="trimStartRange" min="0" max="10" step="0.05" value="0" aria-label="Trim start">
+            <input type="range" id="trimEndRange" min="0" max="10" step="0.05" value="10" aria-label="Trim end">
+          </div>
+
+          <div class="trim-group">
+            <button type="button" class="btn btn-ghost btn-xs" id="useEndBtn" title="Set from current video time">Set</button>
+            <input type="number" id="trimEndInput" class="input input-xs" min="0" step="0.1" value="0">
+            <span class="trim-label">End</span>
+          </div>
+
+          <button type="button" class="btn btn-ghost btn-xs" id="trimResetBtn" title="Reset trim">Reset</button>
+        </div>
+
+        <!-- Sequence Frame Strip -->
+        <div class="sequence-bar hidden" id="sequenceBar">
+          <div class="sequence-strip" id="sequenceStrip"></div>
+          <button type="button" class="btn btn-secondary btn-sm add-frames-btn" id="addFramesBtn">+ Add</button>
+        </div>
+
+        <!-- Comparison Footer -->
+        <footer class="compare-bar">
+          <div class="compare-item">
+            <span class="compare-label">Source</span>
+            <span class="compare-stats" id="sourceStats">—</span>
+          </div>
+          <div class="compare-arrow hidden" id="compareArrow">→</div>
+          <div class="compare-item hidden" id="outputCompareItem">
+            <span class="compare-label">WebP</span>
+            <span class="compare-stats" id="outputStats">—</span>
+          </div>
+          <span class="savings-pill hidden" id="savingsPill"></span>
+          <span class="warning-inline hidden" id="warningInline"></span>
+        </footer>
+      </section>
+
+      <!-- Right Inspector Sidebar -->
+      <aside class="inspector-col">
+        <div class="inspector-scroll">
+          <!-- Resize Group -->
+          <section class="panel-group">
+            <div class="group-header">
+              <h2>Resize</h2>
+              <span class="muted-meta" id="scaleMeta">100%</span>
+            </div>
+
+            <div class="pill-row" id="widthPills">
+              <button type="button" class="pill active" data-width="">Orig</button>
+              <button type="button" class="pill" data-width="720">720</button>
+              <button type="button" class="pill" data-width="480">480</button>
+              <button type="button" class="pill" data-width="360">360</button>
+              <button type="button" class="pill" data-width="240">240</button>
+            </div>
+
+            <div class="slider-row">
+              <input type="range" id="scaleRange" min="10" max="100" step="1" value="100" aria-label="Resize percentage">
+            </div>
+
+            <div class="dim-row">
+              <label class="dim-field">
+                <span class="dim-prefix">W</span>
+                <input type="number" id="widthInput" class="input input-sm" min="16" max="16383" placeholder="Auto">
+              </label>
+
+              <button type="button" class="icon-btn btn-bordered lock-btn active" id="aspectLockBtn" aria-pressed="true" title="Lock aspect ratio">
+                <svg class="icon-locked" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="4" y="11" width="16" height="10" rx="2"/>
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+                </svg>
+                <svg class="icon-unlocked" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="4" y="11" width="16" height="10" rx="2"/>
+                  <path d="M8 11V7a4 4 0 0 1 7.5-1.9"/>
+                </svg>
+              </button>
+
+              <label class="dim-field">
+                <span class="dim-prefix">H</span>
+                <input type="number" id="heightInput" class="input input-sm" min="16" max="16383" placeholder="Auto">
+              </label>
+            </div>
+
+            <div class="field hidden" id="fitModeField">
+              <span class="field-label">Fit mode</span>
+              <div class="segmented segmented-sm" id="fitModeSeg">
+                <button type="button" class="seg-btn active" data-fit="contain">Contain</button>
+                <button type="button" class="seg-btn" data-fit="cover">Cover</button>
+                <button type="button" class="seg-btn" data-fit="stretch">Stretch</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Optimize Group -->
+          <section class="panel-group">
+            <div class="group-header">
+              <h2>Optimize</h2>
+              <span class="muted-meta" id="qualityMeta">Quality 75</span>
+            </div>
+
+            <div class="pill-row" id="presetPills" aria-label="Optimization presets">
+              <button type="button" class="pill" data-preset="crisp">Crisp</button>
+              <button type="button" class="pill" data-preset="balanced">Balanced</button>
+              <button type="button" class="pill" data-preset="small">Small</button>
+              <button type="button" class="pill" data-preset="tiny">Tiny</button>
+            </div>
+
+            <div class="field">
+              <div class="slider-row">
+                <input type="range" id="qualityRange" min="1" max="100" step="1" value="75" aria-label="WebP quality">
+              </div>
+            </div>
+
+            <div class="field" id="fpsField">
+              <div class="field-label-row">
+                <span class="field-label">Frame rate (FPS)</span>
+                <input type="number" id="fpsInput" class="input input-xs inline-num" min="1" max="60" step="1" placeholder="Orig">
+              </div>
+              <div class="pill-row" id="fpsPills">
+                <button type="button" class="pill active" data-fps="">Orig</button>
+                <button type="button" class="pill" data-fps="24">24</button>
+                <button type="button" class="pill" data-fps="15">15</button>
+                <button type="button" class="pill" data-fps="12">12</button>
+                <button type="button" class="pill" data-fps="10">10</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="field-label">Compression effort</span>
+              <div class="segmented segmented-sm full-width" id="effortSeg">
+                <button type="button" class="seg-btn" data-effort="2">Fast</button>
+                <button type="button" class="seg-btn active" data-effort="4">Balanced</button>
+                <button type="button" class="seg-btn" data-effort="6">Max</button>
+              </div>
+            </div>
+
+            <div class="row-split">
+              <label class="switch-row">
+                <input type="checkbox" id="losslessToggle">
+                <span>Lossless</span>
+              </label>
+
+              <label class="drop-select-wrap" id="dropFramesWrap">
+                <span class="field-label-inline">Skip</span>
+                <select id="dropFramesSelect" class="select select-xs">
+                  <option value="0">Off</option>
+                  <option value="2">Every 2nd</option>
+                  <option value="3">Every 3rd</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="target-box">
+              <label class="switch-row">
+                <input type="checkbox" id="targetToggle">
+                <span class="target-title">Target file size</span>
+              </label>
+
+              <div class="target-controls hidden" id="targetControls">
+                <div class="target-input-row">
+                  <input type="number" id="targetValueInput" class="input input-sm" min="1" step="any" value="2">
+                  <div class="segmented segmented-sm" id="targetUnitSeg">
+                    <button type="button" class="seg-btn" data-unit="KB">KB</button>
+                    <button type="button" class="seg-btn active" data-unit="MB">MB</button>
+                  </div>
+                </div>
+                <div class="pill-row">
+                  <button type="button" class="pill preset-target" data-val="512" data-unit="KB">512 KB</button>
+                  <button type="button" class="pill preset-target" data-val="2" data-unit="MB">2 MB</button>
+                  <button type="button" class="pill preset-target" data-val="8" data-unit="MB">8 MB</button>
+                </div>
+                <label class="check-row">
+                  <input type="checkbox" id="autoDownscaleToggle" checked>
+                  <span>Auto-downscale if needed</span>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <!-- More Options Collapsible -->
+          <details class="panel-details" id="moreOptionsDetails">
+            <summary>More options</summary>
+            <div class="details-body">
+              <div class="field" id="speedField">
+                <span class="field-label">Playback speed</span>
+                <div class="pill-row" id="speedPills">
+                  <button type="button" class="pill" data-speed="0.5">0.5×</button>
+                  <button type="button" class="pill active" data-speed="1">1×</button>
+                  <button type="button" class="pill" data-speed="1.25">1.25×</button>
+                  <button type="button" class="pill" data-speed="1.5">1.5×</button>
+                  <button type="button" class="pill" data-speed="2">2×</button>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="field-label-row">
+                  <span class="field-label">Loop count</span>
+                  <div class="loop-controls">
+                    <select id="loopSelect" class="select select-xs">
+                      <option value="0">Infinite</option>
+                      <option value="1">Once</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                    <input type="number" id="loopCustomInput" class="input input-xs inline-num hidden" min="1" max="65535" value="3">
+                  </div>
+                </div>
+              </div>
+
+              <label class="switch-row">
+                <input type="checkbox" id="reverseToggle">
+                <span>Reverse playback</span>
+              </label>
+
+              <div class="field hidden" id="frameDelayField">
+                <div class="field-label-row">
+                  <span class="field-label">Frame delay (ms)</span>
+                  <input type="number" id="frameDelayInput" class="input input-xs inline-num" min="10" max="10000" step="10" value="100">
+                </div>
+              </div>
+
+              <div class="field hidden" id="animTrimField">
+                <span class="field-label">Trim range (seconds)</span>
+                <div class="anim-trim-row">
+                  <label class="dim-field">
+                    <span class="dim-prefix">S</span>
+                    <input type="number" id="animTrimStartInput" class="input input-sm" min="0" step="0.1" value="0">
+                  </label>
+                  <span class="trim-label">to</span>
+                  <label class="dim-field">
+                    <span class="dim-prefix">E</span>
+                    <input type="number" id="animTrimEndInput" class="input input-sm" min="0" step="0.1" placeholder="End">
+                  </label>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- Sticky Footer -->
+        <div class="inspector-footer">
+          <div class="convert-progress hidden" id="convertProgress">
+            <div class="progress-track"><div class="progress-fill" id="convertProgressFill"></div></div>
+            <div class="status-text" id="convertStatusText">Encoding...</div>
+          </div>
+          <div class="error-inline hidden" id="convertError"></div>
+
+          <button type="button" class="btn btn-primary btn-block" id="convertBtn">Convert to WebP</button>
+
+          <div class="save-actions hidden" id="saveActions">
+            <div class="rename-row">
+              <input
+                type="text"
+                id="outputNameInput"
+                class="input input-sm rename-input"
+                placeholder="Filename"
+                aria-label="Output filename"
+                spellcheck="false"
+              >
+              <span class="rename-ext">.webp</span>
+            </div>
+            <div class="save-folder-row" id="saveFolderRow">
+              <select id="saveFolderSelect" class="select select-xs save-folder-select" aria-label="Library folder">
+                <option value="">Unsorted</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm save-lib-btn" id="saveLibraryBtn">Save to Library</button>
+            </div>
+            <div class="save-btn-row save-btn-row-3">
+              <button type="button" class="btn btn-secondary btn-sm" id="copyOutputBtn" title="Copy WebP file to clipboard (paste in Discord, etc.)">Copy</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="quickSaveBtn" title="Save directly to your custom save folder">Quick Save</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="saveAsBtn">Save As…</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Library View -->
+    <main class="library-view hidden" id="libraryView">
+      <aside class="library-rail">
+        <div class="rail-section">
+          <button type="button" class="rail-item active" id="railAllBtn">
+            <span class="rail-item-label">All WebPs</span>
+            <span class="rail-count" id="railAllCount">0</span>
+          </button>
+          <button type="button" class="rail-item" id="railUnsortedBtn">
+            <span class="rail-item-label">Unsorted</span>
+            <span class="rail-count" id="railUnsortedCount">0</span>
+          </button>
+        </div>
+
+        <div class="rail-header">
+          <span>Folders</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="newFolderBtn">+ New</button>
+        </div>
+
+        <form class="new-folder-form hidden" id="newFolderForm" autocomplete="off">
+          <input type="text" id="newFolderInput" class="input input-xs new-folder-input" placeholder="Folder name..." maxlength="64">
+          <button type="submit" class="btn btn-primary btn-xs">Add</button>
+        </form>
+
+        <div class="rail-folders" id="railFoldersList"></div>
+
+        <div class="rail-footer">
+          <button type="button" class="btn btn-ghost btn-sm rail-open-btn" id="openLibraryFolderBtn">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+              <polyline points="15 3 21 3 21 9"/>
+              <line x1="10" y1="14" x2="21" y2="3"/>
+            </svg>
+            <span>Open in Explorer</span>
+          </button>
+        </div>
+      </aside>
+
+      <section class="library-main">
+        <div class="library-toolbar">
+          <h2 class="library-title" id="libraryTitle">All WebPs</h2>
+
+          <div class="library-toolbar-controls">
+            <input
+              type="search"
+              id="librarySearchInput"
+              class="input input-sm library-search"
+              placeholder="Search WebPs..."
+              aria-label="Search Library"
+            >
+            <select id="librarySortSelect" class="select select-xs library-sort" aria-label="Sort WebPs">
+              <option value="newest">Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="smallest">Smallest</option>
+              <option value="largest">Largest</option>
+              <option value="name">Name A–Z</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="librarySelectBtn">Select</button>
+            <button type="button" class="icon-btn btn-bordered" id="libraryRefreshBtn" title="Refresh Library" aria-label="Refresh Library">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10"/>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="library-bulk-bar hidden" id="libraryBulkBar">
+          <div class="bulk-left">
+            <span class="bulk-count" id="bulkCountLabel">0 selected</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="bulkSelectAllBtn">Select All</button>
+          </div>
+          <div class="bulk-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="bulkMoveBtn" disabled>Move to folder…</button>
+            <button type="button" class="btn btn-danger btn-sm" id="bulkDeleteBtn" disabled>Delete</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="bulkDoneBtn">Done</button>
+          </div>
+        </div>
+
+        <div class="library-grid-wrap">
+          <div class="library-grid" id="libraryGrid"></div>
+          <div class="library-empty hidden" id="libraryEmpty">
+            <img src="logo.svg" class="library-empty-logo" width="40" height="40" alt="">
+            <p class="library-empty-title" id="libraryEmptyTitle">No saved WebPs here yet</p>
+            <p class="library-empty-sub">Convert a video, GIF, or image sequence and click Save to Library.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-card modal-settings">
+      <div class="modal-head">
+        <h2 id="settingsModalTitle">Settings</h2>
+        <button type="button" class="icon-btn" id="closeSettingsBtn" aria-label="Close settings">×</button>
+      </div>
+
+      <div class="modal-body settings-grid">
+        <section class="modal-section">
+          <h3>Saving</h3>
+
+          <div class="field">
+            <span class="field-label">Default save destination</span>
+            <div class="segmented segmented-sm full-width" id="defaultSaveTargetSeg">
+              <button type="button" class="seg-btn active" data-target="library">Library</button>
+              <button type="button" class="seg-btn" data-target="custom">Custom folder</button>
+            </div>
+          </div>
+
+          <div class="field" id="defaultLibFolderField">
+            <span class="field-label">Default Library folder</span>
+            <select id="defaultLibFolderSelect" class="select">
+              <option value="">Unsorted</option>
+            </select>
+          </div>
+
+          <label class="switch-row">
+            <input type="checkbox" id="autoSaveToggle">
+            <span>Auto-save after converting</span>
+          </label>
+
+          <label class="switch-row">
+            <input type="checkbox" id="checkUpdatesStartupToggle" checked>
+            <span>Check for updates on startup</span>
+          </label>
+
+          <div class="field">
+            <span class="field-label">Default filename format</span>
+            <select id="filenameModeSelect" class="select">
+              <option value="original">Original name</option>
+              <option value="timestamp">Name + timestamp</option>
+              <option value="prefix">Prefix + timestamp</option>
+            </select>
+          </div>
+
+          <div class="field hidden" id="filenamePrefixField">
+            <span class="field-label">Filename prefix</span>
+            <input type="text" id="filenamePrefixInput" class="input input-sm" maxlength="40" placeholder="ezwebp">
+          </div>
+        </section>
+
+        <section class="modal-section">
+          <h3>Folders &amp; Preferences</h3>
+
+          <div class="field">
+            <span class="field-label">Library folder</span>
+            <div class="save-dir-row">
+              <input type="text" id="libraryDirInput" class="input input-sm" readonly>
+              <button type="button" class="btn btn-secondary btn-sm" id="chooseLibraryDirBtn">Browse</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Custom save folder</span>
+            <div class="save-dir-row">
+              <input type="text" id="saveDirInput" class="input input-sm" readonly>
+              <button type="button" class="btn btn-secondary btn-sm" id="chooseFolderBtn">Browse</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Browser cookies (for X / Twitter)</span>
+            <select id="cookiesSelect" class="select">
+              <option value="">None (public links only)</option>
+              <option value="chrome">Chrome</option>
+              <option value="edge">Edge</option>
+              <option value="firefox">Firefox</option>
+              <option value="brave">Brave</option>
+            </select>
+            <span class="field-hint">Used for age-restricted or login-gated posts.</span>
+          </label>
+
+          <div class="settings-bottom-row">
+            <div class="field settings-theme-field">
+              <span class="field-label">Theme</span>
+              <div class="segmented segmented-sm full-width" id="settingsThemeSeg">
+                <button type="button" class="seg-btn active" data-theme="dark">Dark</button>
+                <button type="button" class="seg-btn" data-theme="light">Light</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="field-label">Quick guide</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="settingsReplayTutBtn">Replay tutorial</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="modal-footer-updates">
+        <div class="updates-info">
+          <span class="updates-current" id="settingsCurrentVer">EzWEBP v1.0.0</span>
+          <span class="updates-status" id="updateStatusText">Check GitHub for new releases.</span>
+        </div>
+        <div class="updates-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="checkUpdatesBtn">Check for updates</button>
+          <button type="button" class="btn btn-primary btn-sm hidden" id="applyUpdateBtn">Update now</button>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <div class="credits-brand">
+          <img src="logo.svg" class="brand-logo" width="16" height="16" alt="">
+          <span>EzWEBP</span>
+          <span class="version-badge" id="settingsVersionBadge">v1.0.0</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Library Item Lightbox Modal -->
+  <div class="modal-backdrop hidden" id="lightboxModal" role="dialog" aria-modal="true" aria-label="WebP Preview">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div class="lightbox-title-wrap">
+          <h2 id="lightboxTitle">Preview</h2>
+          <span class="muted-meta" id="lightboxStats"></span>
+        </div>
+        <div class="lightbox-head-actions">
+          <button type="button" class="icon-btn btn-bordered" id="lightboxCheckerBtn" aria-pressed="false" title="Toggle transparency grid">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <rect x="1" y="1" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+              <rect x="2" y="2" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="10" y="2" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="6" y="6" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="2" y="10" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="10" y="10" width="4" height="4" fill="currentColor" opacity="0.35"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="closeLightboxBtn" aria-label="Close preview">×</button>
+        </div>
+      </div>
+
+      <div class="lightbox-stage" id="lightboxStage">
+        <img id="lightboxImage" alt="Saved WebP preview" class="preview-media">
+      </div>
+
+      <div class="lightbox-controls">
+        <div class="lightbox-rename">
+          <input type="text" id="lightboxRenameInput" class="input input-sm" placeholder="Rename WebP..." spellcheck="false">
+          <button type="button" class="btn btn-secondary btn-sm" id="lightboxRenameBtn">Rename</button>
+        </div>
+
+        <select id="lightboxMoveSelect" class="select select-xs lightbox-move" aria-label="Move to folder">
+          <option value="">Unsorted</option>
+        </select>
+
+        <div class="lightbox-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="lightboxCopyBtn">Copy</button>
+          <button type="button" class="btn btn-secondary btn-sm hidden" id="lightboxTrimBtn">Trim</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="lightboxEditBtn">Open in Converter</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="lightboxRevealBtn">Show in Folder</button>
+          <button type="button" class="btn btn-danger btn-sm" id="lightboxDeleteBtn">Delete</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Folder Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="deleteFolderModal" role="dialog" aria-modal="true" aria-labelledby="deleteFolderTitle">
+    <div class="modal-card modal-compact">
+      <div class="modal-head">
+        <h2 id="deleteFolderTitle">Delete folder?</h2>
+        <button type="button" class="icon-btn" id="closeDeleteFolderBtn" aria-label="Cancel">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-copy" id="deleteFolderCopy">Choose what to do with any WebPs inside this folder.</p>
+        <div class="modal-stack-actions">
+          <button type="button" class="btn btn-secondary btn-block" id="deleteFolderKeepBtn">Remove folder, keep WebPs in Unsorted</button>
+          <button type="button" class="btn btn-danger btn-block" id="deleteFolderAllBtn">Delete folder and all WebPs inside</button>
+          <button type="button" class="btn btn-ghost btn-block" id="deleteFolderCancelBtn">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Library WebP Trim Editor Modal -->
+  <div class="modal-backdrop hidden" id="trimModal" role="dialog" aria-modal="true" aria-labelledby="trimModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div class="lightbox-title-wrap">
+          <h2 id="trimModalTitle">Trim WebP</h2>
+          <span class="muted-meta" id="trimModalSummary"></span>
+        </div>
+        <div class="lightbox-head-actions">
+          <button type="button" class="icon-btn btn-bordered" id="trimModalCheckerBtn" aria-pressed="false" title="Toggle transparency grid">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <rect x="1" y="1" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+              <rect x="2" y="2" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="10" y="2" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="6" y="6" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="2" y="10" width="4" height="4" fill="currentColor" opacity="0.35"/>
+              <rect x="10" y="10" width="4" height="4" fill="currentColor" opacity="0.35"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="closeTrimModalBtn" aria-label="Close trim editor">×</button>
+        </div>
+      </div>
+
+      <div class="lightbox-stage" id="trimModalStage">
+        <img id="trimPreviewImg" alt="Frame preview" class="preview-media">
+      </div>
+
+      <div class="trim-editor-body">
+        <div class="trim-timeline-wrap">
+          <div class="trim-filmstrip" id="trimFilmstrip"></div>
+          <div class="trim-mask trim-mask-left" id="trimMaskLeft"></div>
+          <div class="trim-mask trim-mask-right" id="trimMaskRight"></div>
+        </div>
+
+        <div class="trim-scrubber-row">
+          <div class="trim-nudge">
+            <span class="trim-label" id="trimStartLabel">Start #1</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="trimStartDecBtn" title="Previous frame">−1</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="trimStartIncBtn" title="Next frame">+1</button>
+          </div>
+
+          <div class="dual-range">
+            <div class="dual-range-track"></div>
+            <div class="dual-range-fill" id="trimModalFill"></div>
+            <input type="range" id="trimModalStartRange" min="0" max="1" step="1" value="0" aria-label="Start frame">
+            <input type="range" id="trimModalEndRange" min="0" max="1" step="1" value="1" aria-label="End frame">
+          </div>
+
+          <div class="trim-nudge">
+            <button type="button" class="btn btn-ghost btn-xs" id="trimEndDecBtn" title="Previous frame">−1</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="trimEndIncBtn" title="Next frame">+1</button>
+            <span class="trim-label" id="trimEndLabel">End #1</span>
+          </div>
+
+          <button type="button" class="btn btn-secondary btn-xs" id="trimPlayBtn">Play</button>
+        </div>
+
+        <div class="trim-save-bar">
+          <div class="rename-row trim-copy-name">
+            <input type="text" id="trimCopyNameInput" class="input input-sm rename-input" placeholder="Trimmed copy name" spellcheck="false">
+            <span class="rename-ext">.webp</span>
+          </div>
+          <div class="trim-save-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="trimSaveCopyBtn">Save as Copy</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="trimReplaceBtn">Replace Original</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="trimCancelBtn">Cancel</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- First-Startup Tutorial Modal -->
+  <div class="modal-backdrop hidden" id="tutorialModal" role="dialog" aria-modal="true" aria-labelledby="tutorialTitle">
+    <div class="modal-card tutorial-card">
+      <div class="modal-head">
+        <div class="brand">
+          <img src="logo.svg" class="brand-logo" width="20" height="20" alt="">
+          <h2 id="tutorialTitle">Welcome to EzWEBP</h2>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="tutorialSkipBtn">Skip</button>
+      </div>
+
+      <div class="tutorial-body">
+        <div class="tutorial-step" data-step="0">
+          <div class="tutorial-badge">Step 1 of 4</div>
+          <h3>Grab videos, GIFs, or images</h3>
+          <p>Paste any <strong>X / Twitter</strong>, Reddit, YouTube, TikTok, Giphy, or direct media link — or drag and drop local videos, GIFs, and PNG sequences right onto the window.</p>
+          <p class="tutorial-tip">Tip: For age-restricted or login-gated X posts, pick your browser under <strong>Settings → Browser cookies</strong>.</p>
+        </div>
+
+        <div class="tutorial-step hidden" data-step="1">
+          <div class="tutorial-badge">Step 2 of 4</div>
+          <h3>Resize &amp; shrink effortlessly</h3>
+          <p>Use the <strong>Resize % slider</strong> or width pills, pick a 1-click preset (<strong>Crisp</strong>, <strong>Balanced</strong>, <strong>Small</strong>, <strong>Tiny</strong>), or enable <strong>Target file size</strong> to automatically hit an exact KB/MB cap.</p>
+        </div>
+
+        <div class="tutorial-step hidden" data-step="2">
+          <div class="tutorial-badge">Step 3 of 4</div>
+          <h3>Copy or save your way</h3>
+          <p>Rename your WebP right below the Convert button, then choose:</p>
+          <ul class="tutorial-list">
+            <li><strong>Save to Library</strong> — organize directly into a Library folder.</li>
+            <li><strong>Copy</strong> — paste the animated WebP straight into Discord (<kbd>Ctrl+V</kbd>).</li>
+            <li><strong>Quick Save</strong> — save straight to your custom folder.</li>
+            <li><strong>Save As…</strong> — pick any destination on your PC.</li>
+          </ul>
+        </div>
+
+        <div class="tutorial-step hidden" data-step="3">
+          <div class="tutorial-badge">Step 4 of 4</div>
+          <h3>Manage &amp; trim inside Library</h3>
+          <p>In the <strong>Library</strong> tab you can create folders, inline-rename cards, use <strong>Select</strong> mode to bulk move or create folders, click <strong>Copy</strong> to paste anywhere, and click <strong>Trim</strong> on any animated WebP for a frame-by-frame editor.</p>
+          <p class="tutorial-tip">You can replay this guide anytime with the <strong>?</strong> button in the top bar.</p>
+        </div>
+      </div>
+
+      <div class="tutorial-footer">
+        <div class="tutorial-dots" id="tutorialDots">
+          <span class="tut-dot active"></span>
+          <span class="tut-dot"></span>
+          <span class="tut-dot"></span>
+          <span class="tut-dot"></span>
+        </div>
+        <div class="tutorial-nav">
+          <button type="button" class="btn btn-ghost btn-sm hidden" id="tutorialBackBtn">Back</button>
+          <button type="button" class="btn btn-primary btn-sm" id="tutorialNextBtn">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Move Selected WebPs Modal -->
+  <div class="modal-backdrop hidden" id="moveModal" role="dialog" aria-modal="true" aria-labelledby="moveModalTitle">
+    <div class="modal-card modal-compact">
+      <div class="modal-head">
+        <h2 id="moveModalTitle">Move WebPs</h2>
+        <button type="button" class="icon-btn" id="closeMoveModalBtn" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body move-modal-body">
+        <div class="move-folder-list" id="moveFolderList"></div>
+
+        <div class="divider"><span>or create new folder</span></div>
+
+        <form class="move-create-form" id="moveNewFolderForm" autocomplete="off">
+          <input
+            type="text"
+            id="moveNewFolderInput"
+            class="input input-sm"
+            placeholder="New folder name..."
+            maxlength="64"
+            spellcheck="false"
+          >
+          <button type="submit" class="btn btn-primary btn-sm" id="moveCreateBtn">Create &amp; Move</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Startup Update Available Modal -->
+  <div class="modal-backdrop hidden" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+    <div class="modal-card modal-compact">
+      <div class="modal-head">
+        <div class="brand">
+          <img src="logo.svg" class="brand-logo" width="20" height="20" alt="">
+          <h2 id="updateModalTitle">Update available</h2>
+        </div>
+        <button type="button" class="icon-btn" id="closeUpdateModalBtn" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body update-modal-body">
+        <div class="update-version-row">
+          <span class="update-ver-pill" id="updateModalVersions">v1.0.0 → v1.0.1</span>
+        </div>
+        <p class="modal-copy" id="updateModalMessage">A newer version of EzWEBP is available on GitHub.</p>
+        <pre class="update-notes hidden" id="updateModalNotes"></pre>
+        <div class="convert-progress hidden" id="updateModalProgress">
+          <div class="progress-track"><div class="progress-fill" id="updateModalProgressFill"></div></div>
+          <div class="status-text" id="updateModalStatus">Updating...</div>
+        </div>
+        <div class="modal-stack-actions">
+          <button type="button" class="btn btn-primary btn-block" id="updateModalApplyBtn">Update now</button>
+          <div class="update-secondary-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="updateModalLaterBtn">Later</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="updateModalSkipBtn">Skip this version</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Window Drag Overlay -->
+  <div class="drag-overlay hidden" id="dragOverlay">
+    <div class="drag-overlay-card">
+      <span>Drop video, GIF, WebP, or images to open</span>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast" role="status" aria-live="polite">
+    <span id="toastText"></span>
+    <button type="button" class="toast-action hidden" id="toastActionBtn"></button>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

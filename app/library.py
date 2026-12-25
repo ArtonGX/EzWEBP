@@ -1,0 +1,454 @@
+"""Filesystem-backed folder Library for organizing and managing saved WebP files."""
+
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import threading
+import uuid
+from pathlib import Path
+from typing import Callable, Optional
+
+from PIL import Image
+
+from app.media_info import probe_media, read_webp_frame_durations
+from app.paths import make_unique_save_path
+
+_RESERVED_WIN_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def sanitize_folder_name(name: str) -> str:
+    """Validate and return a safe single-level Windows folder name."""
+    raw = (name or "").strip()
+    if not raw or raw in (".", ".."):
+        raise ValueError("Please enter a valid folder name.")
+    if any(sep in raw for sep in ("/", "\\")):
+        raise ValueError("Folder names cannot contain slashes.")
+    if ".." in raw:
+        raise ValueError("Invalid folder name.")
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32 and ch not in '<>:"|?*').strip(" .")
+    if not cleaned:
+        raise ValueError("Folder name contains only invalid characters.")
+    if cleaned.upper() in _RESERVED_WIN_NAMES:
+        raise ValueError(f"'{cleaned}' is a reserved Windows name.")
+    return cleaned[:64]
+
+
+def sanitize_file_stem(name: str) -> str:
+    """Validate and return a safe .webp filename stem (without extension)."""
+    raw = (name or "").strip()
+    if raw.lower().endswith(".webp"):
+        raw = raw[:-5].strip()
+    if not raw or any(sep in raw for sep in ("/", "\\")) or raw in (".", ".."):
+        raise ValueError("Please enter a valid filename.")
+    cleaned = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in raw).strip(" .")
+    if len(cleaned) > 80:
+        cleaned = cleaned[:80].rstrip(" ._")
+    if not cleaned:
+        raise ValueError("Filename contains only invalid characters.")
+    if cleaned.upper() in _RESERVED_WIN_NAMES:
+        raise ValueError(f"'{cleaned}' is a reserved Windows name.")
+    return cleaned
+
+
+class LibraryManager:
+    """Manages real OS folders and .webp files under the configured Library root."""
+
+    def __init__(self, get_root_fn: Callable[[], Path]) -> None:
+        self._get_root_fn = get_root_fn
+        self._lock = threading.RLock()
+        self._meta_cache: dict[tuple[str, int, int], dict] = {}
+
+    def ensure_root(self) -> Path:
+        root = Path(self._get_root_fn()).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _safe_folder_path(self, folder: str, must_exist: bool = False) -> Path:
+        root = self.ensure_root()
+        clean = (folder or "").strip()
+        if not clean:
+            return root
+        valid_name = sanitize_folder_name(clean)
+        candidate = (root / valid_name).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("Invalid folder path.") from exc
+        if candidate == root:
+            return root
+        if must_exist and not candidate.is_dir():
+            raise FileNotFoundError(f"Folder '{valid_name}' not found.")
+        return candidate
+
+    def resolve_item_path(self, rel_path: str) -> Path:
+        """Resolve a library-relative POSIX path to an existing .webp file safely."""
+        root = self.ensure_root()
+        raw = (rel_path or "").strip().replace("\\", "/").lstrip("/")
+        if not raw or ".." in raw.split("/"):
+            raise ValueError("Invalid library item path.")
+        candidate = (root / raw).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("Access outside Library folder is not allowed.") from exc
+        if not candidate.is_file() or candidate.suffix.lower() != ".webp":
+            raise FileNotFoundError("Saved WebP not found in Library.")
+        return candidate
+
+    def _probe_cached(self, file_path: Path, folder_name: str) -> dict:
+        stat = file_path.stat()
+        key = (str(file_path), stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            cached = self._meta_cache.get(key)
+        if cached is not None:
+            out = dict(cached)
+            out["folder"] = folder_name
+            out["rel_path"] = f"{folder_name}/{file_path.name}" if folder_name else file_path.name
+            return out
+
+        width, height, frame_count, duration, fps, is_animated = 0, 0, 1, None, None, False
+        try:
+            info = probe_media(str(file_path))
+            width = info.width
+            height = info.height
+            frame_count = info.frame_count
+            duration = info.duration
+            fps = info.fps
+            is_animated = info.is_animated
+        except Exception:
+            pass
+
+        meta = {
+            "name": file_path.name,
+            "stem": file_path.stem,
+            "file_size": stat.st_size,
+            "modified_at": round(stat.st_mtime, 3),
+            "width": width,
+            "height": height,
+            "frame_count": frame_count,
+            "duration": duration,
+            "fps": fps,
+            "is_animated": is_animated,
+        }
+        with self._lock:
+            self._meta_cache[key] = meta
+        out = dict(meta)
+        out["folder"] = folder_name
+        out["rel_path"] = f"{folder_name}/{file_path.name}" if folder_name else file_path.name
+        return out
+
+    def list_folders(self) -> dict:
+        root = self.ensure_root()
+        root_count = sum(1 for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+        folders: list[dict] = []
+        total_count = root_count
+        for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_dir() and not entry.name.startswith("."):
+                count = sum(1 for p in entry.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+                folders.append({"name": entry.name, "count": count})
+                total_count += count
+        return {
+            "library_dir": str(root),
+            "folders": folders,
+            "root_count": root_count,
+            "total_count": total_count,
+        }
+
+    def create_folder(self, name: str) -> dict:
+        safe = sanitize_folder_name(name)
+        target = self._safe_folder_path(safe)
+        if target.exists():
+            raise ValueError(f"Folder '{safe}' already exists.")
+        target.mkdir(parents=True, exist_ok=False)
+        return {"name": safe, "count": 0}
+
+    def rename_folder(self, old_name: str, new_name: str) -> dict:
+        old_dir = self._safe_folder_path(old_name, must_exist=True)
+        root = self.ensure_root()
+        if old_dir == root:
+            raise ValueError("Cannot rename the root Library folder.")
+        safe_new = sanitize_folder_name(new_name)
+        new_dir = self._safe_folder_path(safe_new)
+        if new_dir == old_dir:
+            count = sum(1 for p in old_dir.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+            return {"name": old_dir.name, "count": count}
+        if new_dir.exists() and new_dir.name.lower() != old_dir.name.lower():
+            raise ValueError(f"Folder '{safe_new}' already exists.")
+        old_dir.rename(new_dir)
+        count = sum(1 for p in new_dir.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+        return {"name": safe_new, "count": count}
+
+    def delete_folder(self, name: str, keep_files: bool = True) -> dict:
+        target = self._safe_folder_path(name, must_exist=True)
+        root = self.ensure_root()
+        if target == root:
+            raise ValueError("Cannot delete the root Library folder.")
+        moved = 0
+        deleted = 0
+        if keep_files:
+            for entry in list(target.iterdir()):
+                if entry.is_file() and entry.suffix.lower() == ".webp":
+                    dest = make_unique_save_path(str(root), entry.stem, ".webp")
+                    shutil.move(str(entry), dest)
+                    moved += 1
+            shutil.rmtree(target, ignore_errors=False)
+        else:
+            deleted = sum(1 for p in target.iterdir() if p.is_file() and p.suffix.lower() == ".webp")
+            shutil.rmtree(target, ignore_errors=False)
+        return {"deleted_folder": target.name, "moved_files": moved, "deleted_files": deleted}
+
+    def list_items(
+        self,
+        folder: Optional[str] = "__all__",
+        query: str = "",
+        sort: str = "newest",
+    ) -> list[dict]:
+        root = self.ensure_root()
+        items: list[dict] = []
+
+        if folder == "__all__" or folder is None:
+            for p in root.iterdir():
+                if p.is_file() and p.suffix.lower() == ".webp":
+                    items.append(self._probe_cached(p, ""))
+            for sub in sorted(root.iterdir(), key=lambda x: x.name.lower()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    for p in sub.iterdir():
+                        if p.is_file() and p.suffix.lower() == ".webp":
+                            items.append(self._probe_cached(p, sub.name))
+        elif folder == "":
+            for p in root.iterdir():
+                if p.is_file() and p.suffix.lower() == ".webp":
+                    items.append(self._probe_cached(p, ""))
+        else:
+            target = self._safe_folder_path(folder, must_exist=True)
+            for p in target.iterdir():
+                if p.is_file() and p.suffix.lower() == ".webp":
+                    items.append(self._probe_cached(p, target.name))
+
+        q = (query or "").strip().lower()
+        if q:
+            items = [
+                it for it in items
+                if q in it["name"].lower() or q in it["folder"].lower()
+            ]
+
+        sort_key = (sort or "newest").lower()
+        if sort_key == "oldest":
+            items.sort(key=lambda x: x["modified_at"])
+        elif sort_key == "smallest":
+            items.sort(key=lambda x: x["file_size"])
+        elif sort_key == "largest":
+            items.sort(key=lambda x: x["file_size"], reverse=True)
+        elif sort_key == "name":
+            items.sort(key=lambda x: x["name"].lower())
+        else:
+            items.sort(key=lambda x: x["modified_at"], reverse=True)
+        return items
+
+    def save_webp(self, src_path: str, filename: str, folder: str = "") -> dict:
+        if not src_path or not os.path.isfile(src_path):
+            raise FileNotFoundError("Source WebP file not found.")
+        target_dir = self._safe_folder_path(folder, must_exist=False)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stem = sanitize_file_stem(filename)
+        dest_str = make_unique_save_path(str(target_dir), stem, ".webp")
+        shutil.copy2(src_path, dest_str)
+        dest_path = Path(dest_str)
+        root = self.ensure_root()
+        folder_name = "" if target_dir == root else target_dir.name
+        item = self._probe_cached(dest_path, folder_name)
+        return {"saved_path": str(dest_path), "item": item}
+
+    def rename_item(self, rel_path: str, new_name: str) -> dict:
+        src = self.resolve_item_path(rel_path)
+        new_stem = sanitize_file_stem(new_name)
+        dest = src.parent / f"{new_stem}.webp"
+        if dest == src:
+            root = self.ensure_root()
+            folder_name = "" if src.parent == root else src.parent.name
+            return self._probe_cached(src, folder_name)
+        if dest.exists() and dest.name.lower() != src.name.lower():
+            raise ValueError(f"A file named '{new_stem}.webp' already exists in this folder.")
+        src.rename(dest)
+        root = self.ensure_root()
+        folder_name = "" if dest.parent == root else dest.parent.name
+        return self._probe_cached(dest, folder_name)
+
+    def move_item(self, rel_path: str, target_folder: str) -> dict:
+        src = self.resolve_item_path(rel_path)
+        dest_dir = self._safe_folder_path(target_folder, must_exist=False)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if dest_dir == src.parent:
+            root = self.ensure_root()
+            folder_name = "" if src.parent == root else src.parent.name
+            return self._probe_cached(src, folder_name)
+        dest_str = make_unique_save_path(str(dest_dir), src.stem, ".webp")
+        shutil.move(str(src), dest_str)
+        dest = Path(dest_str)
+        root = self.ensure_root()
+        folder_name = "" if dest_dir == root else dest_dir.name
+        return self._probe_cached(dest, folder_name)
+
+    def delete_item(self, rel_path: str) -> bool:
+        src = self.resolve_item_path(rel_path)
+        src.unlink()
+        return True
+
+    def move_items(
+        self,
+        rel_paths: list[str],
+        target_folder: str,
+        create_if_missing: bool = False,
+    ) -> dict:
+        """Move multiple saved WebPs into `target_folder`, optionally creating the folder first."""
+        if not rel_paths:
+            raise ValueError("No WebPs selected.")
+        clean_folder = (target_folder or "").strip()
+        if clean_folder:
+            clean_folder = sanitize_folder_name(clean_folder)
+            dest_dir = self._safe_folder_path(clean_folder, must_exist=not create_if_missing)
+            if create_if_missing:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+        moved: list[dict] = []
+        for rp in rel_paths:
+            try:
+                moved.append(self.move_item(str(rp), clean_folder))
+            except FileNotFoundError:
+                continue
+        return {"items": moved, "moved_count": len(moved), "target_folder": clean_folder}
+
+    def delete_items(self, rel_paths: list[str]) -> dict:
+        """Delete multiple saved WebPs from the Library."""
+        if not rel_paths:
+            raise ValueError("No WebPs selected.")
+        deleted = 0
+        for rp in rel_paths:
+            try:
+                self.delete_item(str(rp))
+                deleted += 1
+            except FileNotFoundError:
+                continue
+        return {"deleted_count": deleted}
+
+    def inspect_item_frames(self, rel_path: str) -> dict:
+        """Return frame metadata, exact per-frame durations, and sampled filmstrip indices."""
+        src = self.resolve_item_path(rel_path)
+        root = self.ensure_root()
+        folder_name = "" if src.parent == root else src.parent.name
+        with Image.open(src) as im:
+            width, height = im.size
+            n_frames = int(getattr(im, "n_frames", 1) or 1)
+        webp_durs = read_webp_frame_durations(str(src))
+        durations_ms: list[int] = []
+        for idx in range(n_frames):
+            dur = webp_durs[idx] if idx < len(webp_durs) else 100
+            durations_ms.append(max(10, int(dur)))
+        total_ms = sum(durations_ms)
+        max_thumbs = 16
+        if n_frames <= max_thumbs:
+            filmstrip_indices = list(range(n_frames))
+        else:
+            step = (n_frames - 1) / (max_thumbs - 1)
+            filmstrip_indices = sorted({round(i * step) for i in range(max_thumbs)})
+        return {
+            "rel_path": f"{folder_name}/{src.name}" if folder_name else src.name,
+            "name": src.name,
+            "stem": src.stem,
+            "folder": folder_name,
+            "width": width,
+            "height": height,
+            "frame_count": n_frames,
+            "durations_ms": durations_ms,
+            "total_duration_ms": total_ms,
+            "filmstrip_indices": filmstrip_indices,
+        }
+
+    def render_item_frame(self, rel_path: str, frame_index: int, max_dim: int = 720) -> bytes:
+        """Render a single frame from a saved Library WebP as WebP bytes."""
+        src = self.resolve_item_path(rel_path)
+        with Image.open(src) as im:
+            n_frames = int(getattr(im, "n_frames", 1) or 1)
+            idx = max(0, min(int(frame_index), n_frames - 1))
+            im.seek(idx)
+            frame = im.copy().convert("RGBA")
+        if max_dim and max_dim > 0 and max(frame.size) > max_dim:
+            frame.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        frame.save(buf, format="WEBP", quality=78, method=2)
+        frame.close()
+        return buf.getvalue()
+
+    def trim_item(
+        self,
+        rel_path: str,
+        start_frame: int,
+        end_frame: int,
+        replace: bool = False,
+        new_name: Optional[str] = None,
+    ) -> dict:
+        """Trim a saved Library WebP to `[start_frame, end_frame]` inclusive."""
+        src = self.resolve_item_path(rel_path)
+        root = self.ensure_root()
+        folder_name = "" if src.parent == root else src.parent.name
+        webp_durs = read_webp_frame_durations(str(src))
+
+        kept_frames: list[Image.Image] = []
+        kept_durations: list[int] = []
+        with Image.open(src) as im:
+            n_frames = int(getattr(im, "n_frames", 1) or 1)
+            s = int(start_frame)
+            e = int(end_frame)
+            if s < 0 or e >= n_frames or s > e:
+                raise ValueError(f"Invalid trim range: {s}..{e} for {n_frames} frame(s).")
+            for idx in range(s, e + 1):
+                im.seek(idx)
+                kept_frames.append(im.copy().convert("RGBA"))
+                dur = webp_durs[idx] if idx < len(webp_durs) else 100
+                kept_durations.append(max(10, int(dur)))
+
+        def _write_webp(dest: Path) -> None:
+            if len(kept_frames) == 1:
+                kept_frames[0].save(dest, format="WEBP", quality=85, method=4)
+            else:
+                kept_frames[0].save(
+                    dest,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=kept_frames[1:],
+                    duration=kept_durations,
+                    loop=0,
+                    quality=85,
+                    method=4,
+                    minimize_size=True,
+                    allow_mixed=True,
+                )
+
+        try:
+            if replace:
+                tmp_dest = src.parent / f".trim_{uuid.uuid4().hex[:8]}.webp"
+                try:
+                    _write_webp(tmp_dest)
+                    os.replace(str(tmp_dest), str(src))
+                except Exception:
+                    if tmp_dest.exists():
+                        tmp_dest.unlink(missing_ok=True)
+                    raise
+                dest_path = src
+            else:
+                raw_name = (new_name or "").strip() or f"{src.stem}_trimmed"
+                stem = sanitize_file_stem(raw_name)
+                dest_str = make_unique_save_path(str(src.parent), stem, ".webp")
+                dest_path = Path(dest_str)
+                _write_webp(dest_path)
+        finally:
+            for f in kept_frames:
+                f.close()
+
+        item = self._probe_cached(dest_path, folder_name)
+        return {"saved_path": str(dest_path), "item": item}

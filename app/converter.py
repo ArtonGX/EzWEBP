@@ -1,0 +1,779 @@
+"""Video, GIF, WebP, image, and image-sequence to optimized WebP converter."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+from PIL import Image, ImageOps
+
+from app.media_info import MediaInfo, probe_media, read_webp_frame_durations
+from app.paths import (
+    SessionWorkspace,
+    _subprocess_kwargs,
+    ffmpeg_supports_libwebp,
+    get_ffmpeg_path,
+)
+
+ProgressCallback = Callable[[float, str], None]
+
+MIN_DIM = 16
+MAX_DIM = 16383
+
+
+@dataclass
+class ConvertOptions:
+    # Resizing
+    width: Optional[int] = None
+    height: Optional[int] = None
+    keep_aspect: bool = True
+    fit_mode: str = "contain"  # "contain" | "stretch" | "cover"
+
+    # Optimization
+    quality: int = 75
+    effort: int = 4  # 0..6 (UI: Fast=2, Balanced=4, Max=6)
+    lossless: bool = False
+    fps: Optional[float] = None
+    drop_every: int = 0  # 0=off, 2=drop every 2nd, 3=drop every 3rd
+    target_kb: Optional[int] = None
+    auto_downscale: bool = True
+
+    # Timing & Playback
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    speed: float = 1.0
+    loop: int = 0
+    reverse: bool = False
+    frame_delay_ms: int = 100
+    frame_order: Optional[list[int]] = None
+    frame_delays: Optional[list[int]] = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ConvertOptions":
+        def _opt_int(val, minimum=None, maximum=None) -> Optional[int]:
+            if val is None or val == "":
+                return None
+            n = int(round(float(val)))
+            if minimum is not None:
+                n = max(minimum, n)
+            if maximum is not None:
+                n = min(maximum, n)
+            return n
+
+        def _opt_float(val, minimum=None, maximum=None) -> Optional[float]:
+            if val is None or val == "":
+                return None
+            f = float(val)
+            if minimum is not None:
+                f = max(minimum, f)
+            if maximum is not None:
+                f = min(maximum, f)
+            return f
+
+        fit_mode = str(data.get("fit_mode") or "contain").lower()
+        if fit_mode not in ("contain", "stretch", "cover"):
+            fit_mode = "contain"
+
+        drop_every = _opt_int(data.get("drop_every"), 0, 10) or 0
+        if drop_every == 1:
+            drop_every = 0
+
+        frame_order_raw = data.get("frame_order")
+        frame_order = [int(x) for x in frame_order_raw] if isinstance(frame_order_raw, list) else None
+        frame_delays_raw = data.get("frame_delays")
+        frame_delays = (
+            [max(10, int(round(float(x)))) for x in frame_delays_raw]
+            if isinstance(frame_delays_raw, list)
+            else None
+        )
+
+        return cls(
+            width=_opt_int(data.get("width"), MIN_DIM, MAX_DIM),
+            height=_opt_int(data.get("height"), MIN_DIM, MAX_DIM),
+            keep_aspect=bool(data.get("keep_aspect", True)),
+            fit_mode=fit_mode,
+            quality=_opt_int(data.get("quality", 75), 1, 100) or 75,
+            effort=_opt_int(data.get("effort", 4), 0, 6) if data.get("effort") is not None else 4,
+            lossless=bool(data.get("lossless", False)),
+            fps=_opt_float(data.get("fps"), 1.0, 60.0),
+            drop_every=drop_every,
+            target_kb=_opt_int(data.get("target_kb"), 10, 1024 * 512),
+            auto_downscale=bool(data.get("auto_downscale", True)),
+            start_time=_opt_float(data.get("start_time"), 0.0),
+            end_time=_opt_float(data.get("end_time"), 0.0),
+            speed=_opt_float(data.get("speed", 1.0), 0.1, 8.0) or 1.0,
+            loop=max(0, _opt_int(data.get("loop", 0), 0, 65535) or 0),
+            reverse=bool(data.get("reverse", False)),
+            frame_delay_ms=_opt_int(data.get("frame_delay_ms", 100), 10, 10000) or 100,
+            frame_order=frame_order,
+            frame_delays=frame_delays,
+        )
+
+
+@dataclass
+class ConvertResult:
+    output_path: str
+    width: int
+    height: int
+    file_size: int
+    original_size: int
+    savings_pct: float
+    duration: Optional[float]
+    fps: Optional[float]
+    frame_count: int
+    final_quality: int
+    used_scale_factor: float
+    encoder_used: str
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _clamp_dim(val: int) -> int:
+    return max(MIN_DIM, min(MAX_DIM, int(val)))
+
+
+def compute_target_dimensions(
+    src_w: int,
+    src_h: int,
+    req_w: Optional[int],
+    req_h: Optional[int],
+    keep_aspect: bool = True,
+) -> tuple[int, int]:
+    """Compute target (width, height) clamped to WebP limits (16..16383)."""
+    if src_w <= 0 or src_h <= 0:
+        return (MIN_DIM, MIN_DIM)
+
+    if req_w is None and req_h is None:
+        return (_clamp_dim(src_w), _clamp_dim(src_h))
+
+    if not keep_aspect:
+        w = _clamp_dim(req_w if req_w is not None else src_w)
+        h = _clamp_dim(req_h if req_h is not None else src_h)
+        return (w, h)
+
+    aspect = src_w / src_h
+    if req_w is not None and req_h is not None:
+        # Fit inside the requested bounding box preserving aspect ratio
+        scale = min(req_w / src_w, req_h / src_h)
+        w = _clamp_dim(round(src_w * scale))
+        h = _clamp_dim(round(src_h * scale))
+        return (w, h)
+    if req_w is not None:
+        w = _clamp_dim(req_w)
+        h = _clamp_dim(round(w / aspect))
+        return (w, h)
+    assert req_h is not None
+    h = _clamp_dim(req_h)
+    w = _clamp_dim(round(h * aspect))
+    return (w, h)
+
+
+def _fit_frame(img: Image.Image, target_w: int, target_h: int, fit_mode: str) -> Image.Image:
+    """Resize/crop/pad an RGBA frame to `(target_w, target_h)`."""
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    if img.size == (target_w, target_h):
+        return img
+    if fit_mode == "stretch":
+        return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    if fit_mode == "cover":
+        return ImageOps.fit(img, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    # "contain": preserve aspect ratio and pad with transparency
+    contained = ImageOps.contain(img, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    if contained.size == (target_w, target_h):
+        return contained
+    canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    offset_x = (target_w - contained.width) // 2
+    offset_y = (target_h - contained.height) // 2
+    canvas.paste(contained, (offset_x, offset_y), contained)
+    return canvas
+
+
+def _apply_drop_every(
+    frames: list[Image.Image], durations: list[int], drop_every: int
+) -> tuple[list[Image.Image], list[int]]:
+    """Drop every Nth frame while adding its duration to the preceding kept frame."""
+    if drop_every < 2 or len(frames) <= 1:
+        return frames, durations
+    kept_frames: list[Image.Image] = []
+    kept_durations: list[int] = []
+    for idx, (frame, dur) in enumerate(zip(frames, durations)):
+        if idx > 0 and ((idx + 1) % drop_every == 0):
+            kept_durations[-1] += dur
+        else:
+            kept_frames.append(frame)
+            kept_durations.append(dur)
+    return kept_frames, kept_durations
+
+
+def _apply_fps_cap(
+    frames: list[Image.Image], durations: list[int], target_fps: Optional[float]
+) -> tuple[list[Image.Image], list[int]]:
+    """Thin out frames to roughly match target_fps while preserving total duration."""
+    if not target_fps or target_fps <= 0 or len(frames) <= 1:
+        return frames, durations
+    min_frame_ms = 1000.0 / target_fps
+    kept_frames: list[Image.Image] = [frames[0]]
+    kept_durations: list[int] = [durations[0]]
+    accum_since_keep = float(durations[0])
+
+    for frame, dur in zip(frames[1:], durations[1:]):
+        if accum_since_keep + 0.5 < min_frame_ms:
+            kept_durations[-1] += dur
+            accum_since_keep += dur
+        else:
+            kept_frames.append(frame)
+            kept_durations.append(dur)
+            accum_since_keep = float(dur)
+
+    if len(kept_frames) < 1:
+        return [frames[0]], [sum(durations)]
+    return kept_frames, kept_durations
+
+
+def _save_pillow_webp(
+    frames: list[Image.Image],
+    durations: list[int],
+    output_path: str,
+    quality: int,
+    effort: int,
+    lossless: bool,
+    loop: int,
+) -> None:
+    if not frames:
+        raise ValueError("No frames to encode.")
+
+    os.makedirs(Path(output_path).parent, exist_ok=True)
+    if len(frames) == 1:
+        save_kwargs = {
+            "format": "WEBP",
+            "quality": int(quality),
+            "method": int(effort),
+            "lossless": bool(lossless),
+        }
+        frames[0].save(output_path, **save_kwargs)
+        return
+
+    safe_durations = [max(10, int(round(d))) for d in durations]
+    save_kwargs = {
+        "format": "WEBP",
+        "save_all": True,
+        "append_images": frames[1:],
+        "duration": safe_durations,
+        "loop": int(loop),
+        "quality": int(quality),
+        "method": int(effort),
+        "lossless": bool(lossless),
+        "minimize_size": True,
+    }
+    if not lossless:
+        save_kwargs["allow_mixed"] = True
+    frames[0].save(output_path, **save_kwargs)
+
+
+def _trim_args(source: MediaInfo, opts: ConvertOptions) -> tuple[Optional[float], Optional[float]]:
+    start = opts.start_time if (opts.start_time is not None and opts.start_time > 0) else None
+    end = opts.end_time if (opts.end_time is not None and opts.end_time > 0) else None
+    if source.duration and start is not None and start >= source.duration:
+        start = None
+    if start is not None and end is not None and end <= start:
+        end = None
+    if source.duration and end is not None and end >= source.duration - 0.02:
+        end = None
+    duration = None
+    if end is not None:
+        duration = end - (start or 0.0)
+        if duration <= 0.05:
+            duration = None
+    return start, duration
+
+
+def _encode_video_ffmpeg(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    output_path: str,
+    target_w: int,
+    target_h: int,
+    quality: int,
+    effort: int,
+    lossless: bool,
+    encoder: str,
+) -> None:
+    ffmpeg = get_ffmpeg_path()
+    start, trim_dur = _trim_args(source, opts)
+
+    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if start is not None:
+        cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend(["-i", source.path])
+    if trim_dur is not None:
+        cmd.extend(["-t", f"{trim_dur:.3f}"])
+
+    filters: list[str] = []
+    if abs(opts.speed - 1.0) > 0.01:
+        filters.append(f"setpts=(PTS-STARTPTS)/{opts.speed:.4f}")
+    elif start is not None:
+        filters.append("setpts=PTS-STARTPTS")
+    if opts.fps:
+        filters.append(f"fps={opts.fps:.3f}")
+    if target_w != source.width or target_h != source.height:
+        filters.append(f"scale={target_w}:{target_h}:flags=lanczos")
+    if opts.reverse:
+        filters.append("reverse")
+
+    if filters:
+        cmd.extend(["-vf", ",".join(filters)])
+
+    cmd.extend(
+        [
+            "-an",
+            "-vcodec", encoder,
+            "-lossless", "1" if lossless else "0",
+            "-compression_level", str(int(effort)),
+            "-q:v", str(int(quality)),
+            "-loop", str(int(opts.loop)),
+            "-f", "webp",
+            output_path,
+        ]
+    )
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        **_subprocess_kwargs(),
+    )
+    if proc.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        err = (proc.stderr or "").strip()
+        raise RuntimeError(f"ffmpeg WebP encoding failed: {err or 'unknown error'}")
+
+
+def _extract_video_frames(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    frame_dir: str,
+    target_w: int,
+    target_h: int,
+) -> tuple[list[str], float]:
+    ffmpeg = get_ffmpeg_path()
+    start, trim_dur = _trim_args(source, opts)
+    effective_fps = float(opts.fps or source.fps or 15.0)
+    effective_fps = max(1.0, min(60.0, effective_fps))
+
+    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if start is not None:
+        cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend(["-i", source.path])
+    if trim_dur is not None:
+        cmd.extend(["-t", f"{trim_dur:.3f}"])
+
+    filters: list[str] = []
+    if abs(opts.speed - 1.0) > 0.01:
+        filters.append(f"setpts=(PTS-STARTPTS)/{opts.speed:.4f}")
+    elif start is not None:
+        filters.append("setpts=PTS-STARTPTS")
+    filters.append(f"fps={effective_fps:.3f}")
+    if target_w != source.width or target_h != source.height:
+        filters.append(f"scale={target_w}:{target_h}:flags=lanczos")
+    if opts.reverse:
+        filters.append("reverse")
+
+    cmd.extend(["-vf", ",".join(filters), "-an", os.path.join(frame_dir, "frame_%05d.png")])
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        **_subprocess_kwargs(),
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        raise RuntimeError(f"ffmpeg frame extraction failed: {err or 'unknown error'}")
+
+    frame_paths = sorted(str(p) for p in Path(frame_dir).glob("frame_*.png"))
+    if not frame_paths:
+        raise RuntimeError("No frames could be extracted from the video.")
+    return frame_paths, effective_fps
+
+
+def _encode_video_via_pillow(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    output_path: str,
+    target_w: int,
+    target_h: int,
+    quality: int,
+    effort: int,
+    lossless: bool,
+    workspace: SessionWorkspace,
+) -> None:
+    frame_dir = workspace.new_frame_dir("vid")
+    try:
+        frame_paths, effective_fps = _extract_video_frames(source, opts, frame_dir, target_w, target_h)
+        # Speed is already applied via setpts before fps sampling in _extract_video_frames
+        base_dur_ms = max(10, int(round(1000.0 / effective_fps)))
+        frames: list[Image.Image] = []
+        durations: list[int] = []
+        for fp in frame_paths:
+            with Image.open(fp) as im:
+                frames.append(im.convert("RGBA"))
+            durations.append(base_dur_ms)
+        if opts.drop_every >= 2:
+            frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
+        _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
+        for im in frames:
+            im.close()
+    finally:
+        shutil.rmtree(frame_dir, ignore_errors=True)
+
+
+def _load_animated_pillow_frames(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    target_w: int,
+    target_h: int,
+) -> tuple[list[Image.Image], list[int]]:
+    frames: list[Image.Image] = []
+    durations: list[int] = []
+
+    with Image.open(source.path) as im:
+        n_frames = int(getattr(im, "n_frames", 1) or 1)
+        if n_frames <= 1:
+            rgba = im.convert("RGBA")
+            resized = _fit_frame(rgba, target_w, target_h, opts.fit_mode if not opts.keep_aspect else "stretch")
+            return [resized], [100]
+
+        webp_durs = read_webp_frame_durations(source.path) if source.kind == "webp" else []
+        for idx in range(n_frames):
+            im.seek(idx)
+            if idx < len(webp_durs):
+                dur = webp_durs[idx]
+            else:
+                dur = im.info.get("duration", 100)
+                if not isinstance(dur, (int, float)) or dur <= 0:
+                    dur = 100
+            frame_rgba = im.copy().convert("RGBA")
+            frames.append(frame_rgba)
+            durations.append(int(dur))
+
+    # Optional trim by cumulative time (seconds)
+    start_s = opts.start_time if (opts.start_time is not None and opts.start_time > 0) else 0.0
+    end_s = opts.end_time if (opts.end_time is not None and opts.end_time > 0) else None
+    if start_s > 0 or end_s is not None:
+        trimmed_f: list[Image.Image] = []
+        trimmed_d: list[int] = []
+        t_ms = 0.0
+        for f, d in zip(frames, durations):
+            t_start = t_ms / 1000.0
+            t_end = (t_ms + d) / 1000.0
+            t_ms += d
+            if t_end <= start_s:
+                f.close()
+                continue
+            if end_s is not None and t_start >= end_s:
+                f.close()
+                continue
+            trimmed_f.append(f)
+            trimmed_d.append(d)
+        if trimmed_f:
+            frames, durations = trimmed_f, trimmed_d
+
+    # Speed scaling
+    if abs(opts.speed - 1.0) > 0.01:
+        durations = [max(10, int(round(d / opts.speed))) for d in durations]
+
+    # FPS capping (duration-compensated)
+    if opts.fps:
+        frames, durations = _apply_fps_cap(frames, durations, opts.fps)
+
+    # Frame skipping (duration-compensated)
+    if opts.drop_every >= 2:
+        frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
+
+    if opts.reverse:
+        frames.reverse()
+        durations.reverse()
+
+    # Resize
+    fit_mode = opts.fit_mode if not opts.keep_aspect else "stretch"
+    resized_frames: list[Image.Image] = []
+    for f in frames:
+        if f.size != (target_w, target_h):
+            r = _fit_frame(f, target_w, target_h, fit_mode)
+            f.close()
+            resized_frames.append(r)
+        else:
+            resized_frames.append(f)
+
+    return resized_frames, durations
+
+
+def _load_sequence_frames(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    target_w: int,
+    target_h: int,
+) -> tuple[list[Image.Image], list[int]]:
+    src_frames = source.frames or []
+    if not src_frames:
+        raise ValueError("Image sequence has no frames.")
+
+    if opts.frame_order:
+        ordered = [src_frames[i] for i in opts.frame_order if 0 <= i < len(src_frames)]
+        if not ordered:
+            ordered = list(src_frames)
+    else:
+        ordered = list(src_frames)
+
+    frames: list[Image.Image] = []
+    durations: list[int] = []
+    for idx, meta in enumerate(ordered):
+        with Image.open(meta["path"]) as im:
+            resized = _fit_frame(im.convert("RGBA"), target_w, target_h, opts.fit_mode)
+            frames.append(resized)
+        if opts.frame_delays and idx < len(opts.frame_delays):
+            dur = opts.frame_delays[idx]
+        else:
+            dur = meta.get("delay_ms") or opts.frame_delay_ms
+        durations.append(max(10, int(round(dur / opts.speed))))
+
+    if opts.drop_every >= 2:
+        frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
+
+    if opts.reverse:
+        frames.reverse()
+        durations.reverse()
+
+    return frames, durations
+
+
+def _run_single_pass(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    output_path: str,
+    target_w: int,
+    target_h: int,
+    quality: int,
+    effort: int,
+    lossless: bool,
+    workspace: SessionWorkspace,
+) -> str:
+    """Execute one WebP encode pass and return the encoder name used."""
+    if source.kind == "video":
+        has_libwebp, encoder_name = ffmpeg_supports_libwebp()
+        if has_libwebp and opts.drop_every < 2:
+            _encode_video_ffmpeg(
+                source, opts, output_path, target_w, target_h,
+                quality, effort, lossless, encoder_name,
+            )
+            return f"ffmpeg/{encoder_name}"
+        _encode_video_via_pillow(
+            source, opts, output_path, target_w, target_h,
+            quality, effort, lossless, workspace,
+        )
+        return "ffmpeg+pillow/webp"
+
+    if source.kind == "sequence":
+        frames, durations = _load_sequence_frames(source, opts, target_w, target_h)
+        try:
+            _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
+        finally:
+            for f in frames:
+                f.close()
+        return "pillow/webp"
+
+    # GIF, WebP, or static image
+    frames, durations = _load_animated_pillow_frames(source, opts, target_w, target_h)
+    try:
+        _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
+    finally:
+        for f in frames:
+            f.close()
+    return "pillow/webp"
+
+
+def _build_result(
+    source: MediaInfo,
+    output_path: str,
+    final_quality: int,
+    scale_factor: float,
+    encoder_used: str,
+    warnings: list[str],
+) -> ConvertResult:
+    out_info = probe_media(output_path)
+    orig_size = source.file_size
+    out_size = out_info.file_size
+    savings_pct = round((1.0 - (out_size / orig_size)) * 100.0, 1) if orig_size > 0 else 0.0
+    return ConvertResult(
+        output_path=output_path,
+        width=out_info.width,
+        height=out_info.height,
+        file_size=out_size,
+        original_size=orig_size,
+        savings_pct=savings_pct,
+        duration=out_info.duration,
+        fps=out_info.fps,
+        frame_count=out_info.frame_count,
+        final_quality=int(final_quality),
+        used_scale_factor=round(scale_factor, 2),
+        encoder_used=encoder_used,
+        warnings=warnings,
+    )
+
+
+def _safe_remove(path: Optional[str]) -> None:
+    if path and os.path.isfile(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def convert_to_webp(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    workspace: SessionWorkspace,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> ConvertResult:
+    """Convert `source` to an optimized WebP inside `workspace`."""
+    base_w, base_h = compute_target_dimensions(
+        source.width, source.height, opts.width, opts.height, opts.keep_aspect
+    )
+    warnings: list[str] = []
+
+    def _report(pct: float, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    # Standard single-pass conversion when no target size is set
+    if not opts.target_kb:
+        _report(20.0, "Encoding WebP...")
+        out_path = workspace.new_output_path("webp")
+        encoder_used = _run_single_pass(
+            source, opts, out_path, base_w, base_h,
+            opts.quality, opts.effort, opts.lossless, workspace,
+        )
+        _report(100.0, "Conversion complete")
+        return _build_result(source, out_path, opts.quality, 1.0, encoder_used, warnings)
+
+    # Auto-optimization loop to hit target_kb
+    target_bytes = opts.target_kb * 1024
+    best_under_path: Optional[str] = None
+    best_under_meta: Optional[tuple[int, float, str]] = None  # (quality, scale, encoder)
+    smallest_path: Optional[str] = None
+    smallest_size = float("inf")
+    smallest_meta: tuple[int, float, str] = (opts.quality, 1.0, "")
+
+    def _record_attempt(path: str, q: int, scale: float, enc: str) -> int:
+        nonlocal best_under_path, best_under_meta, smallest_path, smallest_size, smallest_meta
+        sz = os.path.getsize(path)
+        if sz < smallest_size:
+            if smallest_path and smallest_path != best_under_path:
+                _safe_remove(smallest_path)
+            smallest_size = sz
+            smallest_path = path
+            smallest_meta = (q, scale, enc)
+        if sz <= target_bytes:
+            if best_under_path and best_under_path != path:
+                _safe_remove(best_under_path)
+            best_under_path = path
+            best_under_meta = (q, scale, enc)
+        elif path != smallest_path and path != best_under_path:
+            _safe_remove(path)
+        return sz
+
+    opt_effort = max(opts.effort, 5)
+    _report(15.0, f"Optimizing toward {opts.target_kb} KB (pass 1)...")
+    first_path = workspace.new_output_path("opt")
+    enc = _run_single_pass(
+        source, opts, first_path, base_w, base_h,
+        opts.quality, opt_effort, opts.lossless, workspace,
+    )
+    first_sz = _record_attempt(first_path, opts.quality, 1.0, enc)
+    if first_sz <= target_bytes:
+        _report(100.0, "Target size achieved")
+        return _build_result(source, first_path, opts.quality, 1.0, enc, warnings)
+
+    if opts.lossless:
+        warnings.append("Switched from lossless to lossy compression to meet the target file size.")
+
+    # Binary search quality at full requested resolution (effort=6 for max compression)
+    lo, hi = 10, max(10, min(opts.quality, 95) - 1)
+    for step in range(5):
+        if lo > hi:
+            break
+        mid = (lo + hi) // 2
+        _report(25.0 + step * 10.0, f"Optimizing quality ({mid})...")
+        cand_path = workspace.new_output_path(f"opt_q{mid}")
+        enc = _run_single_pass(
+            source, opts, cand_path, base_w, base_h,
+            mid, 6, False, workspace,
+        )
+        sz = _record_attempt(cand_path, mid, 1.0, enc)
+        if sz <= target_bytes:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    if best_under_path and best_under_meta:
+        if smallest_path and smallest_path != best_under_path:
+            _safe_remove(smallest_path)
+        _report(100.0, f"Target size achieved (q={best_under_meta[0]})")
+        return _build_result(
+            source, best_under_path, best_under_meta[0], best_under_meta[1], best_under_meta[2], warnings
+        )
+
+    # Progressive downscaling if still over target
+    if opts.auto_downscale:
+        scale_factors = [0.8, 0.65, 0.5, 0.35]
+        for s_idx, scale in enumerate(scale_factors):
+            sw = _clamp_dim(round(base_w * scale))
+            sh = _clamp_dim(round(base_h * scale))
+            lo, hi = 10, min(opts.quality, 80)
+            scale_hit = False
+            for step in range(3):
+                if lo > hi:
+                    break
+                mid = (lo + hi) // 2
+                pct = 75.0 + (s_idx * 5.0) + step
+                _report(min(97.0, pct), f"Downscaling to {int(scale * 100)}% (q={mid})...")
+                cand_path = workspace.new_output_path(f"opt_s{int(scale*100)}_q{mid}")
+                enc = _run_single_pass(
+                    source, opts, cand_path, sw, sh,
+                    mid, 6, False, workspace,
+                )
+                sz = _record_attempt(cand_path, mid, scale, enc)
+                if sz <= target_bytes:
+                    scale_hit = True
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if scale_hit and best_under_path and best_under_meta:
+                if smallest_path and smallest_path != best_under_path:
+                    _safe_remove(smallest_path)
+                warnings.append(
+                    f"Auto-downscaled to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit target."
+                )
+                _report(100.0, f"Target hit at {int(scale * 100)}% scale")
+                return _build_result(
+                    source, best_under_path, best_under_meta[0], best_under_meta[1], best_under_meta[2], warnings
+                )
+
+    assert smallest_path is not None
+    warnings.append(
+        f"Could not reach {opts.target_kb} KB; saved smallest result ({smallest_size / 1024:.0f} KB). "
+        "Try trimming the clip, lowering FPS, or enabling auto-downscale."
+    )
+    _report(100.0, "Saved smallest possible result")
+    return _build_result(
+        source, smallest_path, smallest_meta[0], smallest_meta[1], smallest_meta[2], warnings
+    )

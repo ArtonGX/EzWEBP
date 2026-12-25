@@ -1,0 +1,6 @@
+pywebview>=6.0
+pillow>=11.0
+yt-dlp>=2025.1.1
+imageio-ffmpeg>=0.5.1
+requests>=2.32
+pytest>=8.0
