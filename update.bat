@@ -13,7 +13,7 @@ if exist ".git" (
         git diff --quiet >nul 2>&1
         if %errorlevel%==0 (
             echo [1/2] Checking for app updates via git...
-            git pull --ff-only
+            git pull --ff-only origin main
             if %errorlevel% neq 0 (
                 echo [Note] Could not fast-forward git branch. Continuing with dependency updates...
             )

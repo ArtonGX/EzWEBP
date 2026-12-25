@@ -456,6 +456,24 @@ def apply_frozen_update(
         raise
 
 
+def _clean_git_error(raw: str) -> str:
+    """Strip noisy git fetch/tag preamble lines and cap length for UI display."""
+    keep: list[str] = []
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("From http") or s.startswith("* [new tag]") or s.startswith("* [new branch]"):
+            continue
+        if s.startswith("See git-pull(1)"):
+            continue
+        keep.append(s)
+    msg = " ".join(keep).strip() or (raw or "git pull failed.").strip()
+    if len(msg) > 180:
+        msg = msg[:177].rstrip() + "..."
+    return msg
+
+
 def apply_git_update(
     repo_root: Optional[Path] = None,
     progress_cb: Optional[ProgressCallback] = None,
@@ -489,8 +507,20 @@ def apply_git_update(
         )
 
     _report(40.0, "Pulling latest version from GitHub...")
+    branch_proc = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        **_subprocess_kwargs(),
+    )
+    branch = (branch_proc.stdout or "").strip() if branch_proc.returncode == 0 else ""
+    if not branch or branch == "HEAD":
+        branch = "main"
+
     pull = subprocess.run(
-        ["git", "pull", "--ff-only"],
+        ["git", "pull", "--ff-only", "origin", branch],
         cwd=str(root),
         capture_output=True,
         text=True,
@@ -498,7 +528,7 @@ def apply_git_update(
         **_subprocess_kwargs(),
     )
     if pull.returncode != 0:
-        raise RuntimeError((pull.stderr or pull.stdout or "git pull failed.").strip())
+        raise RuntimeError(_clean_git_error(pull.stderr or pull.stdout or "git pull failed."))
 
     req_file = root / "requirements.txt"
     if req_file.is_file():

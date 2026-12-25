@@ -177,3 +177,45 @@ def test_apply_frozen_update_zip_and_installer(monkeypatch, tmp_path):
     assert "/SILENT" in inst_text
     assert "EzWEBP-Setup.exe" in inst_text
     shutil.rmtree(ps_inst.parent, ignore_errors=True)
+
+
+def test_clean_git_error_and_apply_git_update_explicit_origin(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    import app.updater as updater_mod
+    from app.updater import _clean_git_error, apply_git_update
+
+    raw = (
+        "From https://github.com/ArtonGX/EzWEBP\n"
+        " * [new tag] v1.0.0 -> v1.0.0\n"
+        " * [new branch] main -> origin/main\n"
+        "There is no tracking information for the current branch.\n"
+        "See git-pull(1) for details.\n"
+    )
+    cleaned = _clean_git_error(raw)
+    assert "new tag" not in cleaned
+    assert "From https://" not in cleaned
+    assert "See git-pull(1)" not in cleaned
+    assert "There is no tracking information" in cleaned
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        proc = MagicMock()
+        proc.returncode = 0
+        if cmd[:3] == ["git", "status", "--porcelain"]:
+            proc.stdout = ""
+        elif cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+            proc.stdout = "main\n"
+        else:
+            proc.stdout = "Already up to date."
+        proc.stderr = ""
+        return proc
+
+    monkeypatch.setattr(updater_mod, "can_git_self_update", lambda *a, **kw: True)
+    monkeypatch.setattr(updater_mod.subprocess, "run", fake_run)
+
+    res = apply_git_update(repo_root=tmp_path)
+    assert res["updated"] is True
+    assert ["git", "pull", "--ff-only", "origin", "main"] in calls
