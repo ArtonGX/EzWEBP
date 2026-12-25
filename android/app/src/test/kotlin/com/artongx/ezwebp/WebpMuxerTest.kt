@@ -62,5 +62,7 @@ class WebpMuxerTest {
         val (_, extracted) = WebpInspector.extractFrames(animated)
         assertEquals(3, extracted.size)
         assertEquals(150, extracted[1].durationMs)
+        // Full-canvas frames should round-trip with dispose-to-background and do-not-blend (flags = 0x03)
+        assertTrue(extracted.all { it.disposeToBackground && !it.blendAlpha })
     }
 }

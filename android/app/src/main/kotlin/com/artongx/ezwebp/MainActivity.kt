@@ -309,6 +309,7 @@ fun EzWebpAppShell(
                         onApplyPreset = vm::applyPreset,
                         onSetScalePercent = vm::setScalePercent,
                         onSetWidthPreset = vm::setWidthPreset,
+                        onSetCustomDimensions = vm::setCustomDimensions,
                         onScrubVideo = vm::scrubVideoPreview,
                         onToggleMoreOptions = vm::toggleMoreOptions,
                         onToggleSaveExtras = vm::toggleSaveExtras,
@@ -332,6 +333,9 @@ fun EzWebpAppShell(
                         onMoveSelected = vm::moveSelectedItems,
                         onDeleteSelected = vm::deleteSelectedItems,
                         onCreateFolder = { vm.createFolder(it) },
+                        onRenameFolder = vm::renameFolder,
+                        onDeleteFolder = vm::deleteFolder,
+                        onMoveItem = vm::moveSingleItem,
                         onToggleFavorite = vm::toggleFavorite,
                         onRenameItem = vm::renameLibraryItem,
                         onDeleteItem = vm::deleteLibraryItem,
@@ -443,6 +447,7 @@ fun EzWebpAppShell(
         if (state.showSettings) {
             SettingsSheet(
                 settings = state.settings,
+                folders = state.library.folders,
                 updateChecking = state.updateChecking,
                 updateInfo = state.updateInfo,
                 updateError = state.updateError,

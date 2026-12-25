@@ -67,6 +67,8 @@ data class MultiClipPickerState(
 data class TrimSheetState(
     val item: LibraryItem,
     val frames: List<Bitmap>,
+    val sourceIndices: List<Int>,
+    val totalSourceFrames: Int,
     val isLoading: Boolean,
     val isSaving: Boolean,
     val startIdx: Int,
@@ -629,7 +631,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setCropRect(rect: CropRect?) {
-        _state.update { it.copy(options = it.options.copy(crop = rect)) }
+        _state.update { it.copy(savedLibraryItem = null, options = it.options.copy(crop = rect)) }
     }
 
     fun setCropAspect(aspect: Float?) {
@@ -637,16 +639,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _state.value.options.crop ?: CropRect(0, 0, info.width, info.height)
         val clamped = ConvertMath.clampCropToAspect(current, info.width, info.height, aspect)
         _state.update {
-            it.copy(cropAspect = aspect, options = it.options.copy(crop = clamped))
+            it.copy(cropAspect = aspect, savedLibraryItem = null, options = it.options.copy(crop = clamped))
         }
     }
 
     fun resetCrop() {
-        _state.update { it.copy(cropAspect = null, options = it.options.copy(crop = null)) }
+        _state.update { it.copy(cropAspect = null, savedLibraryItem = null, options = it.options.copy(crop = null)) }
     }
 
     fun updateOptions(transform: (ConvertOptions) -> ConvertOptions) {
-        _state.update { it.copy(options = transform(it.options)) }
+        _state.update { it.copy(savedLibraryItem = null, options = transform(it.options)) }
     }
 
     fun applyPreset(preset: OptimizePreset) {
@@ -659,6 +661,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             s.copy(
                 activePreset = preset,
+                savedLibraryItem = null,
                 options = s.options.copy(
                     quality = preset.quality,
                     fps = preset.fps,
@@ -677,6 +680,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { s ->
             s.copy(
                 activePreset = null,
+                savedLibraryItem = null,
                 options = s.options.copy(
                     scalePercent = snapped,
                     targetWidth = null,
@@ -690,9 +694,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { s ->
             s.copy(
                 activePreset = null,
+                savedLibraryItem = null,
                 options = s.options.copy(
                     targetWidth = width,
                     targetHeight = null,
+                    scalePercent = 100,
+                ),
+            )
+        }
+    }
+
+    fun setCustomDimensions(width: Int?, height: Int?) {
+        _state.update { s ->
+            s.copy(
+                activePreset = null,
+                savedLibraryItem = null,
+                options = s.options.copy(
+                    targetWidth = width?.coerceIn(2, 4096),
+                    targetHeight = height?.coerceIn(2, 4096),
                     scalePercent = 100,
                 ),
             )
@@ -912,6 +931,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun renameFolder(oldName: String, newName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepo.renameFolder(oldName, newName) }
+                .onSuccess { renamed ->
+                    refreshLibrary()
+                    _state.update { s ->
+                        val nextFilter = if (s.libraryFilter == LibraryFilter.Folder(oldName)) {
+                            LibraryFilter.Folder(renamed)
+                        } else s.libraryFilter
+                        s.copy(libraryFilter = nextFilter)
+                    }
+                    if (_state.value.settings.defaultFolder == oldName) {
+                        settingsStore.update { it.copy(defaultFolder = renamed) }
+                    }
+                    showToast("Renamed folder to \"$renamed\"")
+                }
+                .onFailure { showToast(it.message ?: "Could not rename folder") }
+        }
+    }
+
+    fun deleteFolder(name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepo.deleteFolder(name, keepItemsInUnsorted = true) }
+                .onSuccess {
+                    refreshLibrary()
+                    _state.update { s ->
+                        val nextFilter = if (s.libraryFilter == LibraryFilter.Folder(name)) {
+                            LibraryFilter.All
+                        } else s.libraryFilter
+                        s.copy(libraryFilter = nextFilter)
+                    }
+                    if (_state.value.settings.defaultFolder == name) {
+                        settingsStore.update { it.copy(defaultFolder = "") }
+                    }
+                    showToast("Deleted folder (items moved to Unsorted)")
+                }
+                .onFailure { showToast(it.message ?: "Could not delete folder") }
+        }
+    }
+
+    fun moveSingleItem(item: LibraryItem, targetFolder: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepo.moveItems(listOf(item.relativePath), targetFolder)
+            refreshLibrary()
+            val destLabel = if (targetFolder.isBlank()) "Unsorted" else targetFolder
+            showToast("Moved to $destLabel")
+        }
+    }
+
     fun moveSelectedItems(targetFolder: String) {
         val selected = _state.value.selectedRelPaths.toList()
         if (selected.isEmpty()) return
@@ -978,6 +1046,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 trimSheet = TrimSheetState(
                     item = item,
                     frames = emptyList(),
+                    sourceIndices = emptyList(),
+                    totalSourceFrames = 0,
                     isLoading = true,
                     isSaving = false,
                     startIdx = 0,
@@ -988,18 +1058,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             runCatching { MediaConverter.decodeFramesForTrim(file) }
-                .onSuccess { frames ->
-                    if (frames.size < 2) {
+                .onSuccess { data ->
+                    if (data.frames.size < 2) {
                         _state.update { it.copy(trimSheet = null) }
                         showToast("This file has only 1 frame")
                     } else {
                         _state.update {
                             it.copy(
                                 trimSheet = it.trimSheet?.copy(
-                                    frames = frames,
+                                    frames = data.frames,
+                                    sourceIndices = data.sourceIndices,
+                                    totalSourceFrames = data.totalSourceFrames,
                                     isLoading = false,
                                     startIdx = 0,
-                                    endIdx = frames.lastIndex,
+                                    endIdx = data.frames.lastIndex,
                                     statusText = "",
                                 ),
                             )
@@ -1029,10 +1101,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ts = _state.value.trimSheet ?: return
         val file = File(ts.item.absolutePath)
         val tmp = File(exportsDir, "trimmed_${System.currentTimeMillis()}.${ts.item.extension}")
+        val realStart = ts.sourceIndices.getOrElse(ts.startIdx) { ts.startIdx }
+        val realEnd = ts.sourceIndices.getOrElse(ts.endIdx) { ts.endIdx }
         viewModelScope.launch {
             _state.update { it.copy(trimSheet = ts.copy(isSaving = true, statusText = "Trimming…")) }
             runCatching {
-                MediaConverter.trimAnimatedFile(file, ts.startIdx, ts.endIdx, tmp) { p ->
+                MediaConverter.trimAnimatedFile(file, realStart, realEnd, tmp) { p ->
                     _state.update { s -> s.copy(trimSheet = s.trimSheet?.copy(statusText = p.stage)) }
                 }
             }.onSuccess {
