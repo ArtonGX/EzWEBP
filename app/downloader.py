@@ -57,7 +57,99 @@ _CONTENT_TYPE_EXT = {
     "video/x-msvideo": ".avi",
 }
 
+_X_STATUS_RE = re.compile(r"^/([^/]+)/status/(\d+)", re.IGNORECASE)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_DUP_ERROR_RE = re.compile(r"^(?:ERROR:\s*)+", re.IGNORECASE)
+
+
+def _is_cookie_error(exc: Exception) -> bool:
+    lower = str(exc).lower()
+    return any(tok in lower for tok in ("cookie", "could not copy", "dpapi", "decrypt"))
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    lower = str(exc).lower()
+    return any(
+        tok in lower
+        for tok in ("nsfw", "age-restricted", "sensitive", "log in", "login", "authentication", "sign in")
+    )
+
+
+def _extract_fxtwitter_videos(payload: dict) -> list[dict]:
+    """Extract downloadable MP4 video/GIF items from an api.fxtwitter.com JSON response."""
+    tweet = payload.get("tweet") if isinstance(payload, dict) else None
+    if not isinstance(tweet, dict):
+        return []
+    media = tweet.get("media")
+    if not isinstance(media, dict):
+        return []
+
+    raw_items: list[dict] = []
+    if isinstance(media.get("videos"), list) and media["videos"]:
+        raw_items.extend(media["videos"])
+    elif isinstance(media.get("all"), list):
+        for entry in media["all"]:
+            if isinstance(entry, dict) and str(entry.get("type") or "").lower() in ("video", "gif"):
+                raw_items.append(entry)
+
+    results: list[dict] = []
+    seen_urls: set[str] = set()
+    for entry in raw_items[:6]:
+        if not isinstance(entry, dict):
+            continue
+        best_url = str(entry.get("url") or "").strip()
+        variants = entry.get("variants")
+        if isinstance(variants, list):
+            mp4s = [
+                v for v in variants
+                if isinstance(v, dict)
+                and "mp4" in str(v.get("content_type") or "").lower()
+                and str(v.get("url") or "").startswith("https://")
+            ]
+            if mp4s:
+                mp4s.sort(key=lambda v: int(v.get("bitrate") or 0), reverse=True)
+                best_url = str(mp4s[0]["url"])
+        if best_url.startswith("https://") and best_url not in seen_urls:
+            seen_urls.add(best_url)
+            results.append(
+                {
+                    "url": best_url,
+                    "title": str(tweet.get("text") or "x_clip")[:60].strip() or "x_clip",
+                }
+            )
+    return results
+
+
+def _download_via_fxtwitter(
+    url: str,
+    dest_dir: str,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> list[dict]:
+    """Public X/Twitter fallback via api.fxtwitter.com when yt-dlp fails anonymously."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in {"x.com", "twitter.com"} and not host.endswith(".x.com") and not host.endswith(".twitter.com"):
+        return []
+    match = _X_STATUS_RE.match(parsed.path or "")
+    if not match:
+        return []
+    user, status_id = match.group(1), match.group(2)
+    api_url = f"https://api.fxtwitter.com/{user}/status/{status_id}"
+    resp = requests.get(api_url, headers={"User-Agent": _BROWSER_UA}, timeout=10)
+    if resp.status_code != 200:
+        return []
+    videos = _extract_fxtwitter_videos(resp.json())
+    if not videos:
+        return []
+    downloaded: list[dict] = []
+    for idx, vid in enumerate(videos):
+        if progress_cb:
+            progress_cb(30.0 + (idx / len(videos)) * 60.0, f"Downloading clip {idx + 1} of {len(videos)}...")
+        item = _stream_download(vid["url"], dest_dir, ext_hint=".mp4", progress_cb=progress_cb)
+        item["title"] = vid["title"]
+        item["source_url"] = url
+        downloaded.append(item)
+    return downloaded
 
 
 def normalize_url(url: str) -> str:
@@ -218,11 +310,17 @@ def build_ydl_opts(
 def format_download_error(exc: Exception, url: str) -> str:
     """Translate raw yt-dlp/network errors into clear, actionable messages."""
     raw = _ANSI_RE.sub("", str(exc)).strip()
+    raw = _DUP_ERROR_RE.sub("", raw).strip()
     lower = raw.lower()
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     is_x = "x.com" in host or "twitter.com" in host
 
+    if any(tok in lower for tok in ("cookie", "could not copy", "could not find", "dpapi", "decrypt")):
+        return (
+            "Could not read cookies from your browser because it locks its cookie database while open. "
+            "Try closing Chrome/Brave/Edge briefly, switch to Firefox in Settings, or set Browser cookies to None for public posts."
+        )
     if any(tok in lower for tok in ("nsfw", "age-restricted", "sensitive", "log in", "login", "authentication", "sign in")):
         if is_x:
             return (
@@ -235,11 +333,6 @@ def format_download_error(exc: Exception, url: str) -> str:
         )
     if any(tok in lower for tok in ("rate limit", "429", "too many requests")):
         return "The site rate-limited this request. Wait a moment or enable Browser Cookies in Settings and try again."
-    if any(tok in lower for tok in ("could not find", "cookies", "dpapi", "decrypt")):
-        return (
-            "Could not read cookies from the selected browser. "
-            "Try closing that browser (Chrome/Edge lock cookie databases) or pick a different browser in Settings."
-        )
     if "no video could be found" in lower or "no video formats" in lower:
         return "No downloadable video or GIF was found at this URL."
     if "private" in lower or "protected" in lower:
@@ -316,15 +409,52 @@ def download_from_url(
 
     import yt_dlp
 
-    opts = build_ydl_opts(dest_dir, normalized, cookies_browser=cookies_browser, progress_cb=progress_cb)
+    def _run_ytdlp(browser: str) -> list[dict]:
+        opts = build_ydl_opts(dest_dir, normalized, cookies_browser=browser, progress_cb=progress_cb)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(normalized, download=True)
+            return _collect_entries(info, dest_dir, ydl, normalized)
+
+    # 1. Always try anonymous yt-dlp first so open Chromium browsers never break public links
+    anon_exc: Optional[Exception] = None
+    items: list[dict] = []
     try:
         if progress_cb:
             progress_cb(12.0, "Fetching media info...")
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(normalized, download=True)
-            items = _collect_entries(info, dest_dir, ydl, normalized)
+        items = _run_ytdlp("")
     except Exception as exc:
-        # Last-chance direct media fallback in case it's a GIF/image host yt-dlp doesn't cover
+        anon_exc = exc
+
+    # 2. If anonymous yt-dlp failed on X/Twitter, try public fxtwitter API fallback
+    if not items:
+        try:
+            fx_items = _download_via_fxtwitter(normalized, dest_dir, progress_cb=progress_cb)
+            if fx_items:
+                if progress_cb:
+                    progress_cb(100.0, f"Downloaded {len(fx_items)} clip{'s' if len(fx_items) != 1 else ''}")
+                return fx_items
+        except Exception:
+            pass
+
+    # 3. Only if anonymous attempts failed AND user configured cookies, retry with browser cookies
+    browser = (cookies_browser or "").strip().lower()
+    if not items and browser:
+        try:
+            if progress_cb:
+                progress_cb(20.0, "Retrying with browser cookies...")
+            items = _run_ytdlp(browser)
+        except Exception as cookie_exc:
+            if _is_cookie_error(cookie_exc) and anon_exc is not None and _is_auth_error(anon_exc):
+                raise RuntimeError(
+                    "This post requires sign-in, and your browser locked its cookie database while running. "
+                    "Briefly close Chrome/Brave/Edge (or switch to Firefox in Settings) and retry."
+                ) from cookie_exc
+            if _is_cookie_error(cookie_exc):
+                raise RuntimeError(format_download_error(cookie_exc, normalized)) from cookie_exc
+            raise RuntimeError(format_download_error(cookie_exc, normalized)) from cookie_exc
+
+    # 4. Last-chance direct media fallback in case it's a GIF/image URL yt-dlp doesn't cover
+    if not items:
         try:
             item = _stream_download(normalized, dest_dir, progress_cb=progress_cb)
             if progress_cb:
@@ -332,9 +462,8 @@ def download_from_url(
             return [item]
         except Exception:
             pass
-        raise RuntimeError(format_download_error(exc, normalized)) from exc
-
-    if not items:
+        if anon_exc is not None:
+            raise RuntimeError(format_download_error(anon_exc, normalized)) from anon_exc
         raise RuntimeError("No downloadable media was found at this URL.")
 
     if progress_cb:

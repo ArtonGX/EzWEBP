@@ -48,6 +48,112 @@ def test_format_download_error_twitter_auth():
     rate_msg = format_download_error(RuntimeError("HTTP Error 429: Too Many Requests"), "https://x.com/a/status/1")
     assert "rate-limited" in rate_msg.lower()
 
+    cookie_msg = format_download_error(
+        RuntimeError("ERROR: ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271"),
+        "https://x.com/user/status/123",
+    )
+    assert "ERROR:" not in cookie_msg
+    assert "locks its cookie database" in cookie_msg.lower()
+
+
+def test_extract_fxtwitter_videos():
+    from app.downloader import _extract_fxtwitter_videos
+
+    payload = {
+        "tweet": {
+            "text": "cool clip",
+            "media": {
+                "videos": [
+                    {
+                        "url": "https://video.twimg.com/low.mp4",
+                        "variants": [
+                            {"content_type": "application/x-mpegURL", "url": "https://video.twimg.com/x.m3u8"},
+                            {"content_type": "video/mp4", "bitrate": 832000, "url": "https://video.twimg.com/med.mp4"},
+                            {"content_type": "video/mp4", "bitrate": 2176000, "url": "https://video.twimg.com/hd.mp4"},
+                        ],
+                    }
+                ]
+            },
+        }
+    }
+    vids = _extract_fxtwitter_videos(payload)
+    assert len(vids) == 1
+    assert vids[0]["url"] == "https://video.twimg.com/hd.mp4"
+    assert vids[0]["title"] == "cool clip"
+
+
+def test_download_tries_anonymous_before_cookies(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+    import app.downloader as dl
+
+    seen_cookies: list[object] = []
+    out_file = tmp_path / "clip.mp4"
+    out_file.write_bytes(b"fake")
+
+    class FakeYDL:
+        def __init__(self, opts):
+            seen_cookies.append(opts.get("cookiesfrombrowser"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            return {"title": "pub", "_filename": str(out_file), "webpage_url": url}
+
+        def prepare_filename(self, entry):
+            return str(out_file)
+
+    fake_yt = types.SimpleNamespace(YoutubeDL=FakeYDL)
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_yt)
+    monkeypatch.setattr(dl, "is_direct_media_url", lambda url: (False, None))
+
+    # Even with cookies_browser="chrome", anonymous succeeds first without touching cookies
+    items = dl.download_from_url("https://x.com/user/status/999", str(tmp_path), cookies_browser="chrome")
+    assert len(items) == 1
+    assert seen_cookies == [None]
+
+
+def test_download_retries_with_cookies_on_auth_failure(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+    import app.downloader as dl
+
+    seen_cookies: list[object] = []
+    out_file = tmp_path / "auth_clip.mp4"
+    out_file.write_bytes(b"fake")
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.cb = opts.get("cookiesfrombrowser")
+            seen_cookies.append(self.cb)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            if not self.cb:
+                raise RuntimeError("NSFW content requires log in")
+            return {"title": "priv", "_filename": str(out_file), "webpage_url": url}
+
+        def prepare_filename(self, entry):
+            return str(out_file)
+
+    fake_yt = types.SimpleNamespace(YoutubeDL=FakeYDL)
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_yt)
+    monkeypatch.setattr(dl, "is_direct_media_url", lambda url: (False, None))
+    monkeypatch.setattr(dl, "_download_via_fxtwitter", lambda *a, **kw: [])
+
+    items = dl.download_from_url("https://x.com/user/status/999", str(tmp_path), cookies_browser="firefox")
+    assert len(items) == 1
+    assert seen_cookies == [None, ("firefox",)]
+
 
 def test_download_direct_gif_from_local_server(tmp_path: Path):
     gif_file = tmp_path / "source.gif"
