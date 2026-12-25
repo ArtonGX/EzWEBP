@@ -73,3 +73,107 @@ def test_check_for_updates_falls_back_to_raw_init(monkeypatch):
     assert res["configured"] is True
     assert res["update_available"] is True
     assert res["latest_version"] == "1.1.0"
+
+
+def test_pick_release_assets_and_frozen_mode(monkeypatch, tmp_path):
+    import app.updater as updater_mod
+    from app.updater import _pick_release_assets
+
+    assets = [
+        {"name": "EzWEBP-v1.2.0-win64.zip", "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.2.0/EzWEBP-v1.2.0-win64.zip"},
+        {"name": "EzWEBP-Setup-v1.2.0.exe", "browser_download_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.2.0/EzWEBP-Setup-v1.2.0.exe"},
+    ]
+    inst_url, zip_url = _pick_release_assets(assets)
+    assert inst_url and inst_url.endswith("EzWEBP-Setup-v1.2.0.exe")
+    assert zip_url and zip_url.endswith("EzWEBP-v1.2.0-win64.zip")
+
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {
+        "tag_name": "v1.2.0",
+        "html_url": "https://github.com/ArtonGX/EzWEBP/releases/tag/v1.2.0",
+        "body": "Installer release",
+        "assets": assets,
+    }
+    monkeypatch.setattr(updater_mod.requests, "get", lambda *a, **kw: fake_resp)
+    monkeypatch.setattr(updater_mod, "can_git_self_update", lambda *a, **kw: False)
+
+    # Portable directory (no unins000.exe) -> prefers zip self-update
+    portable_dir = tmp_path / "portable"
+    portable_dir.mkdir()
+    res_zip = check_for_updates(repo="ArtonGX/EzWEBP", current_version="1.1.0", install_dir=portable_dir)
+    assert res_zip["update_mode"] == "zip"
+    assert res_zip["can_self_update"] is True
+    assert res_zip["download_url"].endswith("EzWEBP-Setup-v1.2.0.exe")
+
+    # Installed directory (has unins000.exe) -> prefers installer self-update
+    installed_dir = tmp_path / "installed"
+    installed_dir.mkdir()
+    (installed_dir / "unins000.exe").write_bytes(b"stub")
+    res_inst = check_for_updates(repo="ArtonGX/EzWEBP", current_version="1.1.0", install_dir=installed_dir)
+    assert res_inst["update_mode"] == "installer"
+    assert res_inst["can_self_update"] is True
+
+
+def test_apply_frozen_update_zip_and_installer(monkeypatch, tmp_path):
+    import io
+    import shutil
+    import zipfile
+    from pathlib import Path
+
+    import app.updater as updater_mod
+    from app.updater import apply_frozen_update
+
+    # Build a fake update zip containing EzWEBP/EzWEBP.exe
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("EzWEBP/EzWEBP.exe", b"fake-exe")
+        zf.writestr("EzWEBP/_internal/data.txt", b"hello")
+    zip_bytes = zip_buf.getvalue()
+
+    def fake_stream(url, dest, progress_cb=None, start_pct=10.0, end_pct=80.0):
+        dest.write_bytes(zip_bytes if url.endswith(".zip") else b"fake-setup-exe")
+        if progress_cb:
+            progress_cb(end_pct, "Downloaded")
+
+    monkeypatch.setattr(updater_mod, "_stream_download", fake_stream)
+    install_dir = tmp_path / "app"
+    install_dir.mkdir()
+
+    # Zip update staging
+    res_zip = apply_frozen_update(
+        {
+            "update_mode": "zip",
+            "zip_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.2.0/EzWEBP-v1.2.0-win64.zip",
+        },
+        install_dir=install_dir,
+        current_pid=999999,
+        launch_helper=False,
+    )
+    assert res_zip["updated"] is True
+    assert res_zip["will_restart"] is True
+    assert res_zip["mode"] == "zip"
+    ps_zip = Path(res_zip["helper_script"])
+    script_text = ps_zip.read_text(encoding="utf-8")
+    assert "robocopy" in script_text
+    assert "EzWEBP.exe" in script_text
+    shutil.rmtree(ps_zip.parent, ignore_errors=True)
+
+    # Installer update staging
+    res_inst = apply_frozen_update(
+        {
+            "update_mode": "installer",
+            "installer_url": "https://github.com/ArtonGX/EzWEBP/releases/download/v1.2.0/EzWEBP-Setup-v1.2.0.exe",
+        },
+        install_dir=install_dir,
+        current_pid=999999,
+        launch_helper=False,
+    )
+    assert res_inst["updated"] is True
+    assert res_inst["will_restart"] is True
+    assert res_inst["mode"] == "installer"
+    ps_inst = Path(res_inst["helper_script"])
+    inst_text = ps_inst.read_text(encoding="utf-8")
+    assert "/SILENT" in inst_text
+    assert "EzWEBP-Setup.exe" in inst_text
+    shutil.rmtree(ps_inst.parent, ignore_errors=True)

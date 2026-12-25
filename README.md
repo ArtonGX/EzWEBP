@@ -5,35 +5,41 @@
 <h1 align="center">EzWEBP</h1>
 
 <p align="center">
-  A minimal Windows desktop app to download videos &amp; GIFs from X/Twitter and any site, convert and optimize them into lightweight animated WebP files, trim frames, and organize everything in a built-in Library.
+  A minimal Windows desktop app to download videos &amp; GIFs from X / Twitter and any site, crop, trim, resize, and optimize them into lightweight WebP or GIF files, and organize everything in a built-in Library.
 </p>
 
 ---
 
 ## Features
 
-- **Download from anywhere** — Paste links from X / Twitter (`x.com`, `twitter.com`, `fxtwitter.com`, `vxtwitter.com`, multi-clip posts, and GIFs), Reddit, YouTube, TikTok, Giphy, Tenor, or any direct video/GIF URL. Also supports drag-and-drop for local videos, GIFs, WebPs, and PNG/JPG image sequences.
-- **Resize & optimize** — Resize percentage slider (`10%–100%`), quick width presets, aspect-ratio lock, 1-click optimization presets (`Crisp`, `Balanced`, `Small`, `Tiny`), quality/FPS/effort controls, lossless mode, frame skipping, and a **Target file size** auto-optimizer to hit an exact KB/MB cap.
-- **Built-in Library** — Real folders under `%USERPROFILE%\Pictures\EzWEBP` (configurable in Settings). Create, rename, and delete folders, search and sort, inline-rename cards, **Select mode** for bulk move/delete (including creating a new folder on the fly), and drag cards directly onto folders.
-- **Trim & edit** — Video start/end trim bar with live looping preview, animated GIF/WebP trim controls, and a visual frame-by-frame **Trim** editor right inside the Library.
-- **1-click Discord copy** — Copy any saved `.webp` file straight to your clipboard and paste it into Discord, Slack, Telegram, or any app with `Ctrl+V`.
-- **Flexible saving** — Save to **Library**, **Quick Save** to a custom folder, or **Save As…**, with optional auto-save and default filename patterns.
-- **Minimal UI** — Opens in dark mode by default (with a light theme toggle), includes a quick 4-step first-run guide, and checks GitHub for updates.
+- **Download from anywhere** — Paste links from X / Twitter (`x.com`, `twitter.com`, `fxtwitter.com`, `vxtwitter.com`, multi-clip posts, and GIFs), Reddit, YouTube, TikTok, Giphy, Tenor, or direct media URLs. Supports drag-and-drop for local videos, GIFs, WebPs, and PNG/JPG image sequences.
+- **Interactive Crop & Trim** — Visual rule-of-thirds crop overlay with aspect-ratio presets (`Free`, `1:1`, `16:9`, `4:3`, `9:16`), inline dual-range **Trim** bar for videos, GIFs, and animated WebPs, plus a frame-by-frame **Trim** editor in the Library.
+- **Resize & optimize** — Sticky percentage slider (snaps to `25%`, `50%`, `75%`; hold `Shift` for free drag), quick width presets, aspect-ratio lock, 1-click presets (`Crisp`, `Balanced`, `Small`, `Tiny`), original FPS readout, lossless mode, frame skipping, and a **Target file size** auto-optimizer.
+- **Creative options** — Inside **More options**: **Boomerang (ping-pong) loop**, playback speed, loop count, reverse playback, and optional **GIF export**.
+- **Built-in Library** — Real folders under `%USERPROFILE%\Pictures\EzWEBP` (configurable in Settings). Hover-to-play animated thumbnails (toggleable in Settings), search & sort, inline rename, drag-to-folder, **Select** mode for bulk move/delete, and **Open in Editor** with in-place **Save Changes**.
+- **1-click Copy & clean saving** — Copy any output or Library item straight to your clipboard with `Ctrl+V` support, clear auto-save confirmation strip, and collapsible rename/extra save options (**Library**, **Quick Save**, or **Save As…**).
+- **Automatic updates** — Checks GitHub for new releases on startup and updates automatically in one click (for both installer and portable builds).
+- **Minimal UI** — Dark mode by default (with a light theme toggle), semantic hover colors, and a quick 4-step first-run guide.
 
 ---
 
-## Download & Run
+## Download & Install
 
-### Option 1: Standalone App (No Python Needed)
-1. Download the latest `.zip` from the **[Releases](https://github.com/ArtonGX/EzWEBP/releases)** page.
+### Option 1: Windows Installer *(Recommended)*
+1. Download **`EzWEBP-Setup-vX.X.X.exe`** from the **[Releases](https://github.com/ArtonGX/EzWEBP/releases)** page.
+2. Run it — no Python and no admin password needed. It adds Start Menu & optional Desktop shortcuts and uninstalls cleanly from Windows Settings.
+3. Future updates install in one click straight from inside the app.
+
+### Option 2: Portable App
+1. Download **`EzWEBP-vX.X.X-win64.zip`** from the **[Releases](https://github.com/ArtonGX/EzWEBP/releases)** page.
 2. Extract it anywhere and run **`EzWEBP.exe`**.
 
-### Option 2: Run from Source
+### Option 3: Run from Source
 Requires **Windows 10/11** and **Python 3.10+** *(check "Add Python to PATH" during installation)*.
 
 1. Clone or download this repository.
 2. Double-click **`launch.bat`**.
-   - First run automatically sets up a local `.venv` and installs dependencies.
+   - First run sets up a local `.venv` and installs dependencies automatically.
    - Subsequent runs open immediately with no console window.
 
 ---
@@ -41,9 +47,11 @@ Requires **Windows 10/11** and **Python 3.10+** *(check "Add Python to PATH" dur
 ## Tips
 
 - **Age-restricted or login-gated X / Twitter posts**: Open **Settings → Browser cookies** and select your browser (`Chrome`, `Edge`, `Firefox`, or `Brave`).
-- **Keyboard shortcuts**: `Ctrl+V` pastes a URL, `Enter` fetches, `Ctrl+Enter` converts, `Ctrl+S` saves, `Esc` closes modals or exits Select mode.
+- **Keyboard shortcuts**: `Ctrl+V` pastes a URL, `Enter` fetches, `Ctrl+Enter` converts/saves, `Ctrl+S` saves as, `Shift` disables slider snap, `Esc` closes modals or exits Crop/Select mode.
+- **First launch on Windows**: If Windows SmartScreen pops up for the unsigned installer, click **More info → Run anyway** (only needed once — in-app updates skip this afterwards).
 
 ## Updating
 
-- Open **Settings → Check for updates** inside the app (or click the **Update** pill in the top bar when a new version is available).
-- If running from source, you can also run **`update.bat`** to pull the latest version and update `yt-dlp`.
+- EzWEBP automatically checks GitHub for updates on startup (you can also click **Settings → Check for updates**).
+- Click **Update now** to download, apply, and restart automatically on the latest version.
+- Source installs can also run **`update.bat`** to pull the latest changes and update `yt-dlp`.

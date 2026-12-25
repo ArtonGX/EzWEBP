@@ -1,11 +1,15 @@
-"""Version parsing, GitHub update checker, and safe 1-click git updater for EzWEBP."""
+"""Version parsing, GitHub update checker, and 1-click updater for EzWEBP."""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
+import zipfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -27,7 +31,6 @@ def parse_version(version_str: str) -> tuple[int, ...]:
     raw = (version_str or "").strip().lstrip("vV")
     if not raw:
         return (0,)
-    # Drop pre-release/build suffix before splitting numeric segments
     core = raw.split("-", 1)[0].split("+", 1)[0]
     parts: list[int] = []
     for seg in core.split("."):
@@ -85,21 +88,82 @@ def can_git_self_update(repo_root: Optional[Path] = None) -> bool:
     return (root / ".git").exists() and bool(shutil.which("git"))
 
 
-def _pick_release_asset_url(assets: list[dict]) -> Optional[str]:
-    """Prefer a .zip or .exe asset from a GitHub Release."""
-    for ext in (".zip", ".exe"):
-        for asset in assets or []:
-            name = str(asset.get("name") or "").lower()
-            url = str(asset.get("browser_download_url") or "")
-            if name.endswith(ext) and url.startswith("https://"):
-                return url
-    return None
+def _get_install_dir(install_dir: Optional[Path] = None) -> Path:
+    if install_dir is not None:
+        return Path(install_dir).resolve()
+    return Path(sys.executable).resolve().parent
+
+
+def can_frozen_self_update(install_dir: Optional[Path] = None) -> bool:
+    """Return True when running as a writable frozen Windows app (or explicit install_dir)."""
+    if os.name != "nt":
+        return False
+    if install_dir is None and not getattr(sys, "frozen", False):
+        return False
+    target = _get_install_dir(install_dir)
+    if not target.is_dir():
+        return False
+    probe = target / f".ezwebp_write_probe_{uuid.uuid4().hex[:8]}"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        try:
+            probe.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
+def _pick_release_assets(assets: list[dict]) -> tuple[Optional[str], Optional[str]]:
+    """Return `(installer_url, zip_url)` from a GitHub Release's assets list."""
+    installer_url: Optional[str] = None
+    fallback_exe_url: Optional[str] = None
+    zip_url: Optional[str] = None
+
+    for asset in assets or []:
+        name = str(asset.get("name") or "").lower()
+        url = str(asset.get("browser_download_url") or "")
+        if not url.startswith("https://"):
+            continue
+        if name.endswith(".exe"):
+            if ("setup" in name or "installer" in name) and not installer_url:
+                installer_url = url
+            elif not fallback_exe_url:
+                fallback_exe_url = url
+        elif name.endswith(".zip") and not zip_url:
+            zip_url = url
+
+    return (installer_url or fallback_exe_url), zip_url
+
+
+def _resolve_update_mode(
+    git_ok: bool,
+    installer_url: Optional[str],
+    zip_url: Optional[str],
+    install_dir: Optional[Path] = None,
+) -> str:
+    """Choose update mode: 'git' | 'installer' | 'zip' | 'manual'."""
+    if git_ok:
+        return "git"
+    if can_frozen_self_update(install_dir):
+        target = _get_install_dir(install_dir)
+        is_installed = (target / "unins000.exe").is_file()
+        if is_installed and installer_url:
+            return "installer"
+        if zip_url:
+            return "zip"
+        if installer_url:
+            return "installer"
+    return "manual"
 
 
 def check_for_updates(
     repo: Optional[str] = None,
     current_version: str = __version__,
     repo_root: Optional[Path] = None,
+    install_dir: Optional[Path] = None,
 ) -> dict:
     """Check GitHub Releases (or main branch app/__init__.py) for a newer EzWEBP version."""
     target_repo = (repo if repo is not None else detect_github_repo(repo_root)).strip()
@@ -114,8 +178,12 @@ def check_for_updates(
             "update_available": False,
             "release_url": "",
             "download_url": "",
+            "installer_url": "",
+            "zip_url": "",
             "notes": "",
             "can_git_update": git_ok,
+            "can_self_update": git_ok,
+            "update_mode": "git" if git_ok else "manual",
             "message": "No GitHub repo linked yet — add your GitHub URL or set GITHUB_REPO in app/__init__.py.",
         }
 
@@ -136,8 +204,12 @@ def check_for_updates(
             "update_available": False,
             "release_url": f"https://github.com/{target_repo}",
             "download_url": "",
+            "installer_url": "",
+            "zip_url": "",
             "notes": "",
             "can_git_update": git_ok,
+            "can_self_update": git_ok,
+            "update_mode": "git" if git_ok else "manual",
             "message": f"Could not reach GitHub: {exc}",
         }
 
@@ -146,7 +218,9 @@ def check_for_updates(
         tag = str(data.get("tag_name") or "").strip()
         latest_clean = tag.lstrip("vV") or current_version
         release_url = str(data.get("html_url") or f"https://github.com/{target_repo}/releases")
-        download_url = _pick_release_asset_url(data.get("assets") or []) or release_url
+        installer_url, zip_url = _pick_release_assets(data.get("assets") or [])
+        download_url = installer_url or zip_url or release_url
+        mode = _resolve_update_mode(git_ok, installer_url, zip_url, install_dir=install_dir)
         body = str(data.get("body") or "").strip()
         if len(body) > 260:
             body = body[:260].rstrip() + "..."
@@ -159,8 +233,12 @@ def check_for_updates(
             "update_available": available,
             "release_url": release_url,
             "download_url": download_url,
+            "installer_url": installer_url or "",
+            "zip_url": zip_url or "",
             "notes": body,
             "can_git_update": git_ok,
+            "can_self_update": mode in ("git", "installer", "zip"),
+            "update_mode": mode,
             "message": (
                 f"Update v{latest_clean} is available!"
                 if available
@@ -169,7 +247,6 @@ def check_for_updates(
         }
 
     if resp.status_code == 404:
-        # No GitHub Releases published yet -> fallback to reading app/__init__.py on main
         raw_url = f"https://raw.githubusercontent.com/{target_repo}/main/app/__init__.py"
         try:
             raw_resp = requests.get(raw_url, headers={"User-Agent": f"EzWEBP/{current_version}"}, timeout=8)
@@ -187,8 +264,12 @@ def check_for_updates(
                         "update_available": available,
                         "release_url": repo_url,
                         "download_url": repo_url,
+                        "installer_url": "",
+                        "zip_url": "",
                         "notes": "",
                         "can_git_update": git_ok,
+                        "can_self_update": git_ok,
+                        "update_mode": "git" if git_ok else "manual",
                         "message": (
                             f"Update v{latest_clean} is available on GitHub!"
                             if available
@@ -206,10 +287,173 @@ def check_for_updates(
         "update_available": False,
         "release_url": f"https://github.com/{target_repo}",
         "download_url": "",
+        "installer_url": "",
+        "zip_url": "",
         "notes": "",
         "can_git_update": git_ok,
+        "can_self_update": git_ok,
+        "update_mode": "git" if git_ok else "manual",
         "message": f"GitHub returned status {resp.status_code}. Check that the repository is public.",
     }
+
+
+def _stream_download(
+    url: str,
+    dest: Path,
+    progress_cb: Optional[ProgressCallback] = None,
+    start_pct: float = 10.0,
+    end_pct: float = 80.0,
+) -> None:
+    """Stream-download an HTTPS release asset with progress reporting."""
+    if not url.startswith("https://"):
+        raise RuntimeError("Update URL must use HTTPS.")
+    with requests.get(url, stream=True, timeout=60, headers={"User-Agent": f"EzWEBP/{__version__}"}) as resp:
+        resp.raise_for_status()
+        total = int(resp.headers.get("Content-Length") or 0)
+        downloaded = 0
+        with open(dest, "wb") as fh:
+            for chunk in resp.iter_content(chunk_size=131072):
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                downloaded += len(chunk)
+                if progress_cb and total > 0:
+                    frac = min(1.0, downloaded / total)
+                    pct = start_pct + frac * (end_pct - start_pct)
+                    mb = downloaded / (1024 * 1024)
+                    total_mb = total / (1024 * 1024)
+                    progress_cb(pct, f"Downloading update... {mb:.1f} / {total_mb:.1f} MB")
+
+
+def _ps_quote(path_str: str) -> str:
+    return "'" + str(path_str).replace("'", "''") + "'"
+
+
+def _find_extracted_root(extract_dir: Path) -> Path:
+    """Locate the directory containing `EzWEBP.exe` inside an extracted release zip."""
+    if (extract_dir / "EzWEBP.exe").is_file():
+        return extract_dir
+    for child in extract_dir.iterdir():
+        if child.is_dir() and (child / "EzWEBP.exe").is_file():
+            return child
+    raise RuntimeError("Update archive does not contain EzWEBP.exe.")
+
+
+def apply_frozen_update(
+    update_info: dict,
+    progress_cb: Optional[ProgressCallback] = None,
+    install_dir: Optional[Path] = None,
+    current_pid: Optional[int] = None,
+    launch_helper: bool = True,
+) -> dict:
+    """Download a Windows release asset (installer or zip) and stage a detached self-swap helper."""
+    mode = str(update_info.get("update_mode") or "").lower()
+    if mode not in ("installer", "zip"):
+        raise RuntimeError("This installation cannot auto-update in place. Please download the update manually.")
+
+    target_url = str(
+        (update_info.get("installer_url") if mode == "installer" else update_info.get("zip_url"))
+        or ""
+    ).strip()
+    if not target_url.startswith("https://"):
+        raise RuntimeError("No valid HTTPS update download URL was found in the latest release.")
+
+    target_dir = _get_install_dir(install_dir)
+    pid = int(current_pid if current_pid is not None else os.getpid())
+    staging = Path(tempfile.gettempdir()) / f"ezwebp_update_{uuid.uuid4().hex[:8]}"
+    staging.mkdir(parents=True, exist_ok=True)
+
+    def _report(pct: float, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    exe_path = target_dir / "EzWEBP.exe"
+    script_path = staging / "apply_update.ps1"
+
+    try:
+        if mode == "installer":
+            setup_path = staging / "EzWEBP-Setup.exe"
+            _report(10.0, "Downloading installer...")
+            _stream_download(target_url, setup_path, progress_cb=_report, start_pct=10.0, end_pct=85.0)
+            _report(90.0, "Preparing installer...")
+            ps_script = "\r\n".join([
+                f"$targetPid = {pid}",
+                "$deadline = (Get-Date).AddSeconds(15)",
+                "while ((Get-Date) -lt $deadline) {",
+                "  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
+                "  Start-Sleep -Milliseconds 250",
+                "}",
+                f"$setup = {_ps_quote(str(setup_path))}",
+                f"$exe = {_ps_quote(str(exe_path))}",
+                f"$staging = {_ps_quote(str(staging))}",
+                "Start-Process -FilePath $setup -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/SUPPRESSMSGBOXES','/NORESTART' -Wait",
+                "if (Test-Path $exe) { Start-Process -FilePath $exe }",
+                "Start-Sleep -Seconds 2",
+                "Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue",
+            ])
+        else:
+            zip_path = staging / "EzWEBP-update.zip"
+            extract_dir = staging / "extracted"
+            _report(10.0, "Downloading update...")
+            _stream_download(target_url, zip_path, progress_cb=_report, start_pct=10.0, end_pct=65.0)
+            _report(70.0, "Extracting update...")
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(extract_dir)
+            src_root = _find_extracted_root(extract_dir)
+            _report(88.0, "Preparing restart...")
+            ps_script = "\r\n".join([
+                f"$targetPid = {pid}",
+                "$deadline = (Get-Date).AddSeconds(15)",
+                "while ((Get-Date) -lt $deadline) {",
+                "  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
+                "  Start-Sleep -Milliseconds 250",
+                "}",
+                f"$src = {_ps_quote(str(src_root))}",
+                f"$dst = {_ps_quote(str(target_dir))}",
+                f"$exe = {_ps_quote(str(exe_path))}",
+                f"$staging = {_ps_quote(str(staging))}",
+                "robocopy $src $dst /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null",
+                "if (Test-Path $exe) { Start-Process -FilePath $exe }",
+                "Start-Sleep -Seconds 2",
+                "Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue",
+            ])
+
+        script_path.write_text(ps_script, encoding="utf-8")
+
+        if launch_helper:
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0)
+                )
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    str(script_path),
+                ],
+                creationflags=creationflags,
+                close_fds=True,
+            )
+
+        _report(100.0, "Update ready — restarting EzWEBP...")
+        return {
+            "updated": True,
+            "will_restart": True,
+            "mode": mode,
+            "helper_script": str(script_path),
+            "message": "Update ready! Restarting EzWEBP...",
+        }
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 def apply_git_update(
@@ -273,5 +517,28 @@ def apply_git_update(
     _report(100.0, "Updated! Restart EzWEBP to finish.")
     return {
         "updated": True,
+        "will_restart": False,
         "message": "Updated! Close and reopen EzWEBP to run the new version.",
     }
+
+
+def apply_update(progress_cb: Optional[ProgressCallback] = None) -> dict:
+    """Apply an in-app update using git (source clone) or self-swap helper (standalone Windows build)."""
+    if can_git_self_update():
+        return apply_git_update(progress_cb=progress_cb)
+    if getattr(sys, "frozen", False) and os.name == "nt":
+        info = check_for_updates()
+        if not info.get("update_available"):
+            return {
+                "updated": False,
+                "will_restart": False,
+                "message": info.get("message") or "You're already up to date.",
+            }
+        if not info.get("can_self_update"):
+            raise RuntimeError(
+                "This folder is not writable for automatic updates. Use Download update to grab the latest release."
+            )
+        return apply_frozen_update(info, progress_cb=progress_cb)
+    raise RuntimeError(
+        "Automatic in-app updates aren't available here. Use Download update to grab the latest release."
+    )
