@@ -1,6 +1,6 @@
 """EzWEBP desktop application package."""
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 # Set to "your-username/EzWEBP" when sharing standalone .exe builds so
 # the in-app updater knows which GitHub repository to check for new versions.
