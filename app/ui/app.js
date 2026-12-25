@@ -438,9 +438,26 @@
     $("fitModeField").classList.toggle("hidden", state.keepAspect && !isSeq);
   }
 
+  function isEditingLibraryItem() {
+    return Boolean(state.app?.editing_library_item);
+  }
+
   function updateConvertButtonLabel() {
     const btn = $("convertBtn");
     if (state.busyConvert) return;
+    if (isEditingLibraryItem()) {
+      if (!state.hasConverted) {
+        btn.textContent = "Save Changes";
+        btn.classList.remove("dirty");
+      } else if (state.settingsDirty) {
+        btn.textContent = "Save Changes";
+        btn.classList.add("dirty");
+      } else {
+        btn.textContent = "Saved";
+        btn.classList.remove("dirty");
+      }
+      return;
+    }
     if (!state.hasConverted) {
       btn.textContent = "Convert to WebP";
       btn.classList.remove("dirty");
@@ -536,7 +553,9 @@
     setActivePill($("widthPills"), (b) => b.dataset.width === "");
     updateScaleMeta();
 
-    if (src.kind === "video" && src.duration && src.duration > 0.2) {
+    const isVideo = src.kind === "video";
+    const isAnimImg = (src.kind === "gif" || src.kind === "webp") && src.is_animated;
+    if ((isVideo || isAnimImg) && src.duration && src.duration > 0.2) {
       const dur = Number(src.duration.toFixed(2));
       $("trimStartRange").max = String(dur);
       $("trimEndRange").max = String(dur);
@@ -544,21 +563,15 @@
       $("trimEndRange").value = String(dur);
       $("trimStartInput").value = "0";
       $("trimEndInput").value = String(dur);
+      $("useStartBtn").classList.toggle("hidden", !isVideo);
+      $("useEndBtn").classList.toggle("hidden", !isVideo);
       $("trimBar").classList.remove("hidden");
       updateTrimFill();
     } else {
       $("trimBar").classList.add("hidden");
     }
 
-    const isAnimImg = (src.kind === "gif" || src.kind === "webp") && src.is_animated && src.duration && src.duration > 0.2;
-    $("animTrimField").classList.toggle("hidden", !isAnimImg);
-    if (isAnimImg) {
-      $("animTrimStartInput").value = "0";
-      $("animTrimStartInput").max = String(Number(src.duration.toFixed(2)));
-      $("animTrimEndInput").value = "";
-      $("animTrimEndInput").placeholder = String(Number(src.duration.toFixed(2)));
-      $("animTrimEndInput").max = String(Number(src.duration.toFixed(2)));
-    }
+    $("animTrimField").classList.add("hidden");
 
     const isSeq = src.kind === "sequence";
     const isStatic = src.kind === "image";
@@ -789,6 +802,8 @@
       state.crop = null;
       $("cropBar").classList.add("hidden");
       $("cropOverlay").classList.add("hidden");
+      $("editingLibPill").classList.add("hidden");
+      $("editLibActions").classList.add("hidden");
       updateCropIndicator();
       const v = $("previewVideo");
       v.pause();
@@ -799,6 +814,15 @@
     }
 
     const src = appData.source;
+    const editItem = appData.editing_library_item || null;
+    $("editingLibPill").classList.toggle("hidden", !editItem);
+    $("editLibActions").classList.toggle("hidden", !editItem);
+    $("saveFolderRow").classList.toggle("hidden", Boolean(editItem));
+    if (editItem) {
+      $("editingLibLabel").textContent = editItem.name;
+      $("editingLibLabel").title = editItem.rel_path;
+    }
+
     const sourceId = appData.source_id || `${src.path}:${src.kind}`;
     if (state.lastSourceId !== sourceId) {
       state.lastSourceId = sourceId;
@@ -806,6 +830,9 @@
       delete $("saveFolderSelect").dataset.userPicked;
       $("saveFolderSelect").value = appData.settings?.default_library_folder || "";
       initDefaultsForSource(src);
+      if (editItem) {
+        $("outputNameInput").value = `${editItem.stem}_edited`;
+      }
     } else if (src.kind === "sequence") {
       if (state.crop) {
         state.crop = normalizeCropRect(state.crop, src);
@@ -864,7 +891,9 @@
 
     if (out) {
       if (!state.customNameDirty || !$("outputNameInput").value.trim()) {
-        const stem = (appData.suggested_name || "output.webp").replace(/\.webp$/i, "");
+        const stem = editItem
+          ? `${editItem.stem}_edited`
+          : (appData.suggested_name || "output.webp").replace(/\.webp$/i, "");
         $("outputNameInput").value = stem;
       }
       $("outputStats").textContent = formatStats(out);
@@ -893,6 +922,7 @@
 
     renderSequenceStrip(src);
     renderPreview();
+    updateConvertButtonLabel();
   }
 
   function showDownloadStatus(onEditor, pct, msg, isError = false) {
@@ -1052,33 +1082,91 @@
       opts.crop_h = crop.h;
     }
 
-    if (src?.kind === "video" && !$("trimBar").classList.contains("hidden")) {
+    if (!$("trimBar").classList.contains("hidden")) {
       const st = parseFloat($("trimStartInput").value);
       const en = parseFloat($("trimEndInput").value);
       if (!isNaN(st) && st > 0) opts.start_time = st;
-      if (!isNaN(en) && en > 0 && src.duration && en < src.duration - 0.05) opts.end_time = en;
-    } else if ((src?.kind === "gif" || src?.kind === "webp") && !$("animTrimField").classList.contains("hidden")) {
-      const st = parseFloat($("animTrimStartInput").value);
-      const enRaw = $("animTrimEndInput").value.trim();
-      const en = enRaw ? parseFloat(enRaw) : NaN;
-      if (!isNaN(st) && st > 0) opts.start_time = st;
-      if (!isNaN(en) && en > 0 && (!src.duration || en < src.duration - 0.05)) opts.end_time = en;
+      if (!isNaN(en) && en > 0 && src?.duration && en < src.duration - 0.05) opts.end_time = en;
     }
 
     return opts;
   }
 
-  async function handleConvert() {
+  async function handleConvert(applyMode = null) {
     if (!state.app?.source || state.busyConvert) return;
+    const editItem = state.app?.editing_library_item || null;
+    const effectiveMode = applyMode || (editItem ? "replace" : "");
+
+    // Fast path when editing a Library item and output is already up-to-date
+    if (editItem && state.hasConverted && !state.settingsDirty) {
+      if (effectiveMode === "copy") {
+        try {
+          const copyName = $("outputNameInput").value.trim() || `${editItem.stem}_edited`;
+          const res = await apiFetch("/api/quick-save", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              filename: copyName,
+              destination: "library",
+              folder: editItem.folder,
+            }),
+          });
+          if (res.state) {
+            state.app = res.state;
+            syncSettingsUI(res.state);
+          }
+          showToast(
+            `Saved copy ${res.item.name}`,
+            "View in Library",
+            () => {
+              state.libFolder = editItem.folder || "__all__";
+              switchNav("library");
+            }
+          );
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+      if (effectiveMode === "replace") {
+        try {
+          const res = await apiFetch("/api/library/items/replace", { method: "POST" });
+          if (res.state) {
+            state.app = res.state;
+            syncSettingsUI(res.state);
+          }
+          showToast(
+            `Saved changes to ${res.item.name}`,
+            "View in Library",
+            () => {
+              state.libFolder = editItem.folder || "__all__";
+              switchNav("library");
+            }
+          );
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+    }
+
     state.busyConvert = true;
     $("convertBtn").disabled = true;
+    $("saveAsCopyBtn").disabled = true;
     $("convertError").classList.add("hidden");
     $("convertProgress").classList.remove("hidden");
     $("convertProgressFill").style.width = "8%";
-    $("convertStatusText").textContent = "Starting conversion...";
+    $("convertStatusText").textContent = editItem ? "Saving changes..." : "Starting conversion...";
 
     try {
       const opts = gatherConvertOptions();
+      if (editItem && effectiveMode) {
+        opts.apply_to_library = effectiveMode;
+        if (effectiveMode === "copy") {
+          opts.save_name = $("outputNameInput").value.trim() || `${editItem.stem}_edited`;
+          opts.save_folder = editItem.folder;
+        }
+      }
       const { job_id } = await apiFetch("/api/convert", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1093,7 +1181,26 @@
       state.settingsDirty = false;
       renderApp(updated);
       $("convertProgress").classList.add("hidden");
-      if (updated.last_auto_saved?.destination === "library") {
+
+      if (updated.saved_edit?.destination === "library_replace") {
+        showToast(
+          `Saved changes to ${updated.saved_edit.item.name} · ${formatBytes(updated.output?.file_size)}`,
+          "View in Library",
+          () => {
+            state.libFolder = updated.saved_edit.folder || "__all__";
+            switchNav("library");
+          }
+        );
+      } else if (updated.saved_edit?.destination === "library") {
+        showToast(
+          `Saved copy ${updated.saved_edit.item.name}`,
+          "View in Library",
+          () => {
+            state.libFolder = updated.saved_edit.folder || "__all__";
+            switchNav("library");
+          }
+        );
+      } else if (updated.last_auto_saved?.destination === "library") {
         showToast(
           `Converted & saved to Library · ${formatBytes(updated.output?.file_size)}`,
           "View in Library",
@@ -1116,6 +1223,7 @@
     } finally {
       state.busyConvert = false;
       $("convertBtn").disabled = false;
+      $("saveAsCopyBtn").disabled = false;
       updateConvertButtonLabel();
     }
   }
@@ -2720,7 +2828,7 @@
       $("trimStartInput").value = String(Number(s.toFixed(2)));
       $("trimEndInput").value = String(Number(e.toFixed(2)));
       updateTrimFill();
-      if (seekTarget !== null && isFinite(videoEl.duration)) {
+      if (seekTarget !== null && state.app?.source?.kind === "video" && isFinite(videoEl.duration)) {
         videoEl.currentTime = Math.max(0, Math.min(videoEl.duration, seekTarget));
       }
       markDirty(false);
@@ -2767,7 +2875,10 @@
     });
 
     // Convert & Save
-    $("convertBtn").addEventListener("click", handleConvert);
+    $("convertBtn").addEventListener("click", () => handleConvert());
+    $("saveAsCopyBtn").addEventListener("click", () => handleConvert("copy"));
+    $("backToLibraryBtn").addEventListener("click", () => switchNav("library"));
+    $("backToLibFooterBtn").addEventListener("click", () => switchNav("library"));
     $("outputNameInput").addEventListener("input", () => {
       state.customNameDirty = true;
     });

@@ -525,3 +525,96 @@ def test_sequence_source_id_stability_and_frame_endpoint(server: LocalMediaServe
     )
     assert up2.status_code == 200
     assert up2.json()["source_id"] != sid1
+
+
+def test_edit_library_webp_crop_trim_and_save_changes(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+
+    # Create folder and enable auto_save_on_convert to verify edit-in-place never creates duplicates
+    assert requests.post(f"{base}/api/library/folders", json={"name": "Edits"}, timeout=5).status_code == 201
+    assert requests.post(
+        f"{base}/api/settings",
+        json={"default_save_target": "library", "default_library_folder": "Edits", "auto_save_on_convert": True},
+        timeout=5,
+    ).status_code == 200
+
+    # Create a 5-frame 160x120 animated WebP inside Library/Edits
+    tmp_webp = server.state.workspace.new_output_path("seed")
+    frames = [Image.new("RGBA", (160, 120), (40 * i % 255, 80, 180, 255)) for i in range(5)]
+    frames[0].save(
+        tmp_webp,
+        format="WEBP",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[120, 120, 120, 120, 120],
+        loop=0,
+        quality=80,
+        method=2,
+    )
+    for f in frames:
+        f.close()
+    saved = server.state.library.save_webp(tmp_webp, "clip_to_edit", folder="Edits")
+    orig_rel = saved["item"]["rel_path"]
+    orig_path = Path(saved["saved_path"]).resolve()
+
+    # Open the saved WebP from Library -> must track editing_library_item and load workspace copy
+    op = requests.post(f"{base}/api/library/items/open", json={"rel_path": orig_rel}, timeout=5)
+    assert op.status_code == 200
+    op_data = op.json()
+    assert op_data["editing_library_item"]["rel_path"] == orig_rel
+    assert Path(op_data["source"]["path"]).resolve() != orig_path
+
+    def _run_convert(payload: dict) -> dict:
+        resp = requests.post(f"{base}/api/convert", json=payload, timeout=5)
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+            if j["status"] != "running":
+                assert j["status"] == "done", j
+                return j["result"]
+            time.sleep(0.1)
+        raise AssertionError("Convert job timed out")
+
+    # Save Changes (replace original) with crop + trim
+    res_rep = _run_convert({
+        "crop_x": 20,
+        "crop_y": 10,
+        "crop_w": 100,
+        "crop_h": 80,
+        "start_time": 0.12,
+        "end_time": 0.48,
+        "quality": 75,
+        "effort": 4,
+        "apply_to_library": "replace",
+    })
+    assert res_rep["saved_edit"]["destination"] == "library_replace"
+    assert res_rep["saved_edit"]["item"]["rel_path"] == orig_rel
+    assert "last_auto_saved" not in res_rep
+
+    # Still exactly 1 file in Edits folder, overwritten in place with cropped & trimmed specs
+    items_after_replace = requests.get(f"{base}/api/library?folder=Edits", timeout=5).json()["items"]
+    assert len(items_after_replace) == 1
+    assert items_after_replace[0]["width"] == 100
+    assert items_after_replace[0]["height"] == 80
+    assert items_after_replace[0]["frame_count"] == 3
+
+    # Save as Copy -> creates a second file in the same folder without altering original
+    res_copy = _run_convert({
+        "crop_x": 0,
+        "crop_y": 0,
+        "crop_w": 80,
+        "crop_h": 60,
+        "quality": 75,
+        "effort": 4,
+        "apply_to_library": "copy",
+        "save_name": "clip_copy",
+    })
+    assert res_copy["saved_edit"]["destination"] == "library"
+    assert res_copy["saved_edit"]["item"]["rel_path"] == "Edits/clip_copy.webp"
+    items_after_copy = requests.get(f"{base}/api/library?folder=Edits", timeout=5).json()["items"]
+    assert len(items_after_copy) == 2
+    by_name = {it["name"]: it for it in items_after_copy}
+    assert by_name["clip_to_edit.webp"]["width"] == 100
+    assert by_name["clip_copy.webp"]["width"] == 80

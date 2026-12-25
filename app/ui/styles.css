@@ -2485,3 +2485,51 @@ kbd {
   align-items: center;
   gap: 6px;
 }
+
+/* Library Edit Mode */
+.editing-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 340px;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.editing-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.editing-pill-back {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 99px;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.editing-pill-back:hover {
+  background: var(--surface-hover);
+}
+
+.edit-lib-actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+}
