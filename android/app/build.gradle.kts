@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
@@ -26,13 +28,25 @@ android {
   }
 
   signingConfigs {
-    val keystorePath = System.getenv("EZWEBP_KEYSTORE_PATH")
-    if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
-      create("releaseEnv") {
-        storeFile = file(keystorePath)
-        storePassword = System.getenv("EZWEBP_KEYSTORE_PASSWORD")
-        keyAlias = System.getenv("EZWEBP_KEY_ALIAS")
-        keyPassword = System.getenv("EZWEBP_KEY_PASSWORD")
+    val envKeystorePath = System.getenv("EZWEBP_KEYSTORE_PATH")
+    val localPropsFile = File(System.getProperty("user.home"), ".ezwebp-signing/signing.properties")
+    val localProps = Properties().apply {
+      if (localPropsFile.exists()) {
+        localPropsFile.inputStream().use { load(it) }
+      }
+    }
+    val resolvedPath = envKeystorePath?.takeIf { it.isNotBlank() }
+      ?: localProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+
+    if (!resolvedPath.isNullOrBlank() && file(resolvedPath).exists()) {
+      create("releaseSigned") {
+        storeFile = file(resolvedPath)
+        storePassword = System.getenv("EZWEBP_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: localProps.getProperty("storePassword")
+        keyAlias = System.getenv("EZWEBP_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+          ?: localProps.getProperty("keyAlias")
+        keyPassword = System.getenv("EZWEBP_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: localProps.getProperty("keyPassword")
       }
     }
   }
@@ -41,7 +55,7 @@ android {
     release {
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfig = signingConfigs.findByName("releaseEnv") ?: signingConfigs.getByName("debug")
+      signingConfig = signingConfigs.findByName("releaseSigned") ?: signingConfigs.getByName("debug")
     }
   }
   compileOptions {
