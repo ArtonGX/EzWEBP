@@ -162,16 +162,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = BuildConfig.VERSION_NAME
         val s = settingsStore.settings.value
 
+        var showingWhatsNew = false
         if (!s.tutorialCompleted) {
             _state.update { it.copy(tourStep = 0) }
         } else if (s.lastSeenVersion.isNotBlank()) {
             val section = UpdateChecker.getChangelogForVersion(changelogMarkdown, current)
             if (UpdateChecker.isFeatureRelease(s.lastSeenVersion, current, section) && section != null) {
+                showingWhatsNew = true
                 _state.update { it.copy(whatsNewSection = section) }
             }
         }
 
-        if (s.lastSeenVersion != current) {
+        if (!showingWhatsNew && s.lastSeenVersion != current) {
             settingsStore.update { it.copy(lastSeenVersion = current) }
         }
 
@@ -249,6 +251,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissWhatsNew() {
+        val current = BuildConfig.VERSION_NAME
+        if (settingsStore.settings.value.lastSeenVersion != current) {
+            settingsStore.update { it.copy(lastSeenVersion = current) }
+        }
         _state.update { it.copy(whatsNewSection = null) }
     }
 
