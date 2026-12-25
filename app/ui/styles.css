@@ -42,6 +42,26 @@
   color-scheme: dark;
 }
 
+:root[data-theme="oled"] {
+  --bg: #000000;
+  --surface: #070709;
+  --surface-subtle: #111115;
+  --surface-hover: #1a1a20;
+  --border: #1d1d24;
+  --border-strong: #2e2e38;
+  --ink: #f4f4f6;
+  --ink-secondary: #c4c4cc;
+  --muted: #8b8b96;
+  --primary: #f4f4f6;
+  --primary-hover: #dcdce2;
+  --primary-ink: #000000;
+  --checker-a: #121216;
+  --checker-b: #050507;
+  --shadow-sm: none;
+  --shadow-pop: 0 18px 48px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  color-scheme: dark;
+}
+
 :root[data-theme="light"] {
   --bg: #f7f7f8;
   --surface: #ffffff;
@@ -154,13 +174,120 @@ html, body {
   flex-shrink: 0;
 }
 
-/* Theme Icon Switching */
+/* Theme Icon Switching & Hold-for-OLED Eclipse */
 :root .icon-sun { display: block; }
 :root .icon-moon { display: none; }
+:root .icon-oled { display: none; }
 :root[data-theme="light"] .icon-sun { display: none; }
 :root[data-theme="light"] .icon-moon { display: block; }
+:root[data-theme="light"] .icon-oled { display: none; }
 :root[data-theme="dark"] .icon-sun { display: block; }
 :root[data-theme="dark"] .icon-moon { display: none; }
+:root[data-theme="dark"] .icon-oled { display: none; }
+:root[data-theme="oled"] .icon-sun { display: none; }
+:root[data-theme="oled"] .icon-moon { display: none; }
+:root[data-theme="oled"] .icon-oled { display: block; color: var(--ink); }
+
+.theme-toggle-btn {
+  position: relative;
+  overflow: visible;
+  touch-action: none;
+  user-select: none;
+}
+
+.theme-hold-ring {
+  position: absolute;
+  inset: -1px;
+  width: 32px;
+  height: 32px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  color: var(--accent);
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.theme-toggle-btn.charging .theme-hold-ring {
+  opacity: 1;
+}
+
+.theme-toggle-btn.charging .theme-hold-ring circle {
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 0.55s linear;
+}
+
+.theme-toggle-btn.charging {
+  transform: scale(0.92);
+  transition: transform 0.2s ease;
+}
+
+@keyframes themeEclipseExpand {
+  0% {
+    clip-path: circle(0px at var(--rx, 92vw) var(--ry, 24px));
+    opacity: 0.96;
+  }
+  70% {
+    clip-path: circle(160vmax at var(--rx, 92vw) var(--ry, 24px));
+    opacity: 0.96;
+  }
+  100% {
+    clip-path: circle(160vmax at var(--rx, 92vw) var(--ry, 24px));
+    opacity: 0;
+  }
+}
+
+.theme-ripple {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 200;
+  background: var(--ripple-color, #000000);
+}
+
+.theme-ripple.animate {
+  animation: themeEclipseExpand 0.62s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-ripple.animate {
+    animation: none;
+  }
+  .theme-toggle-btn.charging .theme-hold-ring circle {
+    transition: none;
+  }
+}
+
+/* Favorites & 2-Click Bulk Delete */
+.rail-star-icon {
+  color: var(--warning);
+  margin-right: 4px;
+  font-size: 11px;
+}
+
+.lib-fav-btn {
+  color: var(--muted);
+  font-size: 13px;
+  transition: color 0.14s ease, transform 0.14s ease, background 0.14s ease;
+}
+
+.lib-fav-btn:hover {
+  color: var(--warning);
+  background: var(--warning-bg);
+}
+
+.lib-fav-btn.active {
+  color: var(--warning);
+}
+
+.lib-fav-btn.pop {
+  transform: scale(1.28);
+}
+
+#bulkDeleteBtn.confirm-armed {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: var(--danger);
+}
 
 /* Subtle Theme-Aware Scrollbars */
 * {

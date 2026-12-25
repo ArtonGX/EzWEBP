@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import threading
@@ -154,6 +155,81 @@ class LibraryManager:
         out["rel_path"] = f"{folder_name}/{file_path.name}" if folder_name else file_path.name
         return out
 
+    def _favorites_path(self) -> Path:
+        return self.ensure_root() / ".favorites.json"
+
+    def _norm_rel(self, rel_path: str) -> str:
+        return (rel_path or "").strip().replace("\\", "/").lstrip("/")
+
+    def _load_favorites(self) -> set[str]:
+        path = self._favorites_path()
+        if not path.is_file():
+            return set()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return {self._norm_rel(str(p)) for p in raw if str(p).strip()}
+        except Exception:
+            pass
+        return set()
+
+    def _save_favorites(self, favs: set[str]) -> None:
+        path = self._favorites_path()
+        tmp = path.parent / f".favorites_{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp.write_text(json.dumps(sorted(favs), indent=2), encoding="utf-8")
+            os.replace(str(tmp), str(path))
+        except Exception:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise
+
+    def _prune_favorites(self, favs: set[str]) -> set[str]:
+        root = self.ensure_root()
+        valid: set[str] = set()
+        for rel in favs:
+            candidate = (root / rel).resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                continue
+            if _is_lib_file(candidate):
+                valid.add(rel)
+        if valid != favs:
+            try:
+                self._save_favorites(valid)
+            except Exception:
+                pass
+        return valid
+
+    def _update_favorite_path(self, old_rel: str, new_rel: Optional[str]) -> None:
+        old_n = self._norm_rel(old_rel)
+        with self._lock:
+            favs = self._load_favorites()
+            if old_n not in favs:
+                return
+            favs.discard(old_n)
+            if new_rel:
+                favs.add(self._norm_rel(new_rel))
+            self._save_favorites(favs)
+
+    def toggle_favorite(self, rel_path: str) -> dict:
+        target = self.resolve_item_path(rel_path)
+        root = self.ensure_root()
+        folder_name = "" if target.parent == root else target.parent.name
+        norm_rel = f"{folder_name}/{target.name}" if folder_name else target.name
+        with self._lock:
+            favs = self._prune_favorites(self._load_favorites())
+            if norm_rel in favs:
+                favs.discard(norm_rel)
+                is_fav = False
+            else:
+                favs.add(norm_rel)
+                is_fav = True
+            self._save_favorites(favs)
+            fav_count = len(favs)
+        return {"rel_path": norm_rel, "favorite": is_fav, "favorites_count": fav_count}
+
     def list_folders(self) -> dict:
         root = self.ensure_root()
         root_count = sum(1 for p in root.iterdir() if _is_lib_file(p))
@@ -164,11 +240,14 @@ class LibraryManager:
                 count = sum(1 for p in entry.iterdir() if _is_lib_file(p))
                 folders.append({"name": entry.name, "count": count})
                 total_count += count
+        with self._lock:
+            favs = self._prune_favorites(self._load_favorites())
         return {
             "library_dir": str(root),
             "folders": folders,
             "root_count": root_count,
             "total_count": total_count,
+            "favorites_count": len(favs),
         }
 
     def create_folder(self, name: str) -> dict:
@@ -192,6 +271,15 @@ class LibraryManager:
         if new_dir.exists() and new_dir.name.lower() != old_dir.name.lower():
             raise ValueError(f"Folder '{safe_new}' already exists.")
         old_dir.rename(new_dir)
+        old_prefix = f"{old_dir.name}/"
+        with self._lock:
+            favs = self._load_favorites()
+            updated = {
+                (f"{safe_new}/{r[len(old_prefix):]}" if r.startswith(old_prefix) else r)
+                for r in favs
+            }
+            if updated != favs:
+                self._save_favorites(updated)
         count = sum(1 for p in new_dir.iterdir() if _is_lib_file(p))
         return {"name": safe_new, "count": count}
 
@@ -202,16 +290,30 @@ class LibraryManager:
             raise ValueError("Cannot delete the root Library folder.")
         moved = 0
         deleted = 0
+        remapped: dict[str, str] = {}
         if keep_files:
             for entry in list(target.iterdir()):
                 if _is_lib_file(entry):
                     dest = make_unique_save_path(str(root), entry.stem, entry.suffix.lower())
                     shutil.move(str(entry), dest)
+                    remapped[f"{target.name}/{entry.name}"] = Path(dest).name
                     moved += 1
             shutil.rmtree(target, ignore_errors=False)
         else:
             deleted = sum(1 for p in target.iterdir() if _is_lib_file(p))
             shutil.rmtree(target, ignore_errors=False)
+        old_prefix = f"{target.name}/"
+        with self._lock:
+            favs = self._load_favorites()
+            next_favs: set[str] = set()
+            for r in favs:
+                if r.startswith(old_prefix):
+                    if keep_files and r in remapped:
+                        next_favs.add(remapped[r])
+                else:
+                    next_favs.add(r)
+            if next_favs != favs:
+                self._save_favorites(next_favs)
         return {"deleted_folder": target.name, "moved_files": moved, "deleted_files": deleted}
 
     def list_items(
@@ -223,7 +325,10 @@ class LibraryManager:
         root = self.ensure_root()
         items: list[dict] = []
 
-        if folder == "__all__" or folder is None:
+        with self._lock:
+            favs = self._prune_favorites(self._load_favorites())
+
+        if folder == "__all__" or folder == "__favorites__" or folder is None:
             for p in root.iterdir():
                 if _is_lib_file(p):
                     items.append(self._probe_cached(p, ""))
@@ -232,6 +337,8 @@ class LibraryManager:
                     for p in sub.iterdir():
                         if _is_lib_file(p):
                             items.append(self._probe_cached(p, sub.name))
+            if folder == "__favorites__":
+                items = [it for it in items if it["rel_path"] in favs]
         elif folder == "":
             for p in root.iterdir():
                 if _is_lib_file(p):
@@ -241,6 +348,9 @@ class LibraryManager:
             for p in target.iterdir():
                 if _is_lib_file(p):
                     items.append(self._probe_cached(p, target.name))
+
+        for it in items:
+            it["favorite"] = it["rel_path"] in favs
 
         q = (query or "").strip().lower()
         if q:
@@ -304,6 +414,9 @@ class LibraryManager:
                 tmp_dest.unlink(missing_ok=True)
             raise
         item = self._probe_cached(dest, folder_name)
+        if changing_ext:
+            old_rel = f"{folder_name}/{target.name}" if folder_name else target.name
+            self._update_favorite_path(old_rel, item["rel_path"])
         return {"saved_path": str(dest), "item": item}
 
     def rename_item(self, rel_path: str, new_name: str) -> dict:
@@ -320,26 +433,35 @@ class LibraryManager:
         src.rename(dest)
         root = self.ensure_root()
         folder_name = "" if dest.parent == root else dest.parent.name
-        return self._probe_cached(dest, folder_name)
+        old_rel = f"{folder_name}/{src.name}" if folder_name else src.name
+        item = self._probe_cached(dest, folder_name)
+        self._update_favorite_path(old_rel, item["rel_path"])
+        return item
 
     def move_item(self, rel_path: str, target_folder: str) -> dict:
         src = self.resolve_item_path(rel_path)
+        root = self.ensure_root()
+        old_folder = "" if src.parent == root else src.parent.name
+        old_rel = f"{old_folder}/{src.name}" if old_folder else src.name
         dest_dir = self._safe_folder_path(target_folder, must_exist=False)
         dest_dir.mkdir(parents=True, exist_ok=True)
         if dest_dir == src.parent:
-            root = self.ensure_root()
-            folder_name = "" if src.parent == root else src.parent.name
-            return self._probe_cached(src, folder_name)
+            return self._probe_cached(src, old_folder)
         dest_str = make_unique_save_path(str(dest_dir), src.stem, src.suffix.lower())
         shutil.move(str(src), dest_str)
         dest = Path(dest_str)
-        root = self.ensure_root()
         folder_name = "" if dest_dir == root else dest_dir.name
-        return self._probe_cached(dest, folder_name)
+        item = self._probe_cached(dest, folder_name)
+        self._update_favorite_path(old_rel, item["rel_path"])
+        return item
 
     def delete_item(self, rel_path: str) -> bool:
         src = self.resolve_item_path(rel_path)
+        root = self.ensure_root()
+        folder_name = "" if src.parent == root else src.parent.name
+        old_rel = f"{folder_name}/{src.name}" if folder_name else src.name
         src.unlink()
+        self._update_favorite_path(old_rel, None)
         return True
 
     def move_items(

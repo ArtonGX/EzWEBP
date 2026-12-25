@@ -64,13 +64,20 @@
           </svg>
         </button>
 
-        <button type="button" class="icon-btn" id="themeBtn" title="Toggle theme" aria-label="Toggle theme">
+        <button type="button" class="icon-btn theme-toggle-btn" id="themeBtn" title="Toggle theme (hold for Pure Black OLED)" aria-label="Toggle theme">
+          <svg class="theme-hold-ring" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+            <circle cx="16" cy="16" r="14" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="88" stroke-dashoffset="88"/>
+          </svg>
           <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
           </svg>
           <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg class="icon-oled" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <circle cx="12" cy="12" r="7.5" fill="#000000" stroke="currentColor" stroke-width="1.8"/>
+            <circle cx="12" cy="12" r="2.2" fill="currentColor" opacity="0.5"/>
           </svg>
         </button>
       </div>
@@ -544,8 +551,12 @@
       <aside class="library-rail">
         <div class="rail-section">
           <button type="button" class="rail-item active" id="railAllBtn">
-            <span class="rail-item-label">All WebPs</span>
+            <span class="rail-item-label">All Items</span>
             <span class="rail-count" id="railAllCount">0</span>
+          </button>
+          <button type="button" class="rail-item" id="railFavBtn">
+            <span class="rail-item-label"><span class="rail-star-icon" aria-hidden="true">★</span> Favorites</span>
+            <span class="rail-count" id="railFavCount">0</span>
           </button>
           <button type="button" class="rail-item" id="railUnsortedBtn">
             <span class="rail-item-label">Unsorted</span>
@@ -579,17 +590,17 @@
 
       <section class="library-main">
         <div class="library-toolbar">
-          <h2 class="library-title" id="libraryTitle">All WebPs</h2>
+          <h2 class="library-title" id="libraryTitle">All Items</h2>
 
           <div class="library-toolbar-controls">
             <input
               type="search"
               id="librarySearchInput"
               class="input input-sm library-search"
-              placeholder="Search WebPs..."
+              placeholder="Search Library..."
               aria-label="Search Library"
             >
-            <select id="librarySortSelect" class="select select-xs library-sort" aria-label="Sort WebPs">
+            <select id="librarySortSelect" class="select select-xs library-sort" aria-label="Sort Library items">
               <option value="newest">Newest</option>
               <option value="oldest">Oldest</option>
               <option value="smallest">Smallest</option>
@@ -622,7 +633,7 @@
           <div class="library-grid" id="libraryGrid"></div>
           <div class="library-empty hidden" id="libraryEmpty">
             <img src="logo.svg" class="library-empty-logo" width="40" height="40" alt="">
-            <p class="library-empty-title" id="libraryEmptyTitle">No saved WebPs here yet</p>
+            <p class="library-empty-title" id="libraryEmptyTitle">No saved items here yet</p>
             <p class="library-empty-sub">Convert a video, GIF, or image sequence and click Save to Library.</p>
           </div>
         </div>
@@ -660,6 +671,11 @@
           <label class="switch-row">
             <input type="checkbox" id="autoSaveToggle">
             <span>Auto-save after converting</span>
+          </label>
+
+          <label class="switch-row">
+            <input type="checkbox" id="autoCopyToggle">
+            <span>Auto-copy to clipboard after converting</span>
           </label>
 
           <label class="switch-row">
@@ -723,6 +739,7 @@
               <span class="field-label">Theme</span>
               <div class="segmented segmented-sm full-width" id="settingsThemeSeg">
                 <button type="button" class="seg-btn active" data-theme="dark">Dark</button>
+                <button type="button" class="seg-btn" data-theme="oled">OLED</button>
                 <button type="button" class="seg-btn" data-theme="light">Light</button>
               </div>
             </div>
@@ -757,7 +774,7 @@
   </div>
 
   <!-- Library Item Lightbox Modal -->
-  <div class="modal-backdrop hidden" id="lightboxModal" role="dialog" aria-modal="true" aria-label="WebP Preview">
+  <div class="modal-backdrop hidden" id="lightboxModal" role="dialog" aria-modal="true" aria-label="Media Preview">
     <div class="modal-card modal-wide">
       <div class="modal-head">
         <div class="lightbox-title-wrap">
@@ -765,6 +782,7 @@
           <span class="muted-meta" id="lightboxStats"></span>
         </div>
         <div class="lightbox-head-actions">
+          <button type="button" class="icon-btn btn-bordered lib-fav-btn" id="lightboxFavBtn" aria-pressed="false" title="Toggle favorite">☆</button>
           <button type="button" class="icon-btn btn-bordered" id="lightboxCheckerBtn" aria-pressed="false" title="Toggle transparency grid">
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
               <rect x="1" y="1" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
@@ -780,12 +798,12 @@
       </div>
 
       <div class="lightbox-stage" id="lightboxStage">
-        <img id="lightboxImage" alt="Saved WebP preview" class="preview-media">
+        <img id="lightboxImage" alt="Saved media preview" class="preview-media">
       </div>
 
       <div class="lightbox-controls">
         <div class="lightbox-rename">
-          <input type="text" id="lightboxRenameInput" class="input input-sm" placeholder="Rename WebP..." spellcheck="false">
+          <input type="text" id="lightboxRenameInput" class="input input-sm" placeholder="Rename..." spellcheck="false">
           <button type="button" class="btn btn-secondary btn-sm" id="lightboxRenameBtn">Rename</button>
         </div>
 
@@ -827,7 +845,7 @@
     <div class="modal-card modal-wide">
       <div class="modal-head">
         <div class="lightbox-title-wrap">
-          <h2 id="trimModalTitle">Trim WebP</h2>
+          <h2 id="trimModalTitle">Trim Media</h2>
           <span class="muted-meta" id="trimModalSummary"></span>
         </div>
         <div class="lightbox-head-actions">
@@ -948,7 +966,7 @@
   <div class="modal-backdrop hidden" id="moveModal" role="dialog" aria-modal="true" aria-labelledby="moveModalTitle">
     <div class="modal-card modal-compact">
       <div class="modal-head">
-        <h2 id="moveModalTitle">Move WebPs</h2>
+        <h2 id="moveModalTitle">Move Items</h2>
         <button type="button" class="icon-btn" id="closeMoveModalBtn" aria-label="Close">×</button>
       </div>
       <div class="modal-body move-modal-body">
@@ -1014,6 +1032,9 @@
     <span id="toastText"></span>
     <button type="button" class="toast-action hidden" id="toastActionBtn"></button>
   </div>
+
+  <!-- Pure Black OLED Eclipse Transition Overlay -->
+  <div class="theme-ripple hidden" id="themeRipple" aria-hidden="true"></div>
 
   <script src="app.js"></script>
 </body>

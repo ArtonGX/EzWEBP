@@ -1118,6 +1118,12 @@ def _make_handler(state: AppState):
                     self._send_json({"item": item, "state": state.to_dict()})
                     return
 
+                if path == "/api/library/items/favorite":
+                    body = self._read_json_body()
+                    res = state.library.toggle_favorite(str(body.get("rel_path") or ""))
+                    self._send_json({**res, "state": state.to_dict()})
+                    return
+
                 if path == "/api/library/items/delete":
                     body = self._read_json_body()
                     rel = str(body.get("rel_path") or "")

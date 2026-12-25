@@ -696,3 +696,37 @@ def test_bridge_file_dialog_filters_valid():
             desc, exts = parse_file_type(f)
             assert desc
             assert exts
+
+
+def test_favorites_endpoint_oled_theme_and_auto_copy_setting(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+
+    # Persist OLED theme and auto_copy_on_convert
+    s = requests.post(
+        f"{base}/api/settings",
+        json={"theme": "oled", "auto_copy_on_convert": True},
+        timeout=5,
+    )
+    assert s.status_code == 200
+    assert s.json()["settings"]["theme"] == "oled"
+    assert s.json()["settings"]["auto_copy_on_convert"] is True
+
+    # Save an item into Library and toggle favorite via API
+    tmp_webp = server.state.workspace.new_output_path("fav_seed")
+    Image.new("RGB", (40, 40), (20, 180, 120)).save(tmp_webp, format="WEBP")
+    saved = server.state.library.save_webp(tmp_webp, "fav_test", folder="")
+    rel = saved["item"]["rel_path"]
+
+    t_on = requests.post(f"{base}/api/library/items/favorite", json={"rel_path": rel}, timeout=5)
+    assert t_on.status_code == 200
+    assert t_on.json()["favorite"] is True
+    assert t_on.json()["favorites_count"] == 1
+
+    fav_list = requests.get(f"{base}/api/library", params={"folder": "__favorites__"}, timeout=5).json()
+    assert len(fav_list["items"]) == 1
+    assert fav_list["items"][0]["favorite"] is True
+
+    t_off = requests.post(f"{base}/api/library/items/favorite", json={"rel_path": rel}, timeout=5)
+    assert t_off.status_code == 200
+    assert t_off.json()["favorite"] is False
+    assert requests.get(f"{base}/api/library", params={"folder": "__favorites__"}, timeout=5).json()["items"] == []

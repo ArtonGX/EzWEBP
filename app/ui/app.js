@@ -26,7 +26,7 @@
     dragDepth: 0,
 
     // Library state
-    libFolder: "__all__", // "__all__" | "" | "<folder>"
+    libFolder: "__all__", // "__all__" | "__favorites__" | "" | "<folder>"
     libSearch: "",
     libSort: "newest",
     libData: null,
@@ -37,6 +37,10 @@
     draggingItemPath: null,
     libSelectMode: false,
     libSelected: new Set(),
+    bulkDeleteArmed: false,
+    bulkDeleteTimer: null,
+    themeHoldTimer: null,
+    themeHoldTriggered: false,
     searchDebounce: null,
 
     // Crop editor state
@@ -143,7 +147,30 @@
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme === "light" ? "light" : "dark");
+    const valid = theme === "light" || theme === "oled" ? theme : "dark";
+    document.documentElement.setAttribute("data-theme", valid);
+  }
+
+  function triggerThemeEclipse(nextTheme, anchorEl) {
+    const ripple = $("themeRipple");
+    const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
+    const rx = rect ? `${rect.left + rect.width / 2}px` : "92vw";
+    const ry = rect ? `${rect.top + rect.height / 2}px` : "24px";
+    ripple.style.setProperty("--rx", rx);
+    ripple.style.setProperty("--ry", ry);
+    ripple.style.setProperty("--ripple-color", nextTheme === "oled" ? "#000000" : "#161619");
+    ripple.classList.remove("hidden", "animate");
+    void ripple.offsetWidth;
+    ripple.classList.add("animate");
+    setTimeout(() => {
+      applyTheme(nextTheme);
+      patchSettings({ theme: nextTheme });
+    }, 180);
+    setTimeout(() => {
+      ripple.classList.remove("animate");
+      ripple.classList.add("hidden");
+    }, 660);
+    showToast(nextTheme === "oled" ? "Pure Black OLED mode" : "Dark mode");
   }
 
   function setActivePill(container, matchFn) {
@@ -869,6 +896,7 @@
     $("saveDirInput").value = settings.save_dir || "";
     $("libraryDirInput").value = settings.library_dir || "";
     $("autoSaveToggle").checked = Boolean(settings.auto_save_on_convert);
+    $("autoCopyToggle").checked = Boolean(settings.auto_copy_on_convert);
     $("checkUpdatesStartupToggle").checked = settings.check_updates_on_startup !== false;
     $("libraryHoverPlayToggle").checked = settings.library_hover_play !== false;
     $("filenameModeSelect").value = settings.filename_mode || "original";
@@ -1095,6 +1123,7 @@
 
   async function uploadFiles(fileList, append = false) {
     if (!fileList || !fileList.length) return;
+    if (state.cropMode) setCropMode(false);
     const form = new FormData();
     Array.from(fileList).forEach((f) => form.append("files", f));
     const onEditor = Boolean(state.app?.source);
@@ -1371,8 +1400,27 @@
 
       renderApp(updated);
       $("convertProgress").classList.add("hidden");
+      let autoCopied = false;
+      if (updated.settings?.auto_copy_on_convert) {
+        try {
+          await apiFetch("/api/output/copy", { method: "POST" });
+          autoCopied = true;
+          const btn = $("copyOutputBtn");
+          const lbl = $("copyOutputLabel");
+          lbl.textContent = "Copied!";
+          btn.classList.add("copied");
+          setTimeout(() => {
+            lbl.textContent = "Copy";
+            btn.classList.remove("copied");
+          }, 1500);
+        } catch (_) {}
+      }
       triggerCopyReadyAnimation();
-      showToast(`Ready · ${formatBytes(updated.output?.file_size)}`);
+      showToast(
+        autoCopied
+          ? `Ready & copied · ${formatBytes(updated.output?.file_size)}`
+          : `Ready · ${formatBytes(updated.output?.file_size)}`
+      );
     } catch (err) {
       $("convertProgress").classList.add("hidden");
       $("convertError").textContent = err.message;
@@ -1540,11 +1588,23 @@
     }
   }
 
+  function resetBulkDeleteArm() {
+    clearTimeout(state.bulkDeleteTimer);
+    state.bulkDeleteTimer = null;
+    state.bulkDeleteArmed = false;
+    const btn = $("bulkDeleteBtn");
+    if (btn) {
+      btn.textContent = "Delete";
+      btn.classList.remove("confirm-armed");
+    }
+  }
+
   function updateBulkBar() {
     const visibleItems = state.libData?.items || [];
     if (visibleItems.length === 0 && state.libSelectMode) {
       state.libSelectMode = false;
       state.libSelected.clear();
+      resetBulkDeleteArm();
     }
     const on = state.libSelectMode;
     $("libraryBulkBar").classList.toggle("hidden", !on);
@@ -1562,6 +1622,7 @@
     $("bulkCountLabel").textContent = `${count} selected`;
     $("bulkMoveBtn").disabled = count === 0;
     $("bulkDeleteBtn").disabled = count === 0;
+    if (count === 0) resetBulkDeleteArm();
 
     const allSelected = visibleItems.length > 0 && count === visibleItems.length;
     $("bulkSelectAllBtn").textContent = allSelected ? "Clear" : "Select All";
@@ -1572,12 +1633,14 @@
     if (!state.libSelectMode) {
       state.libSelected.clear();
     }
+    resetBulkDeleteArm();
     state.renamingItemPath = null;
     updateBulkBar();
     if (state.libData) renderLibrary(state.libData);
   }
 
   function toggleItemSelection(relPath) {
+    resetBulkDeleteArm();
     if (state.libSelected.has(relPath)) state.libSelected.delete(relPath);
     else state.libSelected.add(relPath);
     updateBulkBar();
@@ -1587,7 +1650,7 @@
   function openMoveModal() {
     const count = state.libSelected.size;
     if (!count || !state.libData) return;
-    $("moveModalTitle").textContent = `Move ${count} WebP${count === 1 ? "" : "s"}`;
+    $("moveModalTitle").textContent = `Move ${count} item${count === 1 ? "" : "s"}`;
     const list = $("moveFolderList");
     list.innerHTML = "";
 
@@ -1651,6 +1714,16 @@
   async function deleteSelectedItems() {
     const relPaths = Array.from(state.libSelected);
     if (!relPaths.length) return;
+    if (!state.bulkDeleteArmed) {
+      state.bulkDeleteArmed = true;
+      const btn = $("bulkDeleteBtn");
+      btn.textContent = `Confirm delete (${relPaths.length})?`;
+      btn.classList.add("confirm-armed");
+      clearTimeout(state.bulkDeleteTimer);
+      state.bulkDeleteTimer = setTimeout(resetBulkDeleteArm, 3000);
+      return;
+    }
+    resetBulkDeleteArm();
     try {
       const res = await apiFetch("/api/library/items/delete-batch", {
         method: "POST",
@@ -1664,7 +1737,36 @@
         syncSettingsUI(res.state);
       }
       await loadLibrary();
-      showToast(`Deleted ${res.deleted_count} WebP${res.deleted_count === 1 ? "" : "s"}`);
+      showToast(`Deleted ${res.deleted_count} item${res.deleted_count === 1 ? "" : "s"}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function toggleLibraryFavorite(relPath, btnEl = null) {
+    try {
+      const res = await apiFetch("/api/library/items/favorite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath }),
+      });
+      if (btnEl) {
+        btnEl.classList.toggle("active", Boolean(res.favorite));
+        btnEl.textContent = res.favorite ? "★" : "☆";
+        btnEl.classList.add("pop");
+        setTimeout(() => btnEl.classList.remove("pop"), 180);
+      }
+      if (state.lightboxItem?.rel_path === relPath) {
+        state.lightboxItem.favorite = Boolean(res.favorite);
+        $("lightboxFavBtn").classList.toggle("active", Boolean(res.favorite));
+        $("lightboxFavBtn").setAttribute("aria-pressed", String(Boolean(res.favorite)));
+        $("lightboxFavBtn").textContent = res.favorite ? "★" : "☆";
+      }
+      if (res.state) {
+        state.app = res.state;
+        syncSettingsUI(res.state);
+      }
+      await loadLibrary();
     } catch (err) {
       showToast(err.message);
     }
@@ -1676,8 +1778,10 @@
 
     // Update rail counts & active states
     $("railAllCount").textContent = String(data.total_count || 0);
+    $("railFavCount").textContent = String(data.favorites_count || 0);
     $("railUnsortedCount").textContent = String(data.root_count || 0);
     $("railAllBtn").classList.toggle("active", state.libFolder === "__all__");
+    $("railFavBtn").classList.toggle("active", state.libFolder === "__favorites__");
     $("railUnsortedBtn").classList.toggle("active", state.libFolder === "");
 
     // Folder list
@@ -1803,7 +1907,8 @@
     });
 
     // Title
-    if (state.libFolder === "__all__") $("libraryTitle").textContent = "All WebPs";
+    if (state.libFolder === "__all__") $("libraryTitle").textContent = "All Items";
+    else if (state.libFolder === "__favorites__") $("libraryTitle").textContent = "Favorites";
     else if (state.libFolder === "") $("libraryTitle").textContent = "Unsorted";
     else $("libraryTitle").textContent = state.libFolder;
 
@@ -1817,8 +1922,8 @@
     if (!items.length) {
       empty.classList.remove("hidden");
       $("libraryEmptyTitle").textContent = state.libSearch
-        ? "No matching WebPs found"
-        : "No saved WebPs here yet";
+        ? "No matching items found"
+        : (state.libFolder === "__favorites__" ? "No favorites yet" : "No saved items here yet");
       return;
     }
     empty.classList.add("hidden");
@@ -2002,6 +2107,16 @@
         const rightGroup = document.createElement("div");
         rightGroup.className = "lib-card-toolbar-right";
 
+        const favBtn = document.createElement("button");
+        favBtn.type = "button";
+        favBtn.className = `btn btn-ghost btn-xs lib-fav-btn${item.favorite ? " active" : ""}`;
+        favBtn.title = item.favorite ? "Remove from Favorites" : "Add to Favorites";
+        favBtn.textContent = item.favorite ? "★" : "☆";
+        favBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          toggleLibraryFavorite(item.rel_path, favBtn);
+        });
+
         const renBtn = document.createElement("button");
         renBtn.type = "button";
         renBtn.className = "btn btn-ghost btn-xs btn-intent-edit";
@@ -2019,7 +2134,7 @@
         delBtn.textContent = "×";
         delBtn.addEventListener("click", () => deleteLibraryItem(item.rel_path));
 
-        rightGroup.append(renBtn, delBtn);
+        rightGroup.append(favBtn, renBtn, delBtn);
         toolbar.append(leftGroup, rightGroup);
         body.appendChild(toolbar);
       }
@@ -2553,6 +2668,9 @@
     $("lightboxStats").textContent = formatStats(item);
     $("lightboxImage").src = `/media/library/${encodeRelPath(item.rel_path)}?t=${Date.now()}`;
     $("lightboxRenameInput").value = item.stem;
+    $("lightboxFavBtn").classList.toggle("active", Boolean(item.favorite));
+    $("lightboxFavBtn").setAttribute("aria-pressed", String(Boolean(item.favorite)));
+    $("lightboxFavBtn").textContent = item.favorite ? "★" : "☆";
     const folderNames = (state.libData?.folders || []).map((f) => f.name);
     populateFolderSelect($("lightboxMoveSelect"), folderNames, item.folder || "");
     $("lightboxTrimBtn").classList.toggle("hidden", (item.frame_count || 1) <= 1);
@@ -2886,6 +3004,9 @@
     $("autoSaveToggle").addEventListener("change", (e) => {
       patchSettings({ auto_save_on_convert: e.target.checked });
     });
+    $("autoCopyToggle").addEventListener("change", (e) => {
+      patchSettings({ auto_copy_on_convert: e.target.checked });
+    });
     $("filenameModeSelect").addEventListener("change", (e) => {
       patchSettings({ filename_mode: e.target.value });
     });
@@ -2951,12 +3072,35 @@
       }
     });
 
-    // Theme toggle
-    $("themeBtn").addEventListener("click", () => {
+    // Theme toggle (tap = Light/Dark, hold 550ms = Pure Black OLED eclipse)
+    const themeBtnEl = $("themeBtn");
+    const cancelThemeHold = () => {
+      clearTimeout(state.themeHoldTimer);
+      state.themeHoldTimer = null;
+      themeBtnEl.classList.remove("charging");
+    };
+    themeBtnEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 && e.pointerType === "mouse") return;
+      state.themeHoldTriggered = false;
+      themeBtnEl.classList.add("charging");
+      state.themeHoldTimer = setTimeout(() => {
+        state.themeHoldTriggered = true;
+        themeBtnEl.classList.remove("charging");
+        const current = document.documentElement.getAttribute("data-theme") || "dark";
+        const next = current === "oled" ? "dark" : "oled";
+        triggerThemeEclipse(next, themeBtnEl);
+      }, 550);
+    });
+    themeBtnEl.addEventListener("pointerup", () => {
+      const wasHold = state.themeHoldTriggered;
+      cancelThemeHold();
+      if (wasHold) return;
       const current = document.documentElement.getAttribute("data-theme") || "dark";
-      const next = current === "dark" ? "light" : "dark";
+      const next = current === "light" ? "dark" : "light";
       patchSettings({ theme: next });
     });
+    themeBtnEl.addEventListener("pointerleave", cancelThemeHold);
+    themeBtnEl.addEventListener("pointercancel", cancelThemeHold);
 
     // Stage controls
     $("tabSource").addEventListener("click", () => {
@@ -3449,12 +3593,22 @@
 
     // Library controls
     $("railAllBtn").addEventListener("click", () => {
+      resetBulkDeleteArm();
       state.libFolder = "__all__";
       loadLibrary();
     });
+    $("railFavBtn").addEventListener("click", () => {
+      resetBulkDeleteArm();
+      state.libFolder = "__favorites__";
+      loadLibrary();
+    });
     $("railUnsortedBtn").addEventListener("click", () => {
+      resetBulkDeleteArm();
       state.libFolder = "";
       loadLibrary();
+    });
+    $("lightboxFavBtn").addEventListener("click", () => {
+      if (state.lightboxItem) toggleLibraryFavorite(state.lightboxItem.rel_path, $("lightboxFavBtn"));
     });
     $("railUnsortedBtn").addEventListener("dragover", (e) => {
       if (!state.draggingItemPath) return;
@@ -3582,7 +3736,7 @@
         }
         openLightbox(res.item);
         loadLibrary();
-        showToast("Renamed WebP");
+        showToast("Renamed item");
       } catch (err) {
         $("lightboxImage").src = `/media/library/${encodeRelPath(item.rel_path)}?t=${Date.now()}`;
         showToast(err.message);

@@ -303,3 +303,44 @@ def test_gif_library_crud_trim_replace_and_thumb_cache(lib: LibraryManager, tmp_
     assert rep["item"]["format"] == "webp"
     names = {i["name"] for i in lib.list_items("Gifs")}
     assert names == {"cool_gif.webp", "short_gif.gif"}
+
+
+def test_favorites_toggle_sync_on_rename_move_delete_and_folder_ops(lib: LibraryManager, tmp_path: Path):
+    w1 = _make_webp(tmp_path / "f1.webp", color=(255, 80, 40))
+    w2 = _make_webp(tmp_path / "f2.webp", color=(40, 180, 255))
+    lib.create_folder("React")
+    s1 = lib.save_webp(w1, "star_one", folder="React")
+    s2 = lib.save_webp(w2, "star_two", folder="")
+
+    # Star both items
+    t1 = lib.toggle_favorite(s1["item"]["rel_path"])
+    assert t1["favorite"] is True
+    assert t1["favorites_count"] == 1
+    lib.toggle_favorite(s2["item"]["rel_path"])
+    assert lib.list_folders()["favorites_count"] == 2
+    assert len(lib.list_items("__favorites__")) == 2
+
+    # Rename item preserves favorite flag
+    r1 = lib.rename_item(s1["item"]["rel_path"], "star_renamed")
+    assert r1["rel_path"] == "React/star_renamed.webp"
+    fav_rels = {it["rel_path"] for it in lib.list_items("__favorites__")}
+    assert "React/star_renamed.webp" in fav_rels
+
+    # Rename folder remaps favorite path
+    lib.rename_folder("React", "Memes")
+    fav_rels = {it["rel_path"] for it in lib.list_items("__favorites__")}
+    assert "Memes/star_renamed.webp" in fav_rels
+
+    # Delete folder with keep_files=True moves favorite to root
+    lib.delete_folder("Memes", keep_files=True)
+    fav_rels = {it["rel_path"] for it in lib.list_items("__favorites__")}
+    assert "star_renamed.webp" in fav_rels
+
+    # Delete item removes it from favorites
+    lib.delete_item("star_renamed.webp")
+    assert lib.list_folders()["favorites_count"] == 1
+
+    # Unstar remaining item
+    t2 = lib.toggle_favorite(s2["item"]["rel_path"])
+    assert t2["favorite"] is False
+    assert lib.list_folders()["favorites_count"] == 0

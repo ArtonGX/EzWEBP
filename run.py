@@ -68,7 +68,8 @@ def main() -> int:
         from app.bridge import DesktopBridge
 
         bridge = DesktopBridge(server.state)
-        bg = "#0E0E10" if server.state.settings.theme == "dark" else "#F7F7F8"
+        theme = server.state.settings.theme
+        bg = "#000000" if theme == "oled" else ("#0E0E10" if theme == "dark" else "#F7F7F8")
         icon_path = get_ui_dir() / "icon.ico"
         icon_arg = str(icon_path) if icon_path.is_file() else None
         storage_dir = get_webview_storage_dir()
