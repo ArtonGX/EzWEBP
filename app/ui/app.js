@@ -20,6 +20,7 @@
     customNameDirty: false,
     savedOutputInfo: null,
     saveStatusStale: false,
+    shiftDown: false,
     toastTimer: null,
     toastActionFn: null,
     dragDepth: 0,
@@ -669,6 +670,17 @@
     const isSeq = src.kind === "sequence";
     const isStatic = src.kind === "image";
     $("fpsField").classList.toggle("hidden", isSeq || isStatic);
+    const origFpsLabel = src.fps
+      ? String(Number(src.fps.toFixed(src.fps % 1 === 0 ? 0 : 1)))
+      : "Orig";
+    $("fpsInput").value = "";
+    $("fpsInput").placeholder = origFpsLabel;
+    $("fpsInput").title = src.fps ? `Original frame rate: ${origFpsLabel} fps` : "Original frame rate";
+    setActivePill($("fpsPills"), (b) => b.dataset.fps === "");
+    const origFpsPill = $("fpsPills").querySelector('.pill[data-fps=""]');
+    if (origFpsPill) {
+      origFpsPill.title = src.fps ? `Original (${origFpsLabel} fps)` : "Original frame rate";
+    }
     $("speedField").classList.toggle("hidden", isStatic);
     $("dropFramesWrap").classList.toggle("hidden", isStatic);
     $("boomerangWrap").classList.toggle("hidden", isStatic);
@@ -2830,9 +2842,18 @@
       applyPreset(pill.dataset.preset);
     });
 
-    // Resize controls
+    // Resize controls (sticky snap at 25%, 50%, 75%; hold Shift for free drag)
+    const SCALE_SNAP_POINTS = [25, 50, 75];
+    const SCALE_SNAP_RADIUS = 3;
     $("scaleRange").addEventListener("input", (e) => {
-      const pct = parseInt(e.target.value, 10) || 100;
+      let pct = parseInt(e.target.value, 10) || 100;
+      if (!state.shiftDown) {
+        const snap = SCALE_SNAP_POINTS.find((pt) => Math.abs(pct - pt) <= SCALE_SNAP_RADIUS);
+        if (snap !== undefined) {
+          pct = snap;
+          e.target.value = String(pct);
+        }
+      }
       const dims = getEffectiveSourceDims();
       if (pct >= 100) {
         $("widthInput").value = "";
@@ -3399,6 +3420,7 @@
 
     // Keyboard shortcuts
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Shift") state.shiftDown = true;
       if (e.key === "Escape") {
         if (!$("updateModal").classList.contains("hidden")) {
           closeUpdateModal();
@@ -3474,6 +3496,13 @@
           handleSaveAs();
         }
       }
+    });
+
+    document.addEventListener("keyup", (e) => {
+      if (e.key === "Shift") state.shiftDown = false;
+    });
+    window.addEventListener("blur", () => {
+      state.shiftDown = false;
     });
 
     document.addEventListener("paste", (e) => {
