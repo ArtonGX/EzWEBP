@@ -8,6 +8,8 @@ import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import kotlinx.coroutines.CancellationException
@@ -116,39 +118,83 @@ object MediaConverter {
 
     private fun inspectVideo(file: File, sizeBytes: Long): MediaInfo {
         val retriever = MediaMetadataRetriever()
+        var rawW: Int? = null
+        var rawH: Int? = null
+        var rot: Int? = null
+        var durationMs: Long? = null
+        var frameCountMeta = 0
+        var captureFps: Double? = null
         try {
-            retriever.setDataSource(file.absolutePath)
-            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 640
-            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 360
-            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            val w = if (rot == 90 || rot == 270) rawH else rawW
-            val h = if (rot == 90 || rot == 270) rawW else rawH
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L
-            val durationSec = max(0.1, durationMs / 1000.0)
-            val frameCountMeta =
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull() ?: 0
-            val fps = if (frameCountMeta > 0 && durationSec > 0.05) {
-                (frameCountMeta / durationSec).coerceIn(1.0, 120.0)
-            } else {
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toDoubleOrNull()
-                    ?.takeIf { it in 1.0..120.0 } ?: 30.0
+            runCatching {
+                retriever.setDataSource(file.absolutePath)
+                rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+                rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
+                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                frameCountMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull() ?: 0
+                captureFps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toDoubleOrNull()
             }
-            val estFrames = if (frameCountMeta > 0) frameCountMeta else max(1, (durationSec * fps).roundToInt())
-            return MediaInfo(
-                path = file.absolutePath,
-                name = file.name,
-                kind = MediaKind.VIDEO,
-                width = max(1, w),
-                height = max(1, h),
-                fps = fps,
-                durationSec = durationSec,
-                frameCount = estFrames,
-                fileSizeBytes = sizeBytes,
-                isAnimated = true,
-            )
         } finally {
-            retriever.release()
+            runCatching { retriever.release() }
         }
+
+        if ((rawW ?: 0) <= 0 || (rawH ?: 0) <= 0 || (durationMs ?: 0L) <= 0L) {
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(file.absolutePath)
+                for (i in 0 until extractor.trackCount) {
+                    val fmt = extractor.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("video/")) {
+                        if ((rawW ?: 0) <= 0 && fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                            rawW = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                        }
+                        if ((rawH ?: 0) <= 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            rawH = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        }
+                        if (rot == null && fmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                            rot = fmt.getInteger(MediaFormat.KEY_ROTATION)
+                        }
+                        if ((durationMs ?: 0L) <= 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                            durationMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1000L
+                        }
+                        if (captureFps == null && fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                            captureFps = fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
+                        }
+                        break
+                    }
+                }
+            } catch (_: Throwable) {
+                // Keep defaults below
+            } finally {
+                runCatching { extractor.release() }
+            }
+        }
+
+        val resolvedW = rawW?.takeIf { it > 0 } ?: 640
+        val resolvedH = rawH?.takeIf { it > 0 } ?: 360
+        val resolvedRot = rot ?: 0
+        val w = if (resolvedRot == 90 || resolvedRot == 270) resolvedH else resolvedW
+        val h = if (resolvedRot == 90 || resolvedRot == 270) resolvedW else resolvedH
+        val durationSec = max(0.1, (durationMs?.takeIf { it > 0L } ?: 1000L) / 1000.0)
+        val fps = if (frameCountMeta > 0 && durationSec > 0.05) {
+            (frameCountMeta / durationSec).coerceIn(1.0, 120.0)
+        } else {
+            captureFps?.takeIf { it in 1.0..120.0 } ?: 30.0
+        }
+        val estFrames = if (frameCountMeta > 0) frameCountMeta else max(1, (durationSec * fps).roundToInt())
+        return MediaInfo(
+            path = file.absolutePath,
+            name = file.name,
+            kind = MediaKind.VIDEO,
+            width = max(1, w),
+            height = max(1, h),
+            fps = fps,
+            durationSec = durationSec,
+            frameCount = estFrames,
+            fileSizeBytes = sizeBytes,
+            isAnimated = true,
+        )
     }
 
     private fun inspectWebp(file: File, sizeBytes: Long): MediaInfo {
@@ -220,14 +266,22 @@ object MediaConverter {
             when (ext) {
                 "mp4", "webm", "mov", "mkv", "m4v", "3gp", "avi" -> {
                     val retriever = MediaMetadataRetriever()
-                    try {
+                    val fromRetriever = try {
                         retriever.setDataSource(file.absolutePath)
                         val us = max(0L, timeMs) * 1000L
-                        retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720)
-                            ?: retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        runCatching {
+                            retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720)
+                        }.getOrNull()
+                            ?: runCatching {
+                                retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            }.getOrNull()
+                            ?: runCatching {
+                                retriever.getFrameAtIndex(0)
+                            }.getOrNull()
                     } finally {
-                        retriever.release()
+                        runCatching { retriever.release() }
                     }
+                    fromRetriever ?: HardwareVideoDecoder.decodeFirstFrame(file)
                 }
                 "webp" -> {
                     val (_, frames) = WebpInspector.extractFrames(file.readBytes())
@@ -643,7 +697,7 @@ object MediaConverter {
         val desiredFps = (options.fps?.toDouble() ?: info.fps).coerceIn(1.0, 30.0)
         val maxAllowedFrames = 180
 
-        // Try hardware-accelerated single-pass MediaCodec streaming decoder first
+        // Tier 1: Hardware-accelerated single-pass MediaCodec streaming decoder
         try {
             val hwFrames = HardwareVideoDecoder.decodeFramesStreaming(
                 file = file,
@@ -652,6 +706,7 @@ object MediaConverter {
                 desiredFps = desiredFps,
                 maxFrames = maxAllowedFrames,
                 onProgress = onProgress,
+                preferSoftware = false,
             )
             if (hwFrames.isNotEmpty()) {
                 return hwFrames.map { (bmp, durMs) -> DecodedBitmapFrame(bmp, durMs) }
@@ -659,9 +714,30 @@ object MediaConverter {
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            // Fall back safely to MediaMetadataRetriever for exotic codecs/formats
+            // Fall through to software MediaCodec
         }
 
+        // Tier 2: Google software MediaCodec streaming decoder (handles odd/tiny X/Twitter MP4s)
+        try {
+            val swFrames = HardwareVideoDecoder.decodeFramesStreaming(
+                file = file,
+                startSec = startSec,
+                endSec = endSec,
+                desiredFps = desiredFps,
+                maxFrames = maxAllowedFrames,
+                onProgress = onProgress,
+                preferSoftware = true,
+            )
+            if (swFrames.isNotEmpty()) {
+                return swFrames.map { (bmp, durMs) -> DecodedBitmapFrame(bmp, durMs) }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Fall through to MediaMetadataRetriever
+        }
+
+        // Tier 3a & 3b: MediaMetadataRetriever timestamp seeking + getFrameAtIndex fallback
         val retriever = MediaMetadataRetriever()
         val frames = mutableListOf<DecodedBitmapFrame>()
         try {
@@ -675,18 +751,58 @@ object MediaConverter {
             for (i in 0 until count) {
                 coroutineContext.ensureActive()
                 val timeUs = (startSec * 1_000_000.0).toLong() + i * stepUs
-                val bmp = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                    ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                val bmp = runCatching {
+                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                }.getOrNull()
+                    ?: runCatching {
+                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }.getOrNull()
                 if (bmp != null) {
                     frames += DecodedBitmapFrame(bmp, frameDurMs)
                 }
                 onProgress(ConvertProgress("Extracting video frames…", i + 1, count, 0.05f + 0.45f * (i + 1) / count))
             }
+
+            if (frames.isEmpty()) {
+                val totalMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                    ?.toIntOrNull()?.takeIf { it > 0 } ?: info.frameCount.coerceAtLeast(1)
+                val safeDur = max(0.1, info.durationSec)
+                val startIdx = ((startSec / safeDur) * totalMeta).toInt().coerceIn(0, (totalMeta - 1).coerceAtLeast(0))
+                val endIdx = ((endSec / safeDur) * totalMeta).toInt().coerceIn(startIdx, (totalMeta - 1).coerceAtLeast(0))
+                val span = (endIdx - startIdx + 1).coerceAtLeast(1)
+                val stepIdx = max(1, (span + count - 1) / count)
+                var sampled = 0
+                var idx = startIdx
+                while (idx <= endIdx && frames.size < count) {
+                    coroutineContext.ensureActive()
+                    val bmp = runCatching { retriever.getFrameAtIndex(idx) }.getOrNull()
+                    if (bmp != null) {
+                        frames += DecodedBitmapFrame(bmp, frameDurMs)
+                    }
+                    sampled++
+                    onProgress(
+                        ConvertProgress(
+                            "Extracting video frames…",
+                            sampled,
+                            count,
+                            0.05f + 0.45f * sampled.coerceAtMost(count) / count,
+                        ),
+                    )
+                    idx += stepIdx
+                }
+            }
+
+            if (frames.isEmpty()) {
+                val fallback = runCatching { retriever.getFrameAtTime(-1L) }.getOrNull()
+                if (fallback != null) {
+                    frames += DecodedBitmapFrame(fallback, frameDurMs)
+                }
+            }
         } catch (t: Throwable) {
             frames.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
             throw t
         } finally {
-            retriever.release()
+            runCatching { retriever.release() }
         }
         return frames
     }

@@ -5,8 +5,10 @@ import android.graphics.ImageFormat
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Build
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.nio.ByteBuffer
@@ -101,6 +103,77 @@ object HardwareVideoDecoder {
         return Triple(out, outW, outH)
     }
 
+    /**
+     * Determines whether a decoded video frame should be sampled, tolerating MP4 edit-list (`elst`)
+     * PTS shifts (e.g. X / Twitter GIF MP4s whose first frame starts at 200ms).
+     */
+    internal fun shouldAcceptVideoFrame(
+        ptsUs: Long,
+        startUs: Long,
+        endUs: Long,
+        nextSampleUs: Long,
+        collectedCount: Int,
+        maxCount: Int,
+    ): Boolean {
+        if (collectedCount >= maxCount) return false
+        if (ptsUs < startUs - 250_000L || ptsUs > endUs + 400_000L) return false
+        if (collectedCount == 0) return true
+        return ptsUs >= nextSampleUs - 8_000L
+    }
+
+    private fun isSoftwareCodec(info: MediaCodecInfo): Boolean {
+        val name = info.name.lowercase()
+        val isKnownSw = name.startsWith("c2.android.") || name.startsWith("omx.google.")
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            info.isSoftwareOnly || isKnownSw
+        } else {
+            isKnownSw
+        }
+    }
+
+    private fun createDecoder(mime: String, preferSoftware: Boolean): Pair<MediaCodec, Boolean>? {
+        val flexColor = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        if (preferSoftware) {
+            val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
+                .getOrNull() ?: return null
+            val swInfo = infos.firstOrNull { info ->
+                !info.isEncoder &&
+                    isSoftwareCodec(info) &&
+                    info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            } ?: return null
+            val supportsFlex = runCatching {
+                swInfo.getCapabilitiesForType(mime).colorFormats.contains(flexColor)
+            }.getOrDefault(false)
+            val codec = MediaCodec.createByCodecName(swInfo.name)
+            return codec to supportsFlex
+        }
+
+        val codec = runCatching { MediaCodec.createDecoderByType(mime) }.getOrNull() ?: return null
+        val supportsFlex = runCatching {
+            codec.codecInfo.getCapabilitiesForType(mime).colorFormats.contains(flexColor)
+        }.getOrDefault(false)
+        return codec to supportsFlex
+    }
+
+    suspend fun decodeFirstFrame(file: File): Bitmap? {
+        for (preferSw in listOf(false, true)) {
+            val result = runCatching {
+                decodeFramesStreaming(
+                    file = file,
+                    startSec = 0.0,
+                    endSec = 2.0,
+                    desiredFps = 2.0,
+                    maxFrames = 1,
+                    onProgress = {},
+                    preferSoftware = preferSw,
+                )
+            }.getOrNull()
+            val first = result?.firstOrNull()?.first
+            if (first != null && !first.isRecycled) return first
+        }
+        return null
+    }
+
     suspend fun decodeFramesStreaming(
         file: File,
         startSec: Double,
@@ -108,6 +181,7 @@ object HardwareVideoDecoder {
         desiredFps: Double,
         maxFrames: Int,
         onProgress: (ConvertProgress) -> Unit,
+        preferSoftware: Boolean = false,
     ): List<Pair<Bitmap, Int>> {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -144,21 +218,28 @@ object HardwareVideoDecoder {
             extractor.selectTrack(trackIndex)
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-            trackFormat.setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
-            )
+            val decoderPair = createDecoder(mime, preferSoftware) ?: return emptyList()
+            val (createdCodec, supportsFlexibleYuv) = decoderPair
+            if (supportsFlexibleYuv) {
+                trackFormat.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+                )
+            }
 
-            codec = MediaCodec.createDecoderByType(mime).also {
+            codec = createdCodec.also {
                 it.configure(trackFormat, null, null, 0)
                 it.start()
             }
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
+            var needEos = false
             var outputDone = false
+            var tryAgainAfterInputDone = 0
             var nextSampleUs = startUs
             val timeoutUs = 10_000L
+            val label = if (preferSoftware) "Extracting video frames (SW)…" else "Extracting video frames (HW)…"
             var yBuf: ByteArray? = null
             var uBuf: ByteArray? = null
             var vBuf: ByteArray? = null
@@ -171,17 +252,21 @@ object HardwareVideoDecoder {
                     if (inIdx >= 0) {
                         val buffer = codec.getInputBuffer(inIdx)
                         if (buffer != null) {
-                            val sampleSize = extractor.readSampleData(buffer, 0)
-                            if (sampleSize < 0) {
+                            if (needEos) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
-                                val pts = extractor.sampleTime
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
-                                extractor.advance()
-                                // Queue EOS early once well past end timestamp to flush trailing frames
-                                if (pts > endUs + 250_000L) {
+                                val sampleSize = extractor.readSampleData(buffer, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                     inputDone = true
+                                } else {
+                                    val pts = extractor.sampleTime
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                    extractor.advance()
+                                    if (pts > endUs + 400_000L) {
+                                        needEos = true
+                                    }
                                 }
                             }
                         }
@@ -190,17 +275,29 @@ object HardwareVideoDecoder {
 
                 val outIdx = codec.dequeueOutputBuffer(info, timeoutUs)
                 when {
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) {
+                            tryAgainAfterInputDone++
+                            if (tryAgainAfterInputDone > 200) {
+                                outputDone = true
+                            }
+                        }
+                    }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
                     outIdx >= 0 -> {
+                        tryAgainAfterInputDone = 0
                         val pts = info.presentationTimeUs
                         val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val shouldSample = !isEos &&
                             info.size > 0 &&
-                            pts >= startUs - 5_000L &&
-                            pts <= endUs + 5_000L &&
-                            pts >= nextSampleUs - 8_000L &&
-                            collected.size < expectedCount
+                            shouldAcceptVideoFrame(
+                                ptsUs = pts,
+                                startUs = startUs,
+                                endUs = endUs,
+                                nextSampleUs = nextSampleUs,
+                                collectedCount = collected.size,
+                                maxCount = expectedCount,
+                            )
 
                         if (shouldSample) {
                             val image = codec.getOutputImage(outIdx)
@@ -234,7 +331,7 @@ object HardwareVideoDecoder {
                                         nextSampleUs = pts + sampleStepUs
                                         onProgress(
                                             ConvertProgress(
-                                                "Extracting video frames (HW)…",
+                                                label,
                                                 collected.size,
                                                 expectedCount,
                                                 0.05f + 0.45f * collected.size / expectedCount,
@@ -248,7 +345,7 @@ object HardwareVideoDecoder {
                         }
 
                         codec.releaseOutputBuffer(outIdx, false)
-                        if (isEos || pts > endUs + 50_000L) {
+                        if (isEos || pts > endUs + 400_000L) {
                             outputDone = true
                         }
                     }

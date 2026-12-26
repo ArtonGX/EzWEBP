@@ -37,6 +37,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Detect release target platforms
         id: meta
@@ -48,6 +49,12 @@ jobs:
           INPUT_PLAT="${{ github.event_name == 'workflow_dispatch' && inputs.platform || 'auto' }}"
           BUILD_WIN=false
           BUILD_ANDROID=false
+          PREV_TAG=""
+
+          git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}" --force 2>/dev/null || true
+          TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/$TAG" 2>/dev/null || true)"
+          COMMIT_MSG="$(git log -1 --pretty=%B "$TAG" 2>/dev/null || true)"
+          HINTS="${TAG_MSG}"$'\n'"${COMMIT_MSG}"
 
           if [ "$INPUT_PLAT" = "windows" ]; then
             BUILD_WIN=true
@@ -56,30 +63,27 @@ jobs:
           elif [ "$INPUT_PLAT" = "both" ]; then
             BUILD_WIN=true
             BUILD_ANDROID=true
+          elif echo "$HINTS" | grep -iqE 'platform:[[:space:]]*windows'; then
+            BUILD_WIN=true
+          elif echo "$HINTS" | grep -iqE 'platform:[[:space:]]*android'; then
+            BUILD_ANDROID=true
+          elif echo "$HINTS" | grep -iqE 'platform:[[:space:]]*both'; then
+            BUILD_WIN=true
+            BUILD_ANDROID=true
           else
-            TAG_MSG="$(git tag -l --format='%(contents)' "$TAG" 2>/dev/null || true)"
-            if echo "$TAG_MSG" | grep -iqE 'platform:[[:space:]]*windows'; then
-              BUILD_WIN=true
-            elif echo "$TAG_MSG" | grep -iqE 'platform:[[:space:]]*android'; then
-              BUILD_ANDROID=true
-            elif echo "$TAG_MSG" | grep -iqE 'platform:[[:space:]]*both'; then
-              BUILD_WIN=true
-              BUILD_ANDROID=true
-            else
-              PREV_TAG="$(git tag --sort=-v:refname "v*" | grep -Fxv "$TAG" | head -n 1 || true)"
-              if [ -n "$PREV_TAG" ]; then
-                CHANGED="$(git diff --name-only "$PREV_TAG..$TAG" || true)"
-                if echo "$CHANGED" | grep -qE '^(app/|run\.py$|installer\.iss$|requirements\.txt$)'; then
-                  BUILD_WIN=true
-                fi
-                if echo "$CHANGED" | grep -qE '^android/'; then
-                  BUILD_ANDROID=true
-                fi
-              fi
-              if [ "$BUILD_WIN" = "false" ] && [ "$BUILD_ANDROID" = "false" ]; then
+            PREV_TAG="$(git tag --sort=-v:refname "v*" | grep -Fxv "$TAG" | head -n 1 || true)"
+            if [ -n "$PREV_TAG" ]; then
+              CHANGED="$(git diff --name-only "$PREV_TAG..$TAG" || true)"
+              if echo "$CHANGED" | grep -qE '^(app/|run\.py$|installer\.iss$|requirements\.txt$)'; then
                 BUILD_WIN=true
+              fi
+              if echo "$CHANGED" | grep -qE '^android/'; then
                 BUILD_ANDROID=true
               fi
+            fi
+            if [ "$BUILD_WIN" = "false" ] && [ "$BUILD_ANDROID" = "false" ]; then
+              BUILD_WIN=true
+              BUILD_ANDROID=true
             fi
           fi
 
@@ -87,7 +91,8 @@ jobs:
           echo "release_ver=$VER" >> "$GITHUB_OUTPUT"
           echo "build_windows=$BUILD_WIN" >> "$GITHUB_OUTPUT"
           echo "build_android=$BUILD_ANDROID" >> "$GITHUB_OUTPUT"
-          echo "Tag=$TAG Ver=$VER Windows=$BUILD_WIN Android=$BUILD_ANDROID"
+          echo "Tag=$TAG Ver=$VER PrevTag=$PREV_TAG Windows=$BUILD_WIN Android=$BUILD_ANDROID"
+          echo "TagMsg=$TAG_MSG"
 
   build-windows:
     runs-on: windows-latest

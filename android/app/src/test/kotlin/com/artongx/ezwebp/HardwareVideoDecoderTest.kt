@@ -76,4 +76,24 @@ class HardwareVideoDecoderTest {
         assertTrue(topLeft < 20)
         assertTrue(topRight > 235)
     }
+
+    @Test
+    fun shouldAcceptVideoFrame_handlesElstShiftedTwitterGifTimestamps() {
+        val startUs = 0L
+        val endUs = 2_600_000L
+        val sampleStepUs = 100_000L
+        val maxCount = 26
+        var nextSampleUs = startUs
+        var collected = 0
+
+        // Simulate HabIxUuXwAAygIe.mp4 (26 frames @ 10 fps with elst media_time=20 => 200ms PTS shift)
+        for (i in 0 until 26) {
+            val ptsUs = 200_000L + i * 100_000L
+            if (HardwareVideoDecoder.shouldAcceptVideoFrame(ptsUs, startUs, endUs, nextSampleUs, collected, maxCount)) {
+                collected++
+                nextSampleUs = ptsUs + sampleStepUs
+            }
+        }
+        assertEquals(26, collected)
+    }
 }
