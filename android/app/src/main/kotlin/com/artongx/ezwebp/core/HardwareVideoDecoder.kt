@@ -2,7 +2,6 @@ package com.artongx.ezwebp.core
 
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
-import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -11,6 +10,8 @@ import android.media.MediaFormat
 import android.os.Build
 import kotlinx.coroutines.ensureActive
 import java.io.File
+import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
@@ -24,6 +25,9 @@ import kotlin.math.roundToInt
  * un-sampled output buffers with zero CPU conversion cost.
  */
 object HardwareVideoDecoder {
+
+    private const val COLOR_FMT_YUV420_PLANAR = 19
+    private const val COLOR_FMT_YUV420_SEMIPLANAR = 21
 
     /**
      * Pure-Kotlin BT.601 YUV420 (I420 / NV12 / NV21 / flexible strides) to ARGB_8888 converter
@@ -171,7 +175,290 @@ object HardwareVideoDecoder {
             val first = result?.firstOrNull()?.first
             if (first != null && !first.isRecycled) return first
         }
+        for (preferSw in listOf(true, false)) {
+            val result = runCatching {
+                decodeFramesViaMp4Demuxer(
+                    file = file,
+                    startSec = 0.0,
+                    endSec = 2.0,
+                    desiredFps = 2.0,
+                    maxFrames = 1,
+                    onProgress = {},
+                    preferSoftware = preferSw,
+                )
+            }.getOrNull()
+            val first = result?.firstOrNull()?.first
+            if (first != null && !first.isRecycled) return first
+        }
         return null
+    }
+
+    private class YuvScratch {
+        var y: ByteArray? = null
+        var u: ByteArray? = null
+        var v: ByteArray? = null
+    }
+
+    private fun decodeOutputToBitmap(
+        codec: MediaCodec,
+        outIdx: Int,
+        info: MediaCodec.BufferInfo,
+        rotation: Int,
+        scratch: YuvScratch,
+    ): Bitmap? {
+        val image = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
+        if (image != null) {
+            try {
+                if (image.format == ImageFormat.YUV_420_888 && image.planes.size >= 3) {
+                    val planes = image.planes
+                    val yBuf = readPlaneBytes(planes[0].buffer, scratch.y).also { scratch.y = it }
+                    val uBuf = readPlaneBytes(planes[1].buffer, scratch.u).also { scratch.u = it }
+                    val vBuf = readPlaneBytes(planes[2].buffer, scratch.v).also { scratch.v = it }
+                    val crop = image.cropRect
+                    val (pixels, outW, outH) = yuv420ToArgb(
+                        yBytes = yBuf,
+                        yRowStride = planes[0].rowStride,
+                        yPixelStride = planes[0].pixelStride,
+                        uBytes = uBuf,
+                        uRowStride = planes[1].rowStride,
+                        uPixelStride = planes[1].pixelStride,
+                        vBytes = vBuf,
+                        vRowStride = planes[2].rowStride,
+                        vPixelStride = planes[2].pixelStride,
+                        cropLeft = crop.left,
+                        cropTop = crop.top,
+                        cropWidth = crop.width(),
+                        cropHeight = crop.height(),
+                        rotationDegrees = rotation,
+                    )
+                    return Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+                }
+            } finally {
+                image.close()
+            }
+        }
+
+        // Fallback: raw ByteBuffer YUV420 (I420 planar or NV12 semi-planar)
+        val outBuf = runCatching { codec.getOutputBuffer(outIdx) }.getOrNull() ?: return null
+        val fmt = runCatching { codec.outputFormat }.getOrNull() ?: return null
+        val width = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else return null
+        val height = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else return null
+        val stride = if (fmt.containsKey(MediaFormat.KEY_STRIDE)) fmt.getInteger(MediaFormat.KEY_STRIDE).coerceAtLeast(width) else width
+        val sliceH = if (fmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(height) else height
+        val cropL = if (fmt.containsKey("crop-left")) fmt.getInteger("crop-left") else 0
+        val cropT = if (fmt.containsKey("crop-top")) fmt.getInteger("crop-top") else 0
+        val cropR = if (fmt.containsKey("crop-right")) fmt.getInteger("crop-right") else (width - 1)
+        val cropB = if (fmt.containsKey("crop-bottom")) fmt.getInteger("crop-bottom") else (height - 1)
+        val cropW = (cropR - cropL + 1).coerceIn(1, width - cropL.coerceIn(0, width - 1))
+        val cropH = (cropB - cropT + 1).coerceIn(1, height - cropT.coerceIn(0, height - 1))
+        val colorFmt = if (fmt.containsKey(MediaFormat.KEY_COLOR_FORMAT)) fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT) else COLOR_FMT_YUV420_SEMIPLANAR
+
+        val dup = outBuf.duplicate()
+        dup.position(info.offset)
+        dup.limit((info.offset + info.size).coerceAtMost(dup.capacity()))
+        val rawSize = dup.remaining()
+        val yPlaneSize = stride * sliceH
+        if (rawSize < yPlaneSize + (stride * sliceH) / 2) return null
+        val full = ByteArray(rawSize)
+        dup.get(full, 0, rawSize)
+
+        val isPlanar = colorFmt == COLOR_FMT_YUV420_PLANAR
+        val yBytes = full
+        val uBytes: ByteArray
+        val vBytes: ByteArray
+        val uvRowStride: Int
+        val uvPixelStride: Int
+        if (isPlanar) {
+            val uvSize = (stride / 2) * (sliceH / 2)
+            if (yPlaneSize + uvSize * 2 > rawSize) return null
+            uBytes = full.copyOfRange(yPlaneSize, yPlaneSize + uvSize)
+            vBytes = full.copyOfRange(yPlaneSize + uvSize, yPlaneSize + uvSize * 2)
+            uvRowStride = stride / 2
+            uvPixelStride = 1
+        } else {
+            // NV12 semi-planar: interleaved U, V starting after Y plane
+            val uvEnd = (yPlaneSize + (stride * sliceH) / 2).coerceAtMost(rawSize)
+            uBytes = full.copyOfRange(yPlaneSize, uvEnd)
+            vBytes = if (yPlaneSize + 1 < uvEnd) full.copyOfRange(yPlaneSize + 1, uvEnd) else uBytes
+            uvRowStride = stride
+            uvPixelStride = 2
+        }
+
+        val (pixels, outW, outH) = yuv420ToArgb(
+            yBytes = yBytes,
+            yRowStride = stride,
+            yPixelStride = 1,
+            uBytes = uBytes,
+            uRowStride = uvRowStride,
+            uPixelStride = uvPixelStride,
+            vBytes = vBytes,
+            vRowStride = uvRowStride,
+            vPixelStride = uvPixelStride,
+            cropLeft = cropL.coerceIn(0, width - 1),
+            cropTop = cropT.coerceIn(0, height - 1),
+            cropWidth = cropW,
+            cropHeight = cropH,
+            rotationDegrees = rotation,
+        )
+        return Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Pure-Kotlin MP4 demuxer + Annex-B MediaCodec decoder path that completely bypasses Android's
+     * native `MPEG4Extractor` (fixes X / Twitter `Twitter-vork` / `iso5` MP4 clips).
+     */
+    suspend fun decodeFramesViaMp4Demuxer(
+        file: File,
+        startSec: Double,
+        endSec: Double,
+        desiredFps: Double,
+        maxFrames: Int,
+        onProgress: (ConvertProgress) -> Unit,
+        preferSoftware: Boolean = true,
+    ): List<Pair<Bitmap, Int>> {
+        val track = Mp4Demuxer.parse(file) ?: return emptyList()
+        val samples = track.samples
+        if (samples.isEmpty()) return emptyList()
+
+        val safeEndSec = max(startSec + 0.1, endSec.coerceAtMost(track.durationSec.coerceAtLeast(startSec + 0.1)))
+        val clipSec = max(0.1, safeEndSec - startSec)
+        val effectiveFps = min(desiredFps.coerceIn(1.0, 30.0), maxFrames / max(0.5, clipSec))
+        val expectedCount = max(1, (clipSec * effectiveFps).roundToInt().coerceAtMost(maxFrames))
+        val sampleStepUs = ((clipSec * 1_000_000.0) / expectedCount).toLong().coerceAtLeast(16_666L)
+        val frameDurMs = max(20, (1000.0 / effectiveFps).roundToInt())
+        val startUs = (startSec * 1_000_000.0).toLong().coerceAtLeast(0L)
+        val endUs = (safeEndSec * 1_000_000.0).toLong()
+
+        val format = MediaFormat.createVideoFormat(track.mime, track.width, track.height).apply {
+            setByteBuffer("csd-0", ByteBuffer.wrap(track.csd0))
+            if (track.csd1 != null) {
+                setByteBuffer("csd-1", ByteBuffer.wrap(track.csd1))
+            }
+            val maxSample = samples.maxOfOrNull { it.size } ?: 65536
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxSample + 65536)
+        }
+
+        val decoderPair = createDecoder(track.mime, preferSoftware) ?: return emptyList()
+        val (createdCodec, supportsFlex) = decoderPair
+        if (supportsFlex) {
+            format.setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+            )
+        }
+
+        val collected = mutableListOf<Pair<Bitmap, Int>>()
+        var codec: MediaCodec? = null
+        var raf: RandomAccessFile? = null
+
+        try {
+            // Start at the last sync sample at or before startUs
+            var sampleIdx = 0
+            for (i in samples.indices) {
+                if (samples[i].isSync && samples[i].ptsUs <= startUs) {
+                    sampleIdx = i
+                }
+                if (samples[i].ptsUs > startUs) break
+            }
+
+            raf = RandomAccessFile(file, "r")
+            codec = createdCodec.also {
+                it.configure(format, null, null, 0)
+                it.start()
+            }
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var tryAgainAfterInputDone = 0
+            var nextSampleUs = startUs
+            val timeoutUs = 10_000L
+            val scratch = YuvScratch()
+            val label = if (preferSoftware) "Extracting video frames (MP4/SW)…" else "Extracting video frames (MP4/HW)…"
+
+            while (!outputDone && collected.size < expectedCount) {
+                coroutineContext.ensureActive()
+
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(timeoutUs)
+                    if (inIdx >= 0) {
+                        val buffer = codec.getInputBuffer(inIdx)
+                        if (buffer != null) {
+                            if (sampleIdx >= samples.size || samples[sampleIdx].ptsUs > endUs + 400_000L) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                val s = samples[sampleIdx++]
+                                val raw = ByteArray(s.size)
+                                raf.seek(s.offset)
+                                raf.readFully(raw)
+                                val annexB = Mp4Demuxer.avccSampleToAnnexB(raw, track.nalLengthSize)
+                                buffer.clear()
+                                val toWrite = min(annexB.size, buffer.remaining())
+                                buffer.put(annexB, 0, toWrite)
+                                val flags = if (s.isSync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                codec.queueInputBuffer(inIdx, 0, toWrite, s.ptsUs, flags)
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, timeoutUs)
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) {
+                            tryAgainAfterInputDone++
+                            if (tryAgainAfterInputDone > 200) outputDone = true
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    outIdx >= 0 -> {
+                        tryAgainAfterInputDone = 0
+                        val pts = info.presentationTimeUs
+                        val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val shouldSample = !isEos &&
+                            info.size > 0 &&
+                            shouldAcceptVideoFrame(
+                                ptsUs = pts,
+                                startUs = startUs,
+                                endUs = endUs,
+                                nextSampleUs = nextSampleUs,
+                                collectedCount = collected.size,
+                                maxCount = expectedCount,
+                            )
+
+                        if (shouldSample) {
+                            val bmp = decodeOutputToBitmap(codec, outIdx, info, track.rotationDegrees, scratch)
+                            if (bmp != null) {
+                                collected += bmp to frameDurMs
+                                nextSampleUs = pts + sampleStepUs
+                                onProgress(
+                                    ConvertProgress(
+                                        label,
+                                        collected.size,
+                                        expectedCount,
+                                        0.05f + 0.45f * collected.size / expectedCount,
+                                    ),
+                                )
+                            }
+                        }
+
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if (isEos || pts > endUs + 400_000L) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+            return collected
+        } catch (t: Throwable) {
+            collected.forEach { (bmp, _) -> if (!bmp.isRecycled) bmp.recycle() }
+            throw t
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { raf?.close() }
+        }
     }
 
     suspend fun decodeFramesStreaming(
@@ -188,7 +475,12 @@ object HardwareVideoDecoder {
         val collected = mutableListOf<Pair<Bitmap, Int>>()
 
         try {
-            extractor.setDataSource(file.absolutePath)
+            val fdSet = runCatching {
+                FileInputStream(file).use { extractor.setDataSource(it.fd) }
+            }.isSuccess
+            if (!fdSet) {
+                extractor.setDataSource(file.absolutePath)
+            }
             var trackIndex = -1
             var trackFormat: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -240,9 +532,7 @@ object HardwareVideoDecoder {
             var nextSampleUs = startUs
             val timeoutUs = 10_000L
             val label = if (preferSoftware) "Extracting video frames (SW)…" else "Extracting video frames (HW)…"
-            var yBuf: ByteArray? = null
-            var uBuf: ByteArray? = null
-            var vBuf: ByteArray? = null
+            val scratch = YuvScratch()
 
             while (!outputDone && collected.size < expectedCount) {
                 coroutineContext.ensureActive()
@@ -300,47 +590,18 @@ object HardwareVideoDecoder {
                             )
 
                         if (shouldSample) {
-                            val image = codec.getOutputImage(outIdx)
-                            if (image != null) {
-                                try {
-                                    if (image.format == ImageFormat.YUV_420_888 && image.planes.size >= 3) {
-                                        val planes = image.planes
-                                        yBuf = readPlaneBytes(planes[0].buffer, yBuf)
-                                        uBuf = readPlaneBytes(planes[1].buffer, uBuf)
-                                        vBuf = readPlaneBytes(planes[2].buffer, vBuf)
-
-                                        val crop = image.cropRect
-                                        val (pixels, outW, outH) = yuv420ToArgb(
-                                            yBytes = yBuf,
-                                            yRowStride = planes[0].rowStride,
-                                            yPixelStride = planes[0].pixelStride,
-                                            uBytes = uBuf,
-                                            uRowStride = planes[1].rowStride,
-                                            uPixelStride = planes[1].pixelStride,
-                                            vBytes = vBuf,
-                                            vRowStride = planes[2].rowStride,
-                                            vPixelStride = planes[2].pixelStride,
-                                            cropLeft = crop.left,
-                                            cropTop = crop.top,
-                                            cropWidth = crop.width(),
-                                            cropHeight = crop.height(),
-                                            rotationDegrees = rotation,
-                                        )
-                                        val bmp = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
-                                        collected += bmp to frameDurMs
-                                        nextSampleUs = pts + sampleStepUs
-                                        onProgress(
-                                            ConvertProgress(
-                                                label,
-                                                collected.size,
-                                                expectedCount,
-                                                0.05f + 0.45f * collected.size / expectedCount,
-                                            ),
-                                        )
-                                    }
-                                } finally {
-                                    image.close()
-                                }
+                            val bmp = decodeOutputToBitmap(codec, outIdx, info, rotation, scratch)
+                            if (bmp != null) {
+                                collected += bmp to frameDurMs
+                                nextSampleUs = pts + sampleStepUs
+                                onProgress(
+                                    ConvertProgress(
+                                        label,
+                                        collected.size,
+                                        expectedCount,
+                                        0.05f + 0.45f * collected.size / expectedCount,
+                                    ),
+                                )
                             }
                         }
 

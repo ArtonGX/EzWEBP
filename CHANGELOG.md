@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.4.3
+### Fixes (Android)
+- **Built-In MP4 Demuxer for X / Twitter Clips**: Added a pure-Kotlin MP4 demuxer that bypasses Android's `MPEG4Extractor` when it rejects `Twitter-vork` / `iso5` MP4 containers (fixing `640×360 · 1.0s` blank previews and "Could not decode any frames" on X/Twitter GIF MP4s like `320×244`), plus `FileDescriptor` loading and raw `ByteBuffer` YUV fallback.
+
 ## v1.4.2
 ### Fixes (Android)
 - **Twitter / X GIF & Odd-Resolution MP4 Decoding Fixed**: Added automatic Google software `MediaCodec` streaming fallback (`c2.android.*`), edit-list (`elst`) timestamp anchoring, `MediaExtractor` metadata fallback, and `getFrameAtIndex` fallback so small/odd-dimension X/Twitter GIF MP4s (like `320×244`) always decode cleanly instead of failing with "Could not decode any frames".
