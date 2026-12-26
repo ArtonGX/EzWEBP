@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
@@ -116,6 +117,15 @@ object MediaConverter {
         )
     }
 
+    private fun setRetrieverSource(retriever: MediaMetadataRetriever, file: File) {
+        val ok = runCatching {
+            FileInputStream(file).use { retriever.setDataSource(it.fd) }
+        }.isSuccess
+        if (!ok) {
+            retriever.setDataSource(file.absolutePath)
+        }
+    }
+
     private fun inspectVideo(file: File, sizeBytes: Long): MediaInfo {
         val retriever = MediaMetadataRetriever()
         var rawW: Int? = null
@@ -126,7 +136,7 @@ object MediaConverter {
         var captureFps: Double? = null
         try {
             runCatching {
-                retriever.setDataSource(file.absolutePath)
+                setRetrieverSource(retriever, file)
                 rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
                 rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
                 rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
@@ -141,7 +151,10 @@ object MediaConverter {
         if ((rawW ?: 0) <= 0 || (rawH ?: 0) <= 0 || (durationMs ?: 0L) <= 0L) {
             val extractor = MediaExtractor()
             try {
-                extractor.setDataSource(file.absolutePath)
+                val fdOk = runCatching {
+                    FileInputStream(file).use { extractor.setDataSource(it.fd) }
+                }.isSuccess
+                if (!fdOk) extractor.setDataSource(file.absolutePath)
                 for (i in 0 until extractor.trackCount) {
                     val fmt = extractor.getTrackFormat(i)
                     val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
@@ -165,9 +178,21 @@ object MediaConverter {
                     }
                 }
             } catch (_: Throwable) {
-                // Keep defaults below
+                // Fall through to pure-Kotlin Mp4Demuxer below
             } finally {
                 runCatching { extractor.release() }
+            }
+        }
+
+        if ((rawW ?: 0) <= 0 || (rawH ?: 0) <= 0 || (durationMs ?: 0L) <= 0L) {
+            val parsed = Mp4Demuxer.parse(file)
+            if (parsed != null) {
+                if ((rawW ?: 0) <= 0) rawW = parsed.width
+                if ((rawH ?: 0) <= 0) rawH = parsed.height
+                if (rot == null) rot = parsed.rotationDegrees
+                if ((durationMs ?: 0L) <= 0L) durationMs = (parsed.durationSec * 1000.0).toLong()
+                if (frameCountMeta <= 0) frameCountMeta = parsed.samples.size
+                if (captureFps == null) captureFps = parsed.fps
             }
         }
 
@@ -267,7 +292,7 @@ object MediaConverter {
                 "mp4", "webm", "mov", "mkv", "m4v", "3gp", "avi" -> {
                     val retriever = MediaMetadataRetriever()
                     val fromRetriever = try {
-                        retriever.setDataSource(file.absolutePath)
+                        setRetrieverSource(retriever, file)
                         val us = max(0L, timeMs) * 1000L
                         runCatching {
                             retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720)
@@ -697,6 +722,8 @@ object MediaConverter {
         val desiredFps = (options.fps?.toDouble() ?: info.fps).coerceIn(1.0, 30.0)
         val maxAllowedFrames = 180
 
+        val diagnostics = mutableListOf<String>()
+
         // Tier 1: Hardware-accelerated single-pass MediaCodec streaming decoder
         try {
             val hwFrames = HardwareVideoDecoder.decodeFramesStreaming(
@@ -711,13 +738,14 @@ object MediaConverter {
             if (hwFrames.isNotEmpty()) {
                 return hwFrames.map { (bmp, durMs) -> DecodedBitmapFrame(bmp, durMs) }
             }
+            diagnostics += "HW:0f"
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
-            // Fall through to software MediaCodec
+        } catch (t: Throwable) {
+            diagnostics += "HW:${t.javaClass.simpleName}:${t.message?.take(36)}"
         }
 
-        // Tier 2: Google software MediaCodec streaming decoder (handles odd/tiny X/Twitter MP4s)
+        // Tier 2: Google software MediaCodec streaming decoder
         try {
             val swFrames = HardwareVideoDecoder.decodeFramesStreaming(
                 file = file,
@@ -731,17 +759,42 @@ object MediaConverter {
             if (swFrames.isNotEmpty()) {
                 return swFrames.map { (bmp, durMs) -> DecodedBitmapFrame(bmp, durMs) }
             }
+            diagnostics += "SW:0f"
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
-            // Fall through to MediaMetadataRetriever
+        } catch (t: Throwable) {
+            diagnostics += "SW:${t.javaClass.simpleName}:${t.message?.take(36)}"
         }
 
-        // Tier 3a & 3b: MediaMetadataRetriever timestamp seeking + getFrameAtIndex fallback
+        // Tier 3: Pure-Kotlin Mp4Demuxer -> MediaCodec (bypasses Android MPEG4Extractor completely)
+        for (preferSw in listOf(true, false)) {
+            val tag = if (preferSw) "MP4/SW" else "MP4/HW"
+            try {
+                val mp4Frames = HardwareVideoDecoder.decodeFramesViaMp4Demuxer(
+                    file = file,
+                    startSec = startSec,
+                    endSec = endSec,
+                    desiredFps = desiredFps,
+                    maxFrames = maxAllowedFrames,
+                    onProgress = onProgress,
+                    preferSoftware = preferSw,
+                )
+                if (mp4Frames.isNotEmpty()) {
+                    return mp4Frames.map { (bmp, durMs) -> DecodedBitmapFrame(bmp, durMs) }
+                }
+                diagnostics += "$tag:0f"
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                diagnostics += "$tag:${t.javaClass.simpleName}:${t.message?.take(36)}"
+            }
+        }
+
+        // Tier 4a & 4b: MediaMetadataRetriever timestamp seeking + getFrameAtIndex fallback
         val retriever = MediaMetadataRetriever()
         val frames = mutableListOf<DecodedBitmapFrame>()
         try {
-            retriever.setDataSource(file.absolutePath)
+            setRetrieverSource(retriever, file)
             val clipSec = endSec - startSec
             val effectiveFps = min(desiredFps, maxAllowedFrames / max(0.5, clipSec))
             val count = max(1, (clipSec * effectiveFps).roundToInt().coerceAtMost(maxAllowedFrames))
@@ -799,10 +852,14 @@ object MediaConverter {
                 }
             }
         } catch (t: Throwable) {
+            diagnostics += "MMR:${t.javaClass.simpleName}:${t.message?.take(36)}"
             frames.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
             throw t
         } finally {
             runCatching { retriever.release() }
+        }
+        if (frames.isEmpty()) {
+            error("Could not decode any frames from source (${diagnostics.joinToString("; ").take(180)})")
         }
         return frames
     }
