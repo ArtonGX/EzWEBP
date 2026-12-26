@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.2
+### Fixes (Android)
+- **Twitter / X GIF & Odd-Resolution MP4 Decoding Fixed**: Added automatic Google software `MediaCodec` streaming fallback (`c2.android.*`), edit-list (`elst`) timestamp anchoring, `MediaExtractor` metadata fallback, and `getFrameAtIndex` fallback so small/odd-dimension X/Twitter GIF MP4s (like `320×244`) always decode cleanly instead of failing with "Could not decode any frames".
+- **Platform-Smart Android Updater**: Android now checks only releases that include an `.apk` asset, so Windows-only releases (like `v1.4.1`) never trigger mobile update prompts.
+
 ## v1.4.1
 ### What's New (Windows)
 - **Custom Frameless Toolbar**: Replaced the standard Windows titlebar with a unified custom command bar featuring integrated Minimize, Maximize/Restore, and Close controls, native-smooth dragging, drag-down restore from maximized, drag-to-top snap, and 8-edge resizing.
