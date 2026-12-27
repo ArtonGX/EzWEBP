@@ -45,9 +45,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.artongx.ezwebp.BuildConfig
+import com.artongx.ezwebp.core.DiscordTier
 import com.artongx.ezwebp.core.UpdateInfo
 import com.artongx.ezwebp.data.AppSettings
 import com.artongx.ezwebp.data.ThemeMode
@@ -58,6 +60,7 @@ import com.artongx.ezwebp.ui.theme.EzTheme
 fun SettingsSheet(
     settings: AppSettings,
     folders: List<String>,
+    xSignedIn: Boolean,
     updateChecking: Boolean,
     updateInfo: UpdateInfo?,
     updateError: String?,
@@ -65,6 +68,9 @@ fun SettingsSheet(
     updateDownloadProgress: Float,
     onDismiss: () -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
+    onSelectDiscordTier: (DiscordTier) -> Unit,
+    onSignInX: () -> Unit,
+    onSignOutX: () -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onCheckUpdates: () -> Unit,
     onInstallUpdate: () -> Unit,
@@ -161,6 +167,52 @@ fun SettingsSheet(
                     }
                 }
 
+                // Discord Upload Limit
+                SettingSection("Discord upload limit") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            DiscordTier.NONE to "Off",
+                            DiscordTier.FREE to "Free 20M",
+                            DiscordTier.NITRO_BASIC to "Basic 50M",
+                            DiscordTier.NITRO to "Nitro 1G",
+                        ).forEach { (tier, chipLabel) ->
+                            val active = settings.discordTier == tier
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (active) ez.primary else ez.surfaceSubtle)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (active) ez.primary else ez.border,
+                                        shape = RoundedCornerShape(9.dp),
+                                    )
+                                    .clickable { onSelectDiscordTier(tier) }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = chipLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (active) ez.primaryInk else ez.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Auto-optimizes quality, size, and frame rate to stay under your Discord limit. You can turn it off for any clip.",
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        color = ez.muted,
+                    )
+                }
+
                 // Saving & Library
                 SettingSection("Saving & Library") {
                     ToggleRow(
@@ -234,6 +286,77 @@ fun SettingsSheet(
                             }
                         }
                     }
+                }
+
+                // X / Twitter Account (local-only WebView session)
+                SettingSection("X / Twitter account") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ez.surfaceSubtle)
+                            .border(1.dp, ez.border, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = if (xSignedIn) "Signed in" else "Not signed in",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (xSignedIn) ez.success else ez.ink,
+                            )
+                            Text(
+                                text = if (xSignedIn) {
+                                    "Used only for private or age-restricted posts"
+                                } else {
+                                    "Optional for age-restricted posts"
+                                },
+                                fontSize = 11.5.sp,
+                                color = ez.muted,
+                            )
+                        }
+                        if (xSignedIn) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(ez.dangerBg)
+                                    .border(1.dp, ez.dangerBorder, RoundedCornerShape(9.dp))
+                                    .clickable(onClick = onSignOutX)
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = "Sign out",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ez.danger,
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(ez.freshBg)
+                                    .border(1.dp, ez.freshBorder, RoundedCornerShape(9.dp))
+                                    .clickable(onClick = onSignInX)
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = "Sign in",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ez.fresh,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Cookies stay strictly on this device. Public posts still fetch without using your account.",
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        color = ez.muted,
+                    )
                 }
 
                 // Updates

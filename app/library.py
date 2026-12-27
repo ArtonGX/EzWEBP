@@ -23,6 +23,7 @@ _RESERVED_WIN_NAMES = {
 }
 
 LIBRARY_EXTENSIONS = {".webp", ".gif"}
+EMOTES_FOLDER = "Emotes"
 _MAX_THUMB_CACHE = 256
 
 
@@ -234,11 +235,15 @@ class LibraryManager:
         root = self.ensure_root()
         root_count = sum(1 for p in root.iterdir() if _is_lib_file(p))
         folders: list[dict] = []
+        emotes_count = 0
         total_count = root_count
         for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
             if entry.is_dir() and not entry.name.startswith("."):
                 count = sum(1 for p in entry.iterdir() if _is_lib_file(p))
-                folders.append({"name": entry.name, "count": count})
+                if entry.name.lower() == EMOTES_FOLDER.lower():
+                    emotes_count += count
+                else:
+                    folders.append({"name": entry.name, "count": count})
                 total_count += count
         with self._lock:
             favs = self._prune_favorites(self._load_favorites())
@@ -246,6 +251,8 @@ class LibraryManager:
             "library_dir": str(root),
             "folders": folders,
             "root_count": root_count,
+            "emotes_count": emotes_count,
+            "all_items_count": total_count - emotes_count,
             "total_count": total_count,
             "favorites_count": len(favs),
         }
@@ -321,6 +328,7 @@ class LibraryManager:
         folder: Optional[str] = "__all__",
         query: str = "",
         sort: str = "newest",
+        include_emotes: bool = False,
     ) -> list[dict]:
         root = self.ensure_root()
         items: list[dict] = []
@@ -334,6 +342,12 @@ class LibraryManager:
                     items.append(self._probe_cached(p, ""))
             for sub in sorted(root.iterdir(), key=lambda x: x.name.lower()):
                 if sub.is_dir() and not sub.name.startswith("."):
+                    if (
+                        folder != "__favorites__"
+                        and not include_emotes
+                        and sub.name.lower() == EMOTES_FOLDER.lower()
+                    ):
+                        continue
                     for p in sub.iterdir():
                         if _is_lib_file(p):
                             items.append(self._probe_cached(p, sub.name))
@@ -343,6 +357,12 @@ class LibraryManager:
             for p in root.iterdir():
                 if _is_lib_file(p):
                     items.append(self._probe_cached(p, ""))
+        elif folder in (EMOTES_FOLDER, "__emotes__") or folder.lower() == EMOTES_FOLDER.lower():
+            target = self._safe_folder_path(EMOTES_FOLDER, must_exist=False)
+            if target.is_dir():
+                for p in target.iterdir():
+                    if _is_lib_file(p):
+                        items.append(self._probe_cached(p, target.name))
         else:
             target = self._safe_folder_path(folder, must_exist=True)
             for p in target.iterdir():

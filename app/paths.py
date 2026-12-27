@@ -136,6 +136,42 @@ VALID_THEMES = ("light", "dark", "oled")
 VALID_COOKIES_BROWSERS = ("", "chrome", "edge", "firefox", "brave")
 VALID_SAVE_TARGETS = ("library", "custom")
 VALID_FILENAME_MODES = ("original", "timestamp", "prefix")
+VALID_DISCORD_TIERS = ("none", "free", "nitro_basic", "nitro")
+VALID_EMOTE_FIT_MODES = ("stretch", "contain", "cover")
+VALID_EMOTE_FORMATS = ("webp", "gif")
+
+# Official Discord upload limits (August 2026) with conservative KB budgets
+# strictly under both decimal MB and binary MiB caps.
+DISCORD_TIERS: dict[str, dict] = {
+    "none": {
+        "key": "none",
+        "label": "No limit",
+        "limit_label": "Off",
+        "target_kb": None,
+        "description": "Don't cap output file size by default",
+    },
+    "free": {
+        "key": "free",
+        "label": "Non-Nitro",
+        "limit_label": "20 MB",
+        "target_kb": 19456,  # 19.0 MiB = 19.92 MB (< 20 MB decimal)
+        "description": "Auto-optimizes to fit Discord's 20 MB free upload limit",
+    },
+    "nitro_basic": {
+        "key": "nitro_basic",
+        "label": "Nitro Basic",
+        "limit_label": "50 MB",
+        "target_kb": 48640,  # 47.5 MiB = 49.81 MB (< 50 MB decimal)
+        "description": "Auto-optimizes to fit Nitro Basic's 50 MB upload limit",
+    },
+    "nitro": {
+        "key": "nitro",
+        "label": "Full Nitro",
+        "limit_label": "1 GB",
+        "target_kb": 972800,  # 950 MiB = 996.1 MB (< 1 GB decimal)
+        "description": "Up to 1 GB uploads — keeps full quality unless huge",
+    },
+}
 
 
 def format_default_stem(source_stem: str, settings: "AppSettings") -> str:
@@ -171,6 +207,14 @@ class AppSettings:
     skipped_update_version: str = ""
     last_seen_version: str = ""
     library_hover_play: bool = True
+    discord_tier: str = "none"
+    has_chosen_discord_tier: bool = False
+    emote_width: int = 128
+    emote_height: int = 128
+    emote_fit_mode: str = "stretch"
+    emote_format: str = "webp"
+    emote_quality: int = 85
+    emote_enforce_7tv: bool = True
     _config_path: Optional[Path] = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -249,6 +293,37 @@ class AppSettings:
             self.last_seen_version = str(patch["last_seen_version"] or "").strip()[:32]
         if "library_hover_play" in patch:
             self.library_hover_play = bool(patch["library_hover_play"])
+        if "discord_tier" in patch:
+            tier = str(patch["discord_tier"] or "").lower().strip()
+            if tier in VALID_DISCORD_TIERS:
+                self.discord_tier = tier
+        if "has_chosen_discord_tier" in patch:
+            self.has_chosen_discord_tier = bool(patch["has_chosen_discord_tier"])
+        if "emote_width" in patch:
+            try:
+                self.emote_width = max(16, min(4096, int(round(float(patch["emote_width"])))))
+            except (TypeError, ValueError):
+                pass
+        if "emote_height" in patch:
+            try:
+                self.emote_height = max(16, min(4096, int(round(float(patch["emote_height"])))))
+            except (TypeError, ValueError):
+                pass
+        if "emote_fit_mode" in patch:
+            mode = str(patch["emote_fit_mode"] or "").lower().strip()
+            if mode in VALID_EMOTE_FIT_MODES:
+                self.emote_fit_mode = mode
+        if "emote_format" in patch:
+            fmt = str(patch["emote_format"] or "").lower().strip()
+            if fmt in VALID_EMOTE_FORMATS:
+                self.emote_format = fmt
+        if "emote_quality" in patch:
+            try:
+                self.emote_quality = max(10, min(100, int(round(float(patch["emote_quality"])))))
+            except (TypeError, ValueError):
+                pass
+        if "emote_enforce_7tv" in patch:
+            self.emote_enforce_7tv = bool(patch["emote_enforce_7tv"])
 
     def update(self, patch: dict) -> None:
         self._apply_dict(patch)

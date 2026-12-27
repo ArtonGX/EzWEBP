@@ -684,6 +684,73 @@ class DesktopBridge:
         except Exception as exc:
             return {"cancelled": False, "error": str(exc)}
 
+    def save_source(self, suggested_name: str = "") -> dict:
+        """Open native Save As dialog and copy the original source file as-is."""
+        if self._window is None:
+            return {"cancelled": True}
+        with self._state.lock:
+            src = self._state.source
+            start_dir = self._default_dir(self._state.settings.save_dir)
+        if not src or src.kind == "sequence" or not os.path.isfile(src.path):
+            return {"cancelled": False, "error": "No original file available to save."}
+
+        import webview
+
+        fd = self._get_file_dialog_enum()
+        dialog_type = fd.SAVE if fd is not None else webview.SAVE_DIALOG
+        ext = Path(src.path).suffix.lower() or ".mp4"
+        ext_upper = ext.lstrip(".").upper()
+        base_name = Path(suggested_name or src.filename or src.path).name
+        safe_name = base_name if base_name.lower().endswith(ext) else (Path(base_name).stem + ext)
+        file_types = (f"{ext_upper} file (*{ext})", "All files (*.*)")
+
+        result = self._invoke_file_dialog(
+            dialog_type,
+            directory=start_dir,
+            save_filename=safe_name,
+            file_types=file_types,
+        )
+        if not result:
+            return {"cancelled": True}
+        dest = str(result[0] if isinstance(result, (list, tuple)) else result)
+        try:
+            saved = self._state.save_source_to(dest)
+            return {"cancelled": False, "saved_path": saved, "ext": ext_upper}
+        except Exception as exc:
+            return {"cancelled": False, "error": str(exc)}
+
+    def save_emote_output(self, suggested_name: str = "emote.webp") -> dict:
+        """Open native Save As dialog and copy the latest Emote Maker output there."""
+        if self._window is None:
+            return {"cancelled": True}
+        import webview
+
+        fd = self._get_file_dialog_enum()
+        dialog_type = fd.SAVE if fd is not None else webview.SAVE_DIALOG
+        with self._state.lock:
+            start_dir = self._default_dir(self._state.settings.save_dir)
+            out_fmt = (self._state.emote_output.output_format if self._state.emote_output else "webp") or "webp"
+
+        raw_name = Path(suggested_name or f"emote.{out_fmt}").name
+        ext = ".gif" if (raw_name.lower().endswith(".gif") or out_fmt == "gif") else ".webp"
+        safe_name = raw_name if raw_name.lower().endswith(ext) else (Path(raw_name).stem + ext)
+        file_types = SAVE_GIF_FILE_TYPES if ext == ".gif" else SAVE_WEBP_FILE_TYPES
+
+        result = self._invoke_file_dialog(
+            dialog_type,
+            directory=start_dir,
+            save_filename=safe_name,
+            file_types=file_types,
+        )
+        if not result:
+            return {"cancelled": True}
+        dest = str(result[0] if isinstance(result, (list, tuple)) else result)
+        try:
+            saved = self._state.copy_emote_output_to(dest)
+            return {"cancelled": False, "saved_path": saved}
+        except Exception as exc:
+            return {"cancelled": False, "error": str(exc)}
+
     def choose_save_folder(self) -> Optional[str]:
         """Open native folder picker and persist the chosen Quick Save directory."""
         if self._window is None:

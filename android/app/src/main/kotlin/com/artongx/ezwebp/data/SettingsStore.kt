@@ -1,6 +1,7 @@
 package com.artongx.ezwebp.data
 
 import android.content.Context
+import com.artongx.ezwebp.core.DiscordTier
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +27,8 @@ data class AppSettings(
     val checkUpdatesOnStartup: Boolean = true,
     val tutorialCompleted: Boolean = false,
     val lastSeenVersion: String = "",
+    val discordTier: DiscordTier = DiscordTier.NONE,
+    val hasChosenDiscordTier: Boolean = false,
 )
 
 class SettingsStore(context: Context) {
@@ -43,6 +46,8 @@ class SettingsStore(context: Context) {
         checkUpdatesOnStartup = prefs.getBoolean("check_updates_startup", true),
         tutorialCompleted = prefs.getBoolean("tutorial_completed", false),
         lastSeenVersion = prefs.getString("last_seen_version", "").orEmpty(),
+        discordTier = DiscordTier.fromKey(prefs.getString("discord_tier", DiscordTier.NONE.key)),
+        hasChosenDiscordTier = prefs.getBoolean("has_chosen_discord_tier", false),
     )
 
     fun update(transform: (AppSettings) -> AppSettings) {
@@ -58,6 +63,8 @@ class SettingsStore(context: Context) {
             .putBoolean("check_updates_startup", next.checkUpdatesOnStartup)
             .putBoolean("tutorial_completed", next.tutorialCompleted)
             .putString("last_seen_version", next.lastSeenVersion)
+            .putString("discord_tier", next.discordTier.key)
+            .putBoolean("has_chosen_discord_tier", next.hasChosenDiscordTier)
             .apply()
     }
 }

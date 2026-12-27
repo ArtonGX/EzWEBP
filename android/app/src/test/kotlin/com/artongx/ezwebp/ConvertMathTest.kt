@@ -1,9 +1,14 @@
 package com.artongx.ezwebp
 
 import com.artongx.ezwebp.core.ConvertMath
+import com.artongx.ezwebp.core.ConvertOptions
 import com.artongx.ezwebp.core.CropRect
+import com.artongx.ezwebp.core.DiscordTier
+import com.artongx.ezwebp.data.LibraryRepository
+import com.artongx.ezwebp.data.LibraryRepository.MediaExportBucket
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConvertMathTest {
@@ -41,5 +46,48 @@ class ConvertMathTest {
         assertEquals(listOf(0, 1, 2, 3, 2, 1), ConvertMath.buildFrameIndices(4, boomerang = true))
         // reverse + dropEvery
         assertEquals(listOf(4, 2, 0), ConvertMath.buildFrameIndices(5, dropEvery = 2, reverse = true))
+    }
+
+    @Test
+    fun discordTier_budgetsAndEffectiveTargetPrecedence() {
+        assertEquals(DiscordTier.NONE, DiscordTier.fromKey("unknown"))
+        assertEquals(DiscordTier.FREE, DiscordTier.fromKey("free"))
+        assertEquals(DiscordTier.NITRO_BASIC, DiscordTier.fromKey("nitro_basic"))
+        assertEquals(DiscordTier.NITRO, DiscordTier.fromKey("NITRO"))
+
+        assertNull(DiscordTier.NONE.targetKb)
+        assertEquals(19_456, DiscordTier.FREE.targetKb)
+        assertEquals(48_640, DiscordTier.NITRO_BASIC.targetKb)
+        assertEquals(972_800, DiscordTier.NITRO.targetKb)
+
+        assertTrue(DiscordTier.FREE.targetKb!!.toLong() * 1024L < 20_000_000L)
+        assertTrue(DiscordTier.NITRO_BASIC.targetKb!!.toLong() * 1024L < 50_000_000L)
+        assertTrue(DiscordTier.NITRO.targetKb!!.toLong() * 1024L < 1_000_000_000L)
+
+        // Default NONE + null custom -> null
+        assertNull(ConvertOptions().effectiveTargetKb)
+        // Discord tier supplies effective target when custom target is unset
+        val freeOpts = ConvertOptions(discordTier = DiscordTier.FREE)
+        assertEquals(19_456, freeOpts.effectiveTargetKb)
+        assertEquals("20 MB (Non-Nitro)", freeOpts.effectiveTargetLabel)
+        // Custom target overrides Discord tier
+        val customOpts = ConvertOptions(discordTier = DiscordTier.FREE, targetSizeKb = 2048)
+        assertEquals(2048, customOpts.effectiveTargetKb)
+        // Clearing custom KB input (0) stays disabled rather than silently reverting to Discord tier
+        val clearingOpts = ConvertOptions(discordTier = DiscordTier.FREE, targetSizeKb = 0)
+        assertNull(clearingOpts.effectiveTargetKb)
+        assertEquals("", clearingOpts.effectiveTargetLabel)
+    }
+
+    @Test
+    fun detectOriginalMimeAndBucket_mapsCommonExtensions() {
+        assertEquals("video/mp4" to MediaExportBucket.VIDEO, LibraryRepository.detectOriginalMimeAndBucket("mp4"))
+        assertEquals("video/webm" to MediaExportBucket.VIDEO, LibraryRepository.detectOriginalMimeAndBucket(".WEBM"))
+        assertEquals("video/quicktime" to MediaExportBucket.VIDEO, LibraryRepository.detectOriginalMimeAndBucket("mov"))
+        assertEquals("image/gif" to MediaExportBucket.IMAGE, LibraryRepository.detectOriginalMimeAndBucket("gif"))
+        assertEquals("image/webp" to MediaExportBucket.IMAGE, LibraryRepository.detectOriginalMimeAndBucket("webp"))
+        assertEquals("image/png" to MediaExportBucket.IMAGE, LibraryRepository.detectOriginalMimeAndBucket("png"))
+        assertEquals("image/jpeg" to MediaExportBucket.IMAGE, LibraryRepository.detectOriginalMimeAndBucket("jpg"))
+        assertEquals("application/octet-stream" to MediaExportBucket.DOWNLOAD, LibraryRepository.detectOriginalMimeAndBucket("bin"))
     }
 }

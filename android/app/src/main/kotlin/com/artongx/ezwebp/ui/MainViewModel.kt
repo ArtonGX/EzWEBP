@@ -16,6 +16,7 @@ import com.artongx.ezwebp.core.ConvertOptions
 import com.artongx.ezwebp.core.ConvertProgress
 import com.artongx.ezwebp.core.ConvertResult
 import com.artongx.ezwebp.core.CropRect
+import com.artongx.ezwebp.core.DiscordTier
 import com.artongx.ezwebp.core.EffortLevel
 import com.artongx.ezwebp.core.MediaClipOption
 import com.artongx.ezwebp.core.MediaConverter
@@ -27,12 +28,15 @@ import com.artongx.ezwebp.core.OutputFormat
 import com.artongx.ezwebp.core.ResolveResult
 import com.artongx.ezwebp.core.UpdateChecker
 import com.artongx.ezwebp.core.UpdateInfo
+import com.artongx.ezwebp.core.XAuthRequiredException
+import com.artongx.ezwebp.core.XWebViewMediaExtractor
 import com.artongx.ezwebp.data.AppSettings
 import com.artongx.ezwebp.data.LibraryItem
 import com.artongx.ezwebp.data.LibraryRepository
 import com.artongx.ezwebp.data.LibrarySnapshot
 import com.artongx.ezwebp.data.SettingsStore
 import com.artongx.ezwebp.data.ThemeMode
+import com.artongx.ezwebp.data.XAuthStore
 import com.artongx.ezwebp.ui.components.OledEclipseEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -86,6 +90,7 @@ data class EzUiState(
     val fetchStatus: String = "",
     val fetchProgress: Float = 0f,
     val fetchError: String? = null,
+    val fetchNeedsXSignIn: Boolean = false,
     val multiClipPicker: MultiClipPickerState? = null,
 
     // Editor state
@@ -122,6 +127,9 @@ data class EzUiState(
 
     // Chrome / overlays
     val showSettings: Boolean = false,
+    val showDiscordTierPrompt: Boolean = false,
+    val xSignedIn: Boolean = false,
+    val showXLoginDialog: Boolean = false,
     val tourStep: Int? = null,
     val whatsNewSection: ChangelogSection? = null,
     val updateChecking: Boolean = false,
@@ -145,8 +153,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var convertJob: Job? = null
     private var fetchJob: Job? = null
     private var activeConvertOutFile: File? = null
+    private var retryFetchAfterXSignIn: Boolean = false
 
-    private val _state = MutableStateFlow(EzUiState(settings = settingsStore.settings.value))
+    private val _state = MutableStateFlow(
+        EzUiState(
+            settings = settingsStore.settings.value,
+            xSignedIn = XAuthStore.isSignedIn(),
+        ),
+    )
     val state: StateFlow<EzUiState> = _state.asStateFlow()
 
     private val changelogMarkdown: String by lazy {
@@ -166,6 +180,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun checkStartupFlow() {
+        val s = settingsStore.settings.value
+
+        if (!s.hasChosenDiscordTier) {
+            _state.update { it.copy(showDiscordTierPrompt = true) }
+        } else {
+            runPostTierStartupFlow()
+        }
+
+        if (s.checkUpdatesOnStartup) {
+            checkForUpdates(silentIfCurrent = true)
+        }
+    }
+
+    private fun runPostTierStartupFlow() {
         val current = BuildConfig.VERSION_NAME
         val s = settingsStore.settings.value
 
@@ -183,9 +211,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!showingWhatsNew && s.lastSeenVersion != current) {
             settingsStore.update { it.copy(lastSeenVersion = current) }
         }
+    }
 
-        if (s.checkUpdatesOnStartup) {
-            checkForUpdates(silentIfCurrent = true)
+    fun selectStartupDiscordTier(tier: DiscordTier) {
+        settingsStore.update { it.copy(discordTier = tier, hasChosenDiscordTier = true) }
+        _state.update { s ->
+            val updatedOpts = if (s.options.targetSizeKb == null) {
+                s.options.copy(discordTier = tier)
+            } else {
+                s.options
+            }
+            s.copy(showDiscordTierPrompt = false, options = updatedOpts)
+        }
+        runPostTierStartupFlow()
+    }
+
+    fun setDefaultDiscordTier(tier: DiscordTier) {
+        settingsStore.update { it.copy(discordTier = tier, hasChosenDiscordTier = true) }
+        _state.update { s ->
+            if (s.mediaInfo != null && s.options.targetSizeKb == null) {
+                s.copy(savedLibraryItem = null, options = s.options.copy(discordTier = tier))
+            } else {
+                s
+            }
+        }
+    }
+
+    fun setClipDiscordTier(tier: DiscordTier) {
+        _state.update { s ->
+            s.copy(
+                savedLibraryItem = null,
+                options = s.options.copy(discordTier = tier, targetSizeKb = null, targetLabel = ""),
+            )
+        }
+    }
+
+    fun toggleClipLimitBypass() {
+        _state.update { s ->
+            val nextOpts = if (s.options.effectiveTargetKb != null) {
+                s.options.copy(discordTier = DiscordTier.NONE, targetSizeKb = null, targetLabel = "")
+            } else {
+                s.options.copy(discordTier = s.settings.discordTier, targetSizeKb = null, targetLabel = "")
+            }
+            s.copy(savedLibraryItem = null, options = nextOpts)
         }
     }
 
@@ -243,6 +311,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeSettings() {
         _state.update { it.copy(showSettings = false) }
+    }
+
+    fun openXLogin(retryCurrentUrl: Boolean = false) {
+        retryFetchAfterXSignIn = retryCurrentUrl
+        _state.update { it.copy(showSettings = false, showXLoginDialog = true) }
+    }
+
+    fun closeXLogin() {
+        retryFetchAfterXSignIn = false
+        _state.update { it.copy(showXLoginDialog = false, xSignedIn = XAuthStore.isSignedIn()) }
+    }
+
+    fun onXSignedIn() {
+        val shouldRetry = retryFetchAfterXSignIn && _state.value.urlInput.isNotBlank()
+        retryFetchAfterXSignIn = false
+        _state.update {
+            it.copy(
+                showXLoginDialog = false,
+                xSignedIn = true,
+                fetchNeedsXSignIn = false,
+                fetchError = if (shouldRetry) null else it.fetchError,
+            )
+        }
+        showToast("Signed in to X")
+        if (shouldRetry) {
+            fetchUrl()
+        }
+    }
+
+    fun signOutX() {
+        XAuthStore.signOut {
+            viewModelScope.launch {
+                _state.update { it.copy(xSignedIn = false) }
+                showToast("Signed out of X")
+            }
+        }
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -449,13 +553,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- URL Fetching ----
     fun setUrlInput(value: String) {
-        _state.update { it.copy(urlInput = value, fetchError = null) }
+        _state.update { it.copy(urlInput = value, fetchError = null, fetchNeedsXSignIn = false) }
     }
 
     fun fetchUrl(overrideUrl: String? = null) {
         val raw = (overrideUrl ?: _state.value.urlInput).trim()
         if (raw.isEmpty()) {
-            _state.update { it.copy(fetchError = "Paste a video, GIF, or image URL") }
+            _state.update { it.copy(fetchError = "Paste a video, GIF, or image URL", fetchNeedsXSignIn = false) }
             return
         }
         fetchJob?.cancel()
@@ -464,18 +568,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isFetching = true,
                     fetchError = null,
+                    fetchNeedsXSignIn = false,
                     fetchStatus = "Connecting…",
                     fetchProgress = 0.05f,
                 )
             }
             try {
-                val result = MediaDownloader.resolveAndDownload(raw, importsDir) { status, prog ->
+                val signedIn = XAuthStore.isSignedIn()
+                val app = getApplication<Application>()
+                val authResolver: (suspend (String) -> com.artongx.ezwebp.core.XExtractResult)? =
+                    if (signedIn) {
+                        { tweetId -> XWebViewMediaExtractor.extractTweetMedia(app, tweetId) }
+                    } else {
+                        null
+                    }
+                val result = MediaDownloader.resolveAndDownload(
+                    rawUrl = raw,
+                    destDir = importsDir,
+                    authenticatedXResolver = authResolver,
+                ) { status, prog ->
                     _state.update { it.copy(fetchStatus = status, fetchProgress = prog) }
                 }
                 result.onSuccess { resolved ->
                     when (resolved) {
                         is ResolveResult.Ready -> {
-                            _state.update { it.copy(isFetching = false, fetchStatus = "", fetchProgress = 0f) }
+                            _state.update { it.copy(isFetching = false, fetchStatus = "", fetchProgress = 0f, fetchNeedsXSignIn = false) }
                             loadSourceFiles(listOf(resolved.file), editingItem = null)
                         }
                         is ResolveResult.MultipleClips -> {
@@ -483,6 +600,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 it.copy(
                                     isFetching = false,
                                     fetchStatus = "",
+                                    fetchNeedsXSignIn = false,
                                     multiClipPicker = MultiClipPickerState(resolved.title, resolved.clips),
                                 )
                             }
@@ -490,12 +608,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
+                    val needsSignIn = err is XAuthRequiredException
                     _state.update {
                         it.copy(
                             isFetching = false,
                             fetchStatus = "",
                             fetchProgress = 0f,
                             fetchError = err.message ?: "Failed to download media",
+                            fetchNeedsXSignIn = needsSignIn,
+                            xSignedIn = XAuthStore.isSignedIn(),
                         )
                     }
                 }
@@ -587,6 +708,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             scalePercent = 100,
                             trimStartSec = 0.0,
                             trimEndSec = if (info.isAnimated) info.durationSec else null,
+                            discordTier = _state.value.settings.discordTier,
+                            targetSizeKb = null,
                             crop = null,
                         ),
                         activePreset = if (editingItem != null) null else OptimizePreset.BALANCED,
@@ -626,6 +749,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 previewPane = PreviewPane.SOURCE,
                 urlInput = "",
                 fetchError = null,
+                fetchNeedsXSignIn = false,
             )
         }
     }
@@ -781,11 +905,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeConvertOutFile = outFile
         convertJob?.cancel()
         convertJob = viewModelScope.launch {
+            val startLabel = if (s.options.effectiveTargetKb != null) {
+                "Optimizing for ${s.options.effectiveTargetLabel}…"
+            } else {
+                "Starting…"
+            }
             _state.update {
                 it.copy(
                     isConverting = true,
                     convertError = null,
-                    convertProgress = ConvertProgress("Starting…", fraction = 0.02f),
+                    convertProgress = ConvertProgress(startLabel, fraction = 0.02f),
                     cropActive = false,
                 )
             }
@@ -921,6 +1050,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val ok = LibraryRepository.exportToGallery(getApplication(), File(res.outputPath), s.outputFolder)
             showToast(if (ok) "Saved to Pictures/EzWEBP" else "Couldn't save to Gallery")
+        }
+    }
+
+    fun saveOriginalSource() {
+        val s = _state.value
+        val info = s.mediaInfo ?: return
+        if (info.kind == MediaKind.IMAGE_SEQUENCE) return
+        val file = s.sourceFiles.firstOrNull()?.takeIf { it.exists() } ?: return
+        val ext = file.extension.uppercase().ifBlank { "file" }
+        viewModelScope.launch(Dispatchers.IO) {
+            val dest = LibraryRepository.exportOriginalMedia(getApplication(), file)
+            showToast(if (dest != null) "Saved $ext to $dest" else "Couldn't save original $ext")
         }
     }
 

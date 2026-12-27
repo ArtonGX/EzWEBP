@@ -591,30 +591,37 @@ object MediaConverter {
         var encodedBytes: ByteArray
         var finalW = targetW
         var finalH = targetH
+        var finalFrameCount = prepared.size
         var targetMet = true
 
-        val targetBytes = options.targetSizeKb?.takeIf { it > 0 }?.times(1024L)
+        val targetKb = options.effectiveTargetKb
+        val targetBytes = targetKb?.toLong()?.times(1024L)
+        val limitDesc = options.effectiveTargetLabel.ifBlank {
+            targetBytes?.let { ConvertMath.formatFileSize(it) }.orEmpty()
+        }
 
         try {
-            if (targetBytes == null || options.lossless) {
+            if (targetBytes == null) {
                 encodedBytes = encodeFrames(prepared, options, usedQuality, onProgress)
-                if (targetBytes != null && encodedBytes.size > targetBytes) {
-                    targetMet = false
-                }
             } else {
-                // Target file size optimizer: binary search quality, then progressive downscale
+                // Fast Pass 1: encode at requested settings (keeps lossless if it fits under budget)
                 var bestBytes = encodeFrames(prepared, options, usedQuality, onProgress)
                 var bestQuality = usedQuality
-                if (bestBytes.size > targetBytes) {
-                    var lo = 12
+                var foundUnder = bestBytes.size.toLong() <= targetBytes
+                val lossyOpts = if (options.lossless) options.copy(lossless = false) else options
+
+                if (!foundUnder) {
+                    // Stage 1: Full-resolution quality binary search (floor 36)
+                    var lo = 36
                     var hi = usedQuality - 1
-                    var foundUnder = false
-                    while (lo <= hi) {
+                    var steps = 0
+                    while (lo <= hi && steps < 4) {
                         coroutineContext.ensureActive()
+                        steps++
                         val mid = (lo + hi) / 2
-                        onProgress(ConvertProgress("Optimizing size (q$mid)…", fraction = 0.72f))
-                        val candidate = encodeFrames(prepared, options, mid, onProgress = {})
-                        if (candidate.size <= targetBytes) {
+                        onProgress(ConvertProgress("Optimizing for $limitDesc (q$mid)…", fraction = 0.60f + steps * 0.04f))
+                        val candidate = encodeFrames(prepared, lossyOpts, mid, onProgress = {})
+                        if (candidate.size.toLong() <= targetBytes) {
                             bestBytes = candidate
                             bestQuality = mid
                             foundUnder = true
@@ -628,34 +635,141 @@ object MediaConverter {
                         }
                     }
 
-                    // If still over budget, progressively downscale dimensions
-                    var scaleFactor = 0.85f
-                    var attempts = 0
-                    while (!foundUnder && bestBytes.size > targetBytes && attempts < 4) {
+                    // Stage 2: Progressive downscale + quality tuning
+                    val scaleFactors = floatArrayOf(0.85f, 0.70f, 0.55f, 0.42f, 0.30f)
+                    val seenDims = HashSet<Pair<Int, Int>>()
+                    seenDims += targetW to targetH
+                    var lastScale = 1f
+                    var lastW = targetW
+                    var lastH = targetH
+
+                    if (!foundUnder) {
+                        for ((idx, scale) in scaleFactors.withIndex()) {
+                            coroutineContext.ensureActive()
+                            val newW = max(64, (targetW * scale).roundToInt() and 0xFFFE)
+                            val newH = max(64, (targetH * scale).roundToInt() and 0xFFFE)
+                            if (!seenDims.add(newW to newH)) continue
+                            lastScale = scale
+                            lastW = newW
+                            lastH = newH
+                            onProgress(ConvertProgress("Optimizing for $limitDesc (${(scale * 100).roundToInt()}%)…", fraction = 0.78f + idx * 0.03f))
+                            val shrunk = prepared.map { f ->
+                                DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, newW, newH, true), f.durationMs)
+                            }
+                            try {
+                                val cand64 = encodeFrames(shrunk, lossyOpts, 64, onProgress = {})
+                                if (cand64.size.toLong() <= targetBytes) {
+                                    bestBytes = cand64
+                                    bestQuality = 64
+                                    finalW = newW
+                                    finalH = newH
+                                    foundUnder = true
+                                    if (usedQuality >= 74) {
+                                        val cand76 = encodeFrames(shrunk, lossyOpts, 76, onProgress = {})
+                                        if (cand76.size.toLong() <= targetBytes) {
+                                            bestBytes = cand76
+                                            bestQuality = 76
+                                        }
+                                    }
+                                    break
+                                } else if (cand64.size < bestBytes.size) {
+                                    bestBytes = cand64
+                                    bestQuality = 64
+                                    finalW = newW
+                                    finalH = newH
+                                }
+
+                                val cand42 = encodeFrames(shrunk, lossyOpts, 42, onProgress = {})
+                                if (cand42.size.toLong() <= targetBytes) {
+                                    bestBytes = cand42
+                                    bestQuality = 42
+                                    finalW = newW
+                                    finalH = newH
+                                    foundUnder = true
+                                    break
+                                } else if (cand42.size < bestBytes.size) {
+                                    bestBytes = cand42
+                                    bestQuality = 42
+                                    finalW = newW
+                                    finalH = newH
+                                }
+                            } finally {
+                                shrunk.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                            }
+                        }
+                    }
+
+                    // Stage 3: Animated frame decimation fallback for long/high-FPS clips
+                    if (!foundUnder && prepared.size > 20) {
+                        val decimatedSrc = mutableListOf<DecodedBitmapFrame>()
+                        var i = 0
+                        while (i < prepared.size) {
+                            val first = prepared[i]
+                            val extra = if (i + 1 < prepared.size) prepared[i + 1].durationMs else 0
+                            decimatedSrc += DecodedBitmapFrame(first.bitmap, first.durationMs + extra)
+                            i += 2
+                        }
+                        for (fScale in floatArrayOf(0.55f, 0.40f)) {
+                            if (foundUnder) break
+                            coroutineContext.ensureActive()
+                            val newW = max(64, (targetW * fScale).roundToInt() and 0xFFFE)
+                            val newH = max(64, (targetH * fScale).roundToInt() and 0xFFFE)
+                            onProgress(ConvertProgress("Optimizing frames for $limitDesc…", fraction = 0.93f))
+                            val shrunkDec = decimatedSrc.map { f ->
+                                DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, newW, newH, true), f.durationMs)
+                            }
+                            try {
+                                for (fq in intArrayOf(48, 36)) {
+                                    val cand = encodeFrames(shrunkDec, lossyOpts, fq, onProgress = {})
+                                    if (cand.size < bestBytes.size) {
+                                        bestBytes = cand
+                                        bestQuality = fq
+                                        finalW = newW
+                                        finalH = newH
+                                        finalFrameCount = decimatedSrc.size
+                                    }
+                                    if (cand.size.toLong() <= targetBytes) {
+                                        foundUnder = true
+                                        break
+                                    }
+                                }
+                            } finally {
+                                shrunkDec.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                            }
+                        }
+                    }
+
+                    // Stage 4: Final low-quality fallback at smallest scale
+                    if (!foundUnder && bestBytes.size.toLong() > targetBytes) {
                         coroutineContext.ensureActive()
-                        attempts++
-                        val newW = max(64, (targetW * scaleFactor).roundToInt() and 0xFFFE)
-                        val newH = max(64, (targetH * scaleFactor).roundToInt() and 0xFFFE)
-                        onProgress(ConvertProgress("Resizing to ${newW}×${newH}…", fraction = 0.85f))
-                        val shrunk = prepared.map { f ->
-                            DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, newW, newH, true), f.durationMs)
+                        onProgress(ConvertProgress("Finalizing for $limitDesc…", fraction = 0.96f))
+                        val shrunk = if (lastScale < 1f) {
+                            prepared.map { f ->
+                                DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, lastW, lastH, true), f.durationMs)
+                            }
+                        } else {
+                            prepared
                         }
                         try {
-                            val candidate = encodeFrames(shrunk, options, bestQuality.coerceAtLeast(24), onProgress = {})
-                            if (candidate.size < bestBytes.size) {
-                                bestBytes = candidate
-                                finalW = newW
-                                finalH = newH
+                            val cand20 = encodeFrames(shrunk, lossyOpts, 20, onProgress = {})
+                            if (cand20.size < bestBytes.size) {
+                                bestBytes = cand20
+                                bestQuality = 20
+                                finalW = lastW
+                                finalH = lastH
+                                finalFrameCount = prepared.size
                             }
-                            if (candidate.size <= targetBytes) {
+                            if (cand20.size.toLong() <= targetBytes) {
                                 foundUnder = true
                             }
                         } finally {
-                            shrunk.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                            if (shrunk !== prepared) {
+                                shrunk.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                            }
                         }
-                        scaleFactor *= 0.8f
                     }
-                    targetMet = foundUnder || bestBytes.size <= targetBytes
+
+                    targetMet = foundUnder || bestBytes.size.toLong() <= targetBytes
                 }
                 encodedBytes = bestBytes
                 usedQuality = bestQuality
@@ -668,15 +782,15 @@ object MediaConverter {
         outputFile.writeBytes(encodedBytes)
 
         val totalMs = prepared.sumOf { it.durationMs }
-        val outFps = if (prepared.size > 1 && totalMs > 0) (prepared.size * 1000.0) / totalMs else 0.0
-        onProgress(ConvertProgress("Done", prepared.size, prepared.size, 1f))
+        val outFps = if (finalFrameCount > 1 && totalMs > 0) (finalFrameCount * 1000.0) / totalMs else 0.0
+        onProgress(ConvertProgress("Done", finalFrameCount, finalFrameCount, 1f))
 
         ConvertResult(
             outputPath = outputFile.absolutePath,
             outputFormat = options.outputFormat,
             width = finalW,
             height = finalH,
-            frameCount = prepared.size,
+            frameCount = finalFrameCount,
             fps = outFps,
             durationSec = if (prepared.size > 1) totalMs / 1000.0 else 0.0,
             fileSizeBytes = outputFile.length(),

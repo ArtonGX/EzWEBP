@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -93,6 +94,7 @@ import coil.compose.AsyncImage
 import com.artongx.ezwebp.core.ConvertMath
 import com.artongx.ezwebp.core.ConvertOptions
 import com.artongx.ezwebp.core.CropRect
+import com.artongx.ezwebp.core.DiscordTier
 import com.artongx.ezwebp.core.EffortLevel
 import com.artongx.ezwebp.core.MediaKind
 import com.artongx.ezwebp.core.OptimizePreset
@@ -114,6 +116,7 @@ fun EditorScreen(
     onUrlChange: (String) -> Unit,
     onFetch: () -> Unit,
     onCancelFetch: () -> Unit,
+    onSignInXFromError: () -> Unit,
     onOpenDevicePicker: () -> Unit,
     onResetEditor: () -> Unit,
     onSetPreviewPane: (PreviewPane) -> Unit,
@@ -123,6 +126,8 @@ fun EditorScreen(
     onResetCrop: () -> Unit,
     onToggleCheckerboard: () -> Unit,
     onUpdateOptions: ((ConvertOptions) -> ConvertOptions) -> Unit,
+    onSelectClipDiscordTier: (DiscordTier) -> Unit,
+    onToggleClipLimitBypass: () -> Unit,
     onApplyPreset: (OptimizePreset) -> Unit,
     onSetScalePercent: (Float) -> Unit,
     onSetWidthPreset: (Int?) -> Unit,
@@ -138,6 +143,7 @@ fun EditorScreen(
     onCopyResult: () -> Unit,
     onSaveToLibrary: () -> Unit,
     onSaveToGallery: () -> Unit,
+    onSaveOriginal: () -> Unit,
     onViewInLibrary: () -> Unit,
 ) {
     if (state.mediaInfo == null) {
@@ -147,6 +153,7 @@ fun EditorScreen(
             onUrlChange = onUrlChange,
             onFetch = onFetch,
             onCancelFetch = onCancelFetch,
+            onSignInXFromError = onSignInXFromError,
             onOpenDevicePicker = onOpenDevicePicker,
         )
     } else {
@@ -160,6 +167,8 @@ fun EditorScreen(
             onResetCrop = onResetCrop,
             onToggleCheckerboard = onToggleCheckerboard,
             onUpdateOptions = onUpdateOptions,
+            onSelectClipDiscordTier = onSelectClipDiscordTier,
+            onToggleClipLimitBypass = onToggleClipLimitBypass,
             onApplyPreset = onApplyPreset,
             onSetScalePercent = onSetScalePercent,
             onSetWidthPreset = onSetWidthPreset,
@@ -175,6 +184,7 @@ fun EditorScreen(
             onCopyResult = onCopyResult,
             onSaveToLibrary = onSaveToLibrary,
             onSaveToGallery = onSaveToGallery,
+            onSaveOriginal = onSaveOriginal,
             onViewInLibrary = onViewInLibrary,
         )
     }
@@ -187,6 +197,7 @@ private fun EditorLandingView(
     onUrlChange: (String) -> Unit,
     onFetch: () -> Unit,
     onCancelFetch: () -> Unit,
+    onSignInXFromError: () -> Unit,
     onOpenDevicePicker: () -> Unit,
 ) {
     val ez = EzTheme.colors
@@ -338,18 +349,42 @@ private fun EditorLandingView(
                     )
 
                     if (state.fetchError != null) {
-                        Text(
-                            text = state.fetchError,
-                            fontSize = 12.sp,
-                            color = ez.danger,
-                            textAlign = TextAlign.Center,
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(ez.dangerBg)
                                 .border(1.dp, ez.dangerBorder, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        )
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = state.fetchError,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                color = ez.danger,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            if (state.fetchNeedsXSignIn) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(ez.freshBg)
+                                        .border(1.dp, ez.freshBorder, RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onSignInXFromError)
+                                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = "Sign in to X",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ez.fresh,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -405,6 +440,8 @@ private fun EditorActiveView(
     onResetCrop: () -> Unit,
     onToggleCheckerboard: () -> Unit,
     onUpdateOptions: ((ConvertOptions) -> ConvertOptions) -> Unit,
+    onSelectClipDiscordTier: (DiscordTier) -> Unit,
+    onToggleClipLimitBypass: () -> Unit,
     onApplyPreset: (OptimizePreset) -> Unit,
     onSetScalePercent: (Float) -> Unit,
     onSetWidthPreset: (Int?) -> Unit,
@@ -420,6 +457,7 @@ private fun EditorActiveView(
     onCopyResult: () -> Unit,
     onSaveToLibrary: () -> Unit,
     onSaveToGallery: () -> Unit,
+    onSaveOriginal: () -> Unit,
     onViewInLibrary: () -> Unit,
 ) {
     val ez = EzTheme.colors
@@ -429,7 +467,7 @@ private fun EditorActiveView(
     var lastSnapped by remember { mutableIntStateOf(options.scalePercent) }
     var skipMenuExpanded by remember { mutableStateOf(false) }
     var folderMenuExpanded by remember { mutableStateOf(false) }
-    var showTargetKb by remember { mutableStateOf(options.targetSizeKb != null) }
+    val showTargetKb = options.targetSizeKb != null
     var showCustomDimDialog by remember { mutableStateOf(false) }
 
     val cropBaseW = options.crop?.width ?: info.width
@@ -480,6 +518,39 @@ private fun EditorActiveView(
                     }
 
                     Spacer(Modifier.weight(1f))
+
+                    if (info.kind != MediaKind.IMAGE_SEQUENCE && state.editingLibraryItem == null) {
+                        val origExt = remember(info.path) {
+                            File(info.path).extension.uppercase().ifBlank { "Orig" }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(ez.successBg)
+                                .border(1.dp, ez.successBorder, RoundedCornerShape(9.dp))
+                                .clickable(onClick = onSaveOriginal)
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Download,
+                                    contentDescription = "Save original $origExt",
+                                    modifier = Modifier.size(14.dp),
+                                    tint = ez.success,
+                                )
+                                Text(
+                                    text = origExt,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ez.success,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
 
                     IconActionChip(
                         icon = Icons.Rounded.Crop,
@@ -871,27 +942,56 @@ private fun EditorActiveView(
                         }
                     }
 
-                    // Target file size (KB)
+                    // Discord upload limit presets + custom target size (KB)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(ez.bg)
-                            .border(1.dp, if (showTargetKb) ez.warningBorder else ez.border, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .border(
+                                1.dp,
+                                if (options.effectiveTargetKb != null) ez.warningBorder else ez.border,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        Text("Discord upload limit", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ez.inkSecondary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            listOf(
+                                DiscordTier.NONE to "Off",
+                                DiscordTier.FREE to "20 MB",
+                                DiscordTier.NITRO_BASIC to "50 MB",
+                                DiscordTier.NITRO to "1 GB",
+                            ).forEach { (tier, lbl) ->
+                                FilterPill(
+                                    label = lbl,
+                                    selected = !showTargetKb && options.discordTier == tier,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { onSelectClipDiscordTier(tier) },
+                                )
+                            }
+                        }
+
+                        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(ez.border))
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("Target file size", fontSize = 12.5.sp, color = ez.ink)
+                            Text("Custom target size", fontSize = 12.5.sp, color = ez.ink)
                             Switch(
                                 checked = showTargetKb,
                                 onCheckedChange = { enabled ->
-                                    showTargetKb = enabled
                                     onUpdateOptions {
-                                        it.copy(targetSizeKb = if (enabled) it.targetSizeKb ?: 1024 else null)
+                                        it.copy(
+                                            targetSizeKb = if (enabled) it.targetSizeKb ?: 2048 else null,
+                                            targetLabel = "",
+                                        )
                                     }
                                 },
                                 colors = SwitchDefaults.colors(
@@ -901,23 +1001,47 @@ private fun EditorActiveView(
                             )
                         }
                         AnimatedVisibility(visible = showTargetKb) {
-                            OutlinedTextField(
-                                value = (options.targetSizeKb ?: 1024).toString(),
-                                onValueChange = { txt ->
-                                    val kb = txt.filter { it.isDigit() }.toIntOrNull()
-                                    onUpdateOptions { it.copy(targetSizeKb = kb) }
-                                },
-                                label = { Text("Max KB", fontSize = 12.sp) },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ez.warning,
-                                    unfocusedBorderColor = ez.borderStrong,
-                                    focusedTextColor = ez.ink,
-                                    unfocusedTextColor = ez.ink,
-                                ),
-                            )
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = if ((options.targetSizeKb ?: 0) > 0) options.targetSizeKb.toString() else "",
+                                    onValueChange = { txt ->
+                                        val digits = txt.filter { it.isDigit() }
+                                        val kb = if (digits.isEmpty()) 0 else digits.toIntOrNull()?.coerceIn(1, 1_048_576) ?: 0
+                                        onUpdateOptions { it.copy(targetSizeKb = kb, targetLabel = "") }
+                                    },
+                                    label = { Text("Max KB", fontSize = 12.sp) },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = ez.warning,
+                                        unfocusedBorderColor = ez.borderStrong,
+                                        focusedTextColor = ez.ink,
+                                        unfocusedTextColor = ez.ink,
+                                    ),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    listOf(
+                                        512 to "512 KB",
+                                        2048 to "2 MB",
+                                        8192 to "8 MB",
+                                        20480 to "20 MB",
+                                    ).forEach { (presetKb, lbl) ->
+                                        FilterPill(
+                                            label = lbl,
+                                            selected = options.targetSizeKb == presetKb,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { onUpdateOptions { it.copy(targetSizeKb = presetKb, targetLabel = "") } },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1062,6 +1186,59 @@ private fun EditorActiveView(
                 )
             }
 
+            // Active upload limit banner with 1-tap "No limit" bypass
+            val limitActive = options.effectiveTargetKb != null
+            val hasDefaultTier = state.settings.discordTier != DiscordTier.NONE
+            if (!state.isConverting && (limitActive || hasDefaultTier)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (limitActive) ez.warningBg else ez.surfaceSubtle)
+                        .border(
+                            1.dp,
+                            if (limitActive) ez.warningBorder else ez.border,
+                            RoundedCornerShape(8.dp),
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (limitActive) {
+                            "Limited to ${options.effectiveTargetLabel}"
+                        } else {
+                            "No size limit for this clip"
+                        },
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (limitActive) ez.ink else ez.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(if (limitActive) ez.surface else ez.freshBg)
+                            .border(
+                                1.dp,
+                                if (limitActive) ez.warningBorder else ez.freshBorder,
+                                RoundedCornerShape(99.dp),
+                            )
+                            .clickable(onClick = onToggleClipLimitBypass)
+                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = if (limitActive) "No limit" else "Limit ${state.settings.discordTier.limitLabel}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (limitActive) ez.ink else ez.fresh,
+                        )
+                    }
+                }
+            }
+
             if (state.isConverting) {
                 val prog = state.convertProgress
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1187,10 +1364,16 @@ private fun EditorActiveView(
                     ) {
                         Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp), tint = ez.success)
                         val savings = if (res.savingsPercent > 0) " (−${res.savingsPercent}%)" else ""
+                        val limitNote = when {
+                            options.effectiveTargetKb == null -> ""
+                            !res.targetMet -> " · Over limit"
+                            options.targetSizeKb == null && options.discordTier != DiscordTier.NONE -> " · Fits ${options.discordTier.limitLabel}"
+                            else -> " · Fits limit"
+                        }
                         val savedText = if (state.savedLibraryItem != null) {
-                            "Saved · ${ConvertMath.formatFileSize(res.fileSizeBytes)}$savings"
+                            "Saved · ${ConvertMath.formatFileSize(res.fileSizeBytes)}$savings$limitNote"
                         } else {
-                            "${ConvertMath.formatFileSize(res.fileSizeBytes)}$savings"
+                            "${ConvertMath.formatFileSize(res.fileSizeBytes)}$savings$limitNote"
                         }
                         Text(savedText, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ez.success, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }

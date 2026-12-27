@@ -502,3 +502,91 @@ def test_parallel_gif_quantize_preserves_alpha_and_frames(tmp_path: Path, worksp
         im.seek(0)
         px = im.convert("RGBA").getpixel((0, 0))
         assert px[3] < 20
+
+
+def test_discord_full_nitro_target_kb_not_clamped():
+    opts = ConvertOptions.from_dict({"target_kb": 972800, "target_label": "1 GB (Full Nitro)"})
+    assert opts.target_kb == 972800
+    assert opts.target_label == "1 GB (Full Nitro)"
+
+    from app.paths import DISCORD_TIERS
+
+    assert DISCORD_TIERS["free"]["target_kb"] * 1024 < 20_000_000
+    assert DISCORD_TIERS["nitro_basic"]["target_kb"] * 1024 < 50_000_000
+    assert DISCORD_TIERS["nitro"]["target_kb"] * 1024 < 1_000_000_000
+
+
+def test_smart_target_kb_optimization_fits_tight_budget(tmp_path: Path, workspace: SessionWorkspace):
+    # Noisy MP4 ensures pass-1 at high quality exceeds a tight target budget
+    mp4_path = _make_test_mp4(tmp_path / "opt_limit.mp4", duration=1.5, width=480, height=320, fps=15)
+    info = probe_media(mp4_path)
+
+    # Fast pass-1 hit when budget is generous
+    big = convert_to_webp(
+        info,
+        ConvertOptions(quality=75, effort=4, target_kb=19456, target_label="20 MB (Non-Nitro)"),
+        workspace,
+    )
+    assert os.path.isfile(big.output_path)
+    assert big.file_size <= 19456 * 1024
+    assert big.used_scale_factor == 1.0
+
+    # Multi-stage smart optimizer hits a very tight target
+    tight = convert_to_webp(
+        info,
+        ConvertOptions(quality=90, effort=4, target_kb=20, target_label="20 KB (Test)", auto_downscale=True),
+        workspace,
+    )
+    assert os.path.isfile(tight.output_path)
+    assert tight.file_size <= 20 * 1024
+
+
+def test_emote_stretch_to_fit_and_fit_modes(tmp_path: Path, workspace: SessionWorkspace):
+    # Static square image stretched to 312x128
+    png_path = tmp_path / "sq.png"
+    Image.new("RGBA", (200, 200), (60, 180, 90, 255)).save(png_path, format="PNG")
+    p_info = probe_media(str(png_path))
+    p_res = convert_to_webp(
+        p_info,
+        ConvertOptions(width=312, height=128, keep_aspect=False, fit_mode="stretch", quality=85),
+        workspace,
+    )
+    assert (p_res.width, p_res.height) == (312, 128)
+
+    # Animated GIF stretched to 312x128
+    gif_path = _make_test_gif(tmp_path / "wide_gif.gif")
+    g_info = probe_media(gif_path)
+    g_res = convert_to_webp(
+        g_info,
+        ConvertOptions(width=312, height=128, keep_aspect=False, fit_mode="stretch", quality=80),
+        workspace,
+    )
+    assert (g_res.width, g_res.height) == (312, 128)
+
+    # Video stretched to 312x128 (with setsar=1) + contain/cover to 128x128
+    mp4_path = _make_test_mp4(tmp_path / "emote_vid.mp4", duration=0.8, width=240, height=160, fps=10)
+    v_info = probe_media(mp4_path)
+    for mode, dims in (("stretch", (312, 128)), ("contain", (128, 128)), ("cover", (128, 128))):
+        v_res = convert_to_webp(
+            v_info,
+            ConvertOptions(width=dims[0], height=dims[1], keep_aspect=False, fit_mode=mode, quality=75, effort=3),
+            workspace,
+        )
+        assert (v_res.width, v_res.height) == dims
+
+
+def test_max_frames_cap(tmp_path: Path, workspace: SessionWorkspace):
+    gif_path = tmp_path / "many.gif"
+    frames = [Image.new("RGB", (64, 64), (i * 12 % 255, 80, 160)) for i in range(20)]
+    frames[0].save(gif_path, save_all=True, append_images=frames[1:], duration=50, loop=0)
+    for f in frames:
+        f.close()
+    info = probe_media(str(gif_path))
+    res = convert_to_webp(
+        info,
+        ConvertOptions(width=128, height=128, keep_aspect=False, fit_mode="stretch", max_frames=8, quality=75),
+        workspace,
+    )
+    assert res.frame_count <= 8
+    assert res.width == 128 and res.height == 128
+    assert res.duration is not None and 0.7 <= res.duration <= 1.3

@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -100,6 +100,7 @@ class ConvertOptions:
     fps: Optional[float] = None
     drop_every: int = 0  # 0=off, 2=drop every 2nd, 3=drop every 3rd
     target_kb: Optional[int] = None
+    target_label: str = ""
     auto_downscale: bool = True
 
     # Timing & Playback
@@ -110,6 +111,7 @@ class ConvertOptions:
     reverse: bool = False
     boomerang: bool = False
     output_format: str = "webp"  # "webp" | "gif"
+    max_frames: Optional[int] = None
     frame_delay_ms: int = 100
     frame_order: Optional[list[int]] = None
     frame_delays: Optional[list[int]] = None
@@ -171,7 +173,8 @@ class ConvertOptions:
             lossless=bool(data.get("lossless", False)),
             fps=_opt_float(data.get("fps"), 1.0, 60.0),
             drop_every=drop_every,
-            target_kb=_opt_int(data.get("target_kb"), 10, 1024 * 512),
+            target_kb=_opt_int(data.get("target_kb"), 10, 1024 * 1024),
+            target_label=str(data.get("target_label") or "").strip()[:60],
             auto_downscale=bool(data.get("auto_downscale", True)),
             start_time=_opt_float(data.get("start_time"), 0.0),
             end_time=_opt_float(data.get("end_time"), 0.0),
@@ -180,6 +183,7 @@ class ConvertOptions:
             reverse=bool(data.get("reverse", False)),
             boomerang=bool(data.get("boomerang", False)),
             output_format=output_format,
+            max_frames=_opt_int(data.get("max_frames"), 2, 10000),
             frame_delay_ms=_opt_int(data.get("frame_delay_ms", 100), 10, 10000) or 100,
             frame_order=frame_order,
             frame_delays=frame_delays,
@@ -351,6 +355,71 @@ def _apply_boomerang(
     rev_frames = [f.copy() for f in frames[-2:0:-1]]
     rev_durations = list(durations[-2:0:-1])
     return frames + rev_frames, durations + rev_durations
+
+
+def _apply_max_frames(
+    frames: list[Image.Image], durations: list[int], max_frames: Optional[int]
+) -> tuple[list[Image.Image], list[int]]:
+    """Evenly downsample frames to <= max_frames while preserving total playback duration."""
+    if not max_frames or max_frames < 2 or len(frames) <= max_frames:
+        return frames, durations
+    n = len(frames)
+    keep_indices = {round(i * (n - 1) / (max_frames - 1)) for i in range(max_frames)}
+    kept_frames: list[Image.Image] = []
+    kept_durations: list[int] = []
+    for idx, (frame, dur) in enumerate(zip(frames, durations)):
+        if idx in keep_indices or not kept_frames:
+            kept_frames.append(frame)
+            kept_durations.append(dur)
+        else:
+            kept_durations[-1] += dur
+            frame.close()
+    return kept_frames, kept_durations
+
+
+def _ffmpeg_scale_filter(
+    in_w: int,
+    in_h: int,
+    target_w: int,
+    target_h: int,
+    keep_aspect: bool,
+    fit_mode: str,
+) -> Optional[str]:
+    """Return FFmpeg scale/crop/pad filter honoring stretch/contain/cover with setsar=1."""
+    if target_w == in_w and target_h == in_h:
+        return None
+    if not keep_aspect and fit_mode == "cover":
+        return (
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={target_w}:{target_h},setsar=1"
+        )
+    if not keep_aspect and fit_mode == "contain":
+        return (
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1"
+        )
+    return f"scale={target_w}:{target_h}:flags=lanczos,setsar=1"
+
+
+def _effective_video_fps_for_max_frames(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    trim_dur: Optional[float],
+    use_boomerang: bool,
+) -> Optional[float]:
+    base_fps = float(opts.fps) if opts.fps else None
+    if not opts.max_frames:
+        return base_fps
+    eff_dur = trim_dur if trim_dur is not None else source.duration
+    if not eff_dur or eff_dur <= 0:
+        return base_fps
+    cur_fps = float(opts.fps or source.fps or 15.0)
+    est_frames = eff_dur * cur_fps * (2.0 if use_boomerang else 1.0)
+    if est_frames > opts.max_frames:
+        budget = opts.max_frames * (0.48 if use_boomerang else 0.96)
+        capped = max(1.0, min(60.0, budget / eff_dur))
+        return capped if base_fps is None else min(base_fps, capped)
+    return base_fps
 
 
 def _quality_to_gif_colors(quality: int) -> int:
@@ -657,23 +726,25 @@ def _encode_video_ffmpeg(
     in_w = crop_box[2] if crop_box else source.width
     in_h = crop_box[3] if crop_box else source.height
 
+    effective_dur = trim_dur if trim_dur is not None else source.duration
+    use_boomerang = bool(opts.boomerang and (effective_dur is None or effective_dur >= 0.2))
+    capped_fps = _effective_video_fps_for_max_frames(source, opts, trim_dur, use_boomerang)
+
     filters: list[str] = []
     if abs(opts.speed - 1.0) > 0.01:
         filters.append(f"setpts=(PTS-STARTPTS)/{opts.speed:.4f}")
     elif start is not None:
         filters.append("setpts=PTS-STARTPTS")
-    if opts.fps:
-        filters.append(f"fps={opts.fps:.3f}")
+    if capped_fps:
+        filters.append(f"fps={capped_fps:.3f}")
     if crop_box:
         cx, cy, cw, ch = crop_box
         filters.append(f"crop={cw}:{ch}:{cx}:{cy}")
-    if target_w != in_w or target_h != in_h:
-        filters.append(f"scale={target_w}:{target_h}:flags=lanczos")
+    scale_f = _ffmpeg_scale_filter(in_w, in_h, target_w, target_h, opts.keep_aspect, opts.fit_mode)
+    if scale_f:
+        filters.append(scale_f)
     if opts.reverse:
         filters.append("reverse")
-
-    effective_dur = trim_dur if trim_dur is not None else source.duration
-    use_boomerang = bool(opts.boomerang and (effective_dur is None or effective_dur >= 0.2))
 
     if use_boomerang:
         base_str = ",".join(filters)
@@ -731,18 +802,23 @@ def _encode_video_gif_ffmpeg(
     in_w = crop_box[2] if crop_box else source.width
     in_h = crop_box[3] if crop_box else source.height
 
+    effective_dur = trim_dur if trim_dur is not None else source.duration
+    use_boomerang = bool(opts.boomerang and (effective_dur is None or effective_dur >= 0.2))
+    capped_fps = _effective_video_fps_for_max_frames(source, opts, trim_dur, use_boomerang)
+
     filters: list[str] = []
     if abs(opts.speed - 1.0) > 0.01:
         filters.append(f"setpts=(PTS-STARTPTS)/{opts.speed:.4f}")
     elif start is not None:
         filters.append("setpts=PTS-STARTPTS")
-    if opts.fps:
-        filters.append(f"fps={opts.fps:.3f}")
+    if capped_fps:
+        filters.append(f"fps={capped_fps:.3f}")
     if crop_box:
         cx, cy, cw, ch = crop_box
         filters.append(f"crop={cw}:{ch}:{cx}:{cy}")
-    if target_w != in_w or target_h != in_h:
-        filters.append(f"scale={target_w}:{target_h}:flags=lanczos")
+    scale_f = _ffmpeg_scale_filter(in_w, in_h, target_w, target_h, opts.keep_aspect, opts.fit_mode)
+    if scale_f:
+        filters.append(scale_f)
     if opts.reverse:
         filters.append("reverse")
 
@@ -751,8 +827,6 @@ def _encode_video_gif_ffmpeg(
 
     base_str = ",".join(filters)
     prefix = f"[0:v]{base_str}," if base_str else "[0:v]"
-    effective_dur = trim_dur if trim_dur is not None else source.duration
-    use_boomerang = bool(opts.boomerang and (effective_dur is None or effective_dur >= 0.2))
     if use_boomerang:
         fc = (
             f"{prefix}split[fwd][rev];"
@@ -787,6 +861,9 @@ def _extract_video_frames(
 ) -> tuple[list[str], float]:
     start, trim_dur = _trim_args(source, opts)
     effective_fps = float(opts.fps or source.fps or 15.0)
+    capped_fps = _effective_video_fps_for_max_frames(source, opts, trim_dur, bool(opts.boomerang))
+    if capped_fps:
+        effective_fps = min(effective_fps, capped_fps)
     effective_fps = max(1.0, min(60.0, effective_fps))
 
     crop_box = normalize_crop(
@@ -804,8 +881,9 @@ def _extract_video_frames(
     if crop_box:
         cx, cy, cw, ch = crop_box
         filters.append(f"crop={cw}:{ch}:{cx}:{cy}")
-    if target_w != in_w or target_h != in_h:
-        filters.append(f"scale={target_w}:{target_h}:flags=lanczos")
+    scale_f = _ffmpeg_scale_filter(in_w, in_h, target_w, target_h, opts.keep_aspect, opts.fit_mode)
+    if scale_f:
+        filters.append(scale_f)
     if opts.reverse:
         filters.append("reverse")
 
@@ -853,6 +931,8 @@ def _encode_video_via_pillow(
                 frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
             if opts.boomerang:
                 frames, durations = _apply_boomerang(frames, durations)
+            if opts.max_frames:
+                frames, durations = _apply_max_frames(frames, durations, opts.max_frames)
             _check_cancel(cancel_event)
             if opts.output_format == "gif":
                 _save_pillow_gif(frames, durations, output_path, quality, opts.loop, cancel_event=cancel_event)
@@ -951,6 +1031,9 @@ def _load_animated_pillow_frames(
 
     if opts.boomerang:
         frames, durations = _apply_boomerang(frames, durations)
+
+    if opts.max_frames:
+        frames, durations = _apply_max_frames(frames, durations, opts.max_frames)
 
     # Crop & Resize (parallel across CPU cores when >= 8 frames)
     if progress_cb:
@@ -1151,6 +1234,18 @@ def _safe_remove(path: Optional[str]) -> None:
             pass
 
 
+def _fmt_target(opts: ConvertOptions) -> str:
+    if opts.target_label:
+        return opts.target_label
+    kb = opts.target_kb or 0
+    if kb >= 1024 * 1024:
+        return f"{kb / (1024 * 1024):g} GB"
+    if kb >= 1024:
+        val = kb / 1024.0
+        return f"{val:.1f} MB".replace(".0 MB", " MB")
+    return f"{kb} KB"
+
+
 def convert_to_webp(
     source: MediaInfo,
     opts: ConvertOptions,
@@ -1194,13 +1289,21 @@ def convert_to_webp(
         _report(100.0, "Conversion complete")
         return _build_result(source, out_path, opts.quality, 1.0, encoder_used, warnings, output_format=fmt)
 
-    # Auto-optimization loop to hit target_kb
+    # Smart auto-optimization loop to hit target_kb with the best balance of
+    # resolution, quality, and (if needed for long clips) FPS.
     target_bytes = opts.target_kb * 1024
+    tlabel = _fmt_target(opts)
     best_under_path: Optional[str] = None
     best_under_meta: Optional[tuple[int, float, str]] = None  # (quality, scale, encoder)
     smallest_path: Optional[str] = None
     smallest_size = float("inf")
     smallest_meta: tuple[int, float, str] = (opts.quality, 1.0, "")
+
+    def _cleanup_temps() -> None:
+        if best_under_path:
+            _safe_remove(best_under_path)
+        if smallest_path and smallest_path != best_under_path:
+            _safe_remove(smallest_path)
 
     def _record_attempt(path: str, q: int, scale: float, enc: str) -> int:
         nonlocal best_under_path, best_under_meta, smallest_path, smallest_size, smallest_meta
@@ -1220,108 +1323,138 @@ def convert_to_webp(
             _safe_remove(path)
         return sz
 
-    opt_effort = max(opts.effort, 5)
-    _report(15.0, f"Optimizing toward {opts.target_kb} KB (pass 1)...")
-    first_path = workspace.new_output_path("opt", ext=fmt)
-    try:
-        enc = _run_single_pass(
-            source, opts, first_path, base_w, base_h,
-            opts.quality, opt_effort, opts.lossless, workspace,
-            cancel_event=cancel_event,
-        )
-    except ConversionCancelled:
-        _safe_remove(first_path)
-        raise
-    first_sz = _record_attempt(first_path, opts.quality, 1.0, enc)
-    if first_sz <= target_bytes:
-        _report(100.0, "Target size achieved")
-        return _build_result(source, first_path, opts.quality, 1.0, enc, warnings, output_format=fmt)
-
-    if opts.lossless and fmt == "webp":
-        warnings.append("Switched from lossless to lossy compression to meet the target file size.")
-
-    # Binary search quality at full requested resolution (effort=6 for max compression)
-    lo, hi = 10, max(10, min(opts.quality, 95) - 1)
-    for step in range(5):
-        _check_cancel(cancel_event)
-        if lo > hi:
-            break
-        mid = (lo + hi) // 2
-        _report(25.0 + step * 10.0, f"Optimizing quality ({mid})...")
-        cand_path = workspace.new_output_path(f"opt_q{mid}", ext=fmt)
+    def _try_encode(
+        run_opts: ConvertOptions,
+        tag: str,
+        w: int,
+        h: int,
+        q: int,
+        scale: float,
+        effort: int,
+        lossless: bool,
+    ) -> int:
+        cand_path = workspace.new_output_path(tag, ext=fmt)
         try:
             enc = _run_single_pass(
-                source, opts, cand_path, base_w, base_h,
-                mid, 6, False, workspace,
+                source, run_opts, cand_path, w, h,
+                q, effort, lossless, workspace,
                 cancel_event=cancel_event,
             )
         except ConversionCancelled:
             _safe_remove(cand_path)
-            _safe_remove(best_under_path)
-            _safe_remove(smallest_path)
+            _cleanup_temps()
             raise
-        sz = _record_attempt(cand_path, mid, 1.0, enc)
+        return _record_attempt(cand_path, q, scale, enc)
+
+    def _finish_best(note: Optional[str], status_msg: str) -> ConvertResult:
+        assert best_under_path is not None and best_under_meta is not None
+        if smallest_path and smallest_path != best_under_path:
+            _safe_remove(smallest_path)
+        if note:
+            warnings.append(note)
+        _report(100.0, status_msg)
+        return _build_result(
+            source, best_under_path, best_under_meta[0], best_under_meta[1], best_under_meta[2], warnings, output_format=fmt
+        )
+
+    # Fast Pass 1: keep effort <= 5 so parallel WebP encoding stays fast
+    pass1_effort = min(max(opts.effort, 4), 5)
+    _report(15.0, f"Optimizing for {tlabel} (pass 1)...")
+    first_sz = _try_encode(opts, "opt", base_w, base_h, opts.quality, 1.0, pass1_effort, opts.lossless)
+    if first_sz <= target_bytes and best_under_path:
+        return _finish_best(None, f"Fits {tlabel} limit")
+
+    if opts.lossless and fmt == "webp":
+        warnings.append("Switched from lossless to lossy compression to meet the target file size.")
+
+    # Stage 1: Full-resolution quality binary search (floor 35 to avoid mushy 1080p)
+    lo, hi = 35, max(35, min(opts.quality, 95) - 1)
+    for step in range(4):
+        _check_cancel(cancel_event)
+        if lo > hi:
+            break
+        mid = (lo + hi) // 2
+        _report(28.0 + step * 9.0, f"Optimizing for {tlabel} (q={mid})...")
+        sz = _try_encode(opts, f"opt_q{mid}", base_w, base_h, mid, 1.0, 6, False)
         if sz <= target_bytes:
             lo = mid + 1
         else:
             hi = mid - 1
 
     if best_under_path and best_under_meta:
-        if smallest_path and smallest_path != best_under_path:
-            _safe_remove(smallest_path)
-        _report(100.0, f"Target size achieved (q={best_under_meta[0]})")
-        return _build_result(
-            source, best_under_path, best_under_meta[0], best_under_meta[1], best_under_meta[2], warnings, output_format=fmt
-        )
+        return _finish_best(None, f"Fits {tlabel} limit (q={best_under_meta[0]})")
 
-    # Progressive downscaling if still over target
+    # Stage 2: Progressive downscale + quality tuning
+    last_scale = 1.0
+    last_dims = (base_w, base_h)
     if opts.auto_downscale:
-        scale_factors = [0.8, 0.65, 0.5, 0.35]
+        scale_factors = [0.85, 0.70, 0.55, 0.42, 0.30]
+        seen_dims: set[tuple[int, int]] = {(base_w, base_h)}
         for s_idx, scale in enumerate(scale_factors):
-            sw = _clamp_dim(round(base_w * scale))
-            sh = _clamp_dim(round(base_h * scale))
-            lo, hi = 10, min(opts.quality, 80)
-            scale_hit = False
-            for step in range(3):
-                _check_cancel(cancel_event)
-                if lo > hi:
-                    break
-                mid = (lo + hi) // 2
-                pct = 75.0 + (s_idx * 5.0) + step
-                _report(min(97.0, pct), f"Downscaling to {int(scale * 100)}% (q={mid})...")
-                cand_path = workspace.new_output_path(f"opt_s{int(scale*100)}_q{mid}", ext=fmt)
-                try:
-                    enc = _run_single_pass(
-                        source, opts, cand_path, sw, sh,
-                        mid, 6, False, workspace,
-                        cancel_event=cancel_event,
-                    )
-                except ConversionCancelled:
-                    _safe_remove(cand_path)
-                    _safe_remove(best_under_path)
-                    _safe_remove(smallest_path)
-                    raise
-                sz = _record_attempt(cand_path, mid, scale, enc)
-                if sz <= target_bytes:
-                    scale_hit = True
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            if scale_hit and best_under_path and best_under_meta:
-                if smallest_path and smallest_path != best_under_path:
-                    _safe_remove(smallest_path)
-                warnings.append(
-                    f"Auto-downscaled to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit target."
+            _check_cancel(cancel_event)
+            sw = _clamp_dim(round(base_w * scale / 2) * 2)
+            sh = _clamp_dim(round(base_h * scale / 2) * 2)
+            if (sw, sh) in seen_dims:
+                continue
+            seen_dims.add((sw, sh))
+            last_scale = scale
+            last_dims = (sw, sh)
+            pct = 64.0 + s_idx * 5.0
+            _report(min(92.0, pct), f"Optimizing for {tlabel} ({int(scale * 100)}%, q=65)...")
+            sz = _try_encode(opts, f"opt_s{int(scale*100)}_q65", sw, sh, 65, scale, 6, False)
+            if sz <= target_bytes:
+                if opts.quality >= 75:
+                    _report(min(94.0, pct + 2.0), f"Refining quality for {tlabel} ({int(scale * 100)}%, q=78)...")
+                    _try_encode(opts, f"opt_s{int(scale*100)}_q78", sw, sh, 78, scale, 6, False)
+                return _finish_best(
+                    f"Auto-optimized to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit {tlabel}.",
+                    f"Fits {tlabel} limit ({int(scale * 100)}% scale)",
                 )
-                _report(100.0, f"Target hit at {int(scale * 100)}% scale")
-                return _build_result(
-                    source, best_under_path, best_under_meta[0], best_under_meta[1], best_under_meta[2], warnings, output_format=fmt
+
+            _report(min(93.0, pct + 2.0), f"Optimizing for {tlabel} ({int(scale * 100)}%, q=42)...")
+            sz = _try_encode(opts, f"opt_s{int(scale*100)}_q42", sw, sh, 42, scale, 6, False)
+            if sz <= target_bytes and best_under_path and best_under_meta:
+                return _finish_best(
+                    f"Auto-optimized to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit {tlabel}.",
+                    f"Fits {tlabel} limit ({int(scale * 100)}% scale)",
                 )
+
+        # Stage 3: Animated FPS step-down fallback for long / high-FPS clips
+        if source.is_animated and source.kind != "sequence":
+            cur_fps = float(opts.fps or source.fps or 24.0)
+            for cand_fps in (15.0, 10.0):
+                if cand_fps >= cur_fps - 0.5:
+                    continue
+                fps_opts = replace(opts, fps=cand_fps)
+                for f_scale in (0.55, 0.42):
+                    _check_cancel(cancel_event)
+                    sw = _clamp_dim(round(base_w * f_scale / 2) * 2)
+                    sh = _clamp_dim(round(base_h * f_scale / 2) * 2)
+                    for fq in (52, 38):
+                        _report(94.0, f"Optimizing for {tlabel} ({int(cand_fps)} fps, {int(f_scale * 100)}%)...")
+                        sz = _try_encode(fps_opts, f"opt_f{int(cand_fps)}_s{int(f_scale*100)}_q{fq}", sw, sh, fq, f_scale, 6, False)
+                        if sz <= target_bytes and best_under_path and best_under_meta:
+                            return _finish_best(
+                                f"Auto-optimized to {sw}×{sh}, {int(cand_fps)} fps, and quality {best_under_meta[0]} to fit {tlabel}.",
+                                f"Fits {tlabel} limit ({int(cand_fps)} fps)",
+                            )
+
+    # Stage 4: Ultra-low quality fallback
+    fb_w, fb_h = last_dims if opts.auto_downscale else (base_w, base_h)
+    fb_scale = last_scale if opts.auto_downscale else 1.0
+    for low_q in (24, 12):
+        _check_cancel(cancel_event)
+        _report(96.0, f"Finalizing for {tlabel} (q={low_q})...")
+        sz = _try_encode(opts, f"opt_low_q{low_q}", fb_w, fb_h, low_q, fb_scale, 6, False)
+        if sz <= target_bytes and best_under_path and best_under_meta:
+            return _finish_best(
+                f"Auto-optimized to {fb_w}×{fb_h} and quality {best_under_meta[0]} to fit {tlabel}.",
+                f"Fits {tlabel} limit",
+            )
 
     assert smallest_path is not None
     warnings.append(
-        f"Could not reach {opts.target_kb} KB; saved smallest result ({smallest_size / 1024:.0f} KB). "
-        "Try trimming the clip, lowering FPS, or enabling auto-downscale."
+        f"Could not reach {tlabel} limit; saved smallest output ({round(smallest_size / 1024)} KB)."
     )
     _report(100.0, "Saved smallest possible result")
     return _build_result(

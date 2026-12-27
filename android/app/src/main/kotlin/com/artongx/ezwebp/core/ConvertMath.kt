@@ -16,6 +16,25 @@ enum class EffortLevel(val label: String, val qualityBias: Int) {
     MAX("Max", 2),
 }
 
+enum class DiscordTier(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val limitLabel: String,
+    val targetKb: Int?,
+    val description: String,
+) {
+    NONE("none", "No limit", "Off", "Off", null, "Don't cap output file size by default"),
+    FREE("free", "Non-Nitro", "Free", "20 MB", 19_456, "Auto-optimizes to fit Discord's 20 MB free upload limit"),
+    NITRO_BASIC("nitro_basic", "Nitro Basic", "Basic", "50 MB", 48_640, "Auto-optimizes to fit Nitro Basic's 50 MB upload limit"),
+    NITRO("nitro", "Full Nitro", "Nitro", "1 GB", 972_800, "Up to 1 GB uploads — keeps full quality unless huge");
+
+    companion object {
+        fun fromKey(key: String?): DiscordTier =
+            entries.firstOrNull { it.key == key?.lowercase()?.trim() } ?: NONE
+    }
+}
+
 enum class OptimizePreset(
     val label: String,
     val quality: Int,
@@ -74,10 +93,23 @@ data class ConvertOptions(
     val loopCount: Int = 0, // 0 = infinite
     val reverse: Boolean = false,
     val boomerang: Boolean = false,
+    val discordTier: DiscordTier = DiscordTier.NONE,
     val targetSizeKb: Int? = null,
+    val targetLabel: String = "",
     val crop: CropRect? = null,
     val gifColors: Int = 128,
-)
+) {
+    val effectiveTargetKb: Int?
+        get() = if (targetSizeKb != null) targetSizeKb.takeIf { it > 0 } else discordTier.targetKb
+
+    val effectiveTargetLabel: String
+        get() = when {
+            targetLabel.isNotBlank() -> targetLabel
+            targetSizeKb != null -> if (targetSizeKb > 0) ConvertMath.formatFileSize(targetSizeKb.toLong() * 1024L) else ""
+            discordTier != DiscordTier.NONE -> "${discordTier.limitLabel} (${discordTier.label})"
+            else -> ""
+        }
+}
 
 data class ConvertProgress(
     val stage: String,

@@ -26,7 +26,7 @@ from app import __version__
 from app.clipboard import copy_file_to_clipboard
 from app.converter import ConversionCancelled, ConvertOptions, ConvertResult, convert_to_webp
 from app.downloader import download_from_url
-from app.library import LibraryManager
+from app.library import EMOTES_FOLDER, LibraryManager
 from app.media_info import (
     IMAGE_EXTENSIONS,
     MediaInfo,
@@ -95,6 +95,10 @@ class AppState:
         self.output: Optional[ConvertResult] = None
         self.output_version: int = 0
         self.editing_library_item: Optional[dict] = None
+        self.emote_source: Optional[MediaInfo] = None
+        self.emote_source_version: int = 0
+        self.emote_output: Optional[ConvertResult] = None
+        self.emote_output_version: int = 0
         self.jobs: dict[str, dict] = {}
         self._job_cancel_events: dict[str, threading.Event] = {}
         self.thumb_cache: dict[tuple[str, int], bytes] = {}
@@ -451,6 +455,21 @@ class AppState:
         shutil.copy2(src_path, dest_path)
         return dest_path
 
+    def save_source_to(self, dest_path: str) -> str:
+        """Copy the original loaded source file (e.g. MP4, GIF, PNG) without converting."""
+        with self.lock:
+            if not self.source or self.source.kind == "sequence" or not os.path.isfile(self.source.path):
+                raise ValueError("No single original source file is loaded.")
+            src_path = self.source.path
+            ext = Path(src_path).suffix.lower()
+        if ext and not dest_path.lower().endswith(ext):
+            dest_path = dest_path + ext
+        parent = Path(dest_path).parent
+        if parent and str(parent) not in ("", "."):
+            os.makedirs(parent, exist_ok=True)
+        shutil.copy2(src_path, dest_path)
+        return dest_path
+
     def clear(self) -> None:
         with self.lock:
             self.clips = []
@@ -462,6 +481,102 @@ class AppState:
             self.output_version += 1
             self.editing_library_item = None
             self.thumb_cache.clear()
+
+    def load_emote_path(self, path: str) -> MediaInfo:
+        if not path or not os.path.isfile(path):
+            raise ValueError("Selected file was not found.")
+        info = probe_media(path)
+        with self.lock:
+            self.emote_source = info
+            self.emote_source_version += 1
+            self.emote_output = None
+            self.emote_output_version += 1
+        return info
+
+    def load_emote_from_library(self, rel_path: str) -> MediaInfo:
+        fp = self.library.resolve_item_path(rel_path)
+        dest_dir = self.workspace.new_download_subdir()
+        copy_path = os.path.join(dest_dir, fp.name)
+        shutil.copy2(str(fp), copy_path)
+        return self.load_emote_path(copy_path)
+
+    def load_emote_from_converter(self, use_output: bool = False) -> MediaInfo:
+        with self.lock:
+            if use_output and self.output and os.path.isfile(self.output.output_path):
+                src_path = self.output.output_path
+                ext = Path(src_path).suffix.lower() or ".webp"
+                base_stem = self._suggest_output_stem() if not self.source else (Path(self.source.filename).stem or "clip")
+                dest_name = f"{base_stem}{ext}"
+            elif self.source and self.source.kind != "sequence" and os.path.isfile(self.source.path):
+                src_path = self.source.path
+                dest_name = Path(self.source.filename or src_path).name
+            else:
+                raise ValueError("No single clip or output is loaded in Converter.")
+        dest_dir = self.workspace.new_download_subdir()
+        copy_path = os.path.join(dest_dir, dest_name)
+        shutil.copy2(src_path, copy_path)
+        return self.load_emote_path(copy_path)
+
+    def clear_emote(self) -> None:
+        with self.lock:
+            self.emote_source = None
+            self.emote_source_version += 1
+            self.emote_output = None
+            self.emote_output_version += 1
+
+    def copy_emote_output_to(self, dest_path: str) -> str:
+        with self.lock:
+            if not self.emote_output or not os.path.isfile(self.emote_output.output_path):
+                raise ValueError("No emote generated yet.")
+            src_path = self.emote_output.output_path
+            ext = ".gif" if (getattr(self.emote_output, "output_format", "webp") == "gif" or src_path.lower().endswith(".gif")) else ".webp"
+        if not dest_path.lower().endswith(ext):
+            if dest_path.lower().endswith((".webp", ".gif")):
+                dest_path = str(Path(dest_path).with_suffix(ext))
+            else:
+                dest_path = dest_path + ext
+        os.makedirs(Path(dest_path).parent, exist_ok=True)
+        shutil.copy2(src_path, dest_path)
+        return dest_path
+
+    def save_emote_to_library(self, custom_name: Optional[str] = None, folder: str = "") -> dict:
+        with self.lock:
+            if not self.emote_output or not os.path.isfile(self.emote_output.output_path):
+                raise ValueError("No emote generated yet.")
+            src_path = self.emote_output.output_path
+            default_stem = Path(self.emote_source.filename).stem if self.emote_source else "emote"
+        stem = (custom_name or "").strip()
+        if stem.lower().endswith(".webp"):
+            stem = stem[:-5].strip()
+        elif stem.lower().endswith(".gif"):
+            stem = stem[:-4].strip()
+        if not stem:
+            stem = f"{default_stem}_emote"
+        saved = self.library.save_webp(src_path, stem, folder=folder)
+        return {
+            "saved_path": saved["saved_path"],
+            "destination": "library",
+            "folder": saved["item"]["folder"],
+            "item": saved["item"],
+        }
+
+    def emote_to_dict(self) -> dict:
+        with self.lock:
+            src = self.emote_source
+            out = self.emote_output
+            src_ver = self.emote_source_version
+            out_ver = self.emote_output_version
+            suggested = (Path(src.filename).stem if src else "emote") or "emote"
+            out_ext = ".gif" if (out and getattr(out, "output_format", "webp") == "gif") else ".webp"
+            return {
+                "source": src.to_dict() if src else None,
+                "source_url": f"/media/emote/source?v={src_ver}" if src else None,
+                "source_version": src_ver,
+                "output": out.to_dict() if out else None,
+                "output_url": f"/media/emote/output?v={out_ver}" if out else None,
+                "output_version": out_ver,
+                "suggested_name": f"{suggested}_emote{out_ext}",
+            }
 
     def to_dict(self) -> dict:
         with self.lock:
@@ -645,6 +760,46 @@ def _make_handler(state: AppState):
                 self._send_json(state.to_dict())
                 return
 
+            if path == "/api/emote/state":
+                self._send_json(state.emote_to_dict())
+                return
+
+            if path == "/media/emote/source":
+                with state.lock:
+                    src = state.emote_source
+                if not src or not os.path.isfile(src.path):
+                    self._send_error_json("No emote source loaded.", 404)
+                    return
+                ext = Path(src.path).suffix.lower()
+                ctype = _MEDIA_MIME.get(ext) or mimetypes.guess_type(src.path)[0] or "application/octet-stream"
+                self._serve_file_with_range(src.path, ctype)
+                return
+
+            if path == "/media/emote/output":
+                with state.lock:
+                    out = state.emote_output
+                    src = state.emote_source
+                    ext = ".gif" if (out and getattr(out, "output_format", "webp") == "gif") else ".webp"
+                    base_stem = (Path(src.filename).stem if src else "emote") or "emote"
+                    suggested = f"{base_stem}_emote{ext}"
+                if not out or not os.path.isfile(out.output_path):
+                    self._send_error_json("No generated emote yet.", 404)
+                    return
+                dl = qs.get("download", ["0"])[0] == "1"
+                custom_name = (qs.get("name", [""])[0] or "").strip()
+                if dl and custom_name:
+                    safe_stem = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in custom_name).strip(" .")
+                    if safe_stem.lower().endswith((".webp", ".gif")):
+                        safe_stem = safe_stem.rsplit(".", 1)[0].strip(" .")
+                    if safe_stem:
+                        suggested = f"{safe_stem[:80]}{ext}"
+                self._serve_file_with_range(
+                    out.output_path,
+                    "image/gif" if ext == ".gif" else "image/webp",
+                    download_name=suggested if dl else None,
+                )
+                return
+
             if path == "/api/update/check":
                 self._send_json(check_for_updates())
                 return
@@ -653,9 +808,15 @@ def _make_handler(state: AppState):
                 folder = qs.get("folder", ["__all__"])[0]
                 query = qs.get("q", [""])[0]
                 sort = qs.get("sort", ["newest"])[0]
+                include_emotes = qs.get("include_emotes", ["0"])[0] == "1"
                 try:
                     meta = state.library.list_folders()
-                    items = state.library.list_items(folder=folder, query=query, sort=sort)
+                    items = state.library.list_items(
+                        folder=folder,
+                        query=query,
+                        sort=sort,
+                        include_emotes=include_emotes,
+                    )
                     self._send_json({**meta, "folder": folder, "items": items})
                 except Exception as exc:
                     self._send_error_json(str(exc), 400)
@@ -749,7 +910,16 @@ def _make_handler(state: AppState):
                     return
                 ext = Path(src.path).suffix.lower()
                 ctype = _MEDIA_MIME.get(ext) or mimetypes.guess_type(src.path)[0] or "application/octet-stream"
-                self._serve_file_with_range(src.path, ctype)
+                dl = qs.get("download", ["0"])[0] == "1"
+                dl_name: Optional[str] = None
+                if dl:
+                    raw_name = (qs.get("name", [""])[0] or src.filename or Path(src.path).name).strip()
+                    safe_name = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in raw_name).strip(" .")
+                    if ext and not safe_name.lower().endswith(ext):
+                        safe_stem = Path(safe_name).stem.strip(" .") if safe_name else Path(src.path).stem
+                        safe_name = f"{(safe_stem or 'original')[:80]}{ext}"
+                    dl_name = safe_name[:96] if safe_name else Path(src.path).name
+                self._serve_file_with_range(src.path, ctype, download_name=dl_name)
                 return
 
             if path == "/media/output":
@@ -1207,6 +1377,136 @@ def _make_handler(state: AppState):
                 if path == "/api/clear":
                     state.clear()
                     self._send_json(state.to_dict())
+                    return
+
+                if path == "/api/emote/upload":
+                    ctype = self.headers.get("Content-Type") or ""
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if "multipart/form-data" not in ctype.lower() or length <= 0:
+                        self._send_error_json("Expected multipart/form-data upload.", 400)
+                        return
+                    raw_body = self.rfile.read(length)
+                    files = _parse_multipart(ctype, raw_body)
+                    if not files:
+                        self._send_error_json("No file received.", 400)
+                        return
+                    orig_name, content = files[0]
+                    dest = state.workspace.safe_upload_path(orig_name)
+                    with open(dest, "wb") as fh:
+                        fh.write(content)
+                    state.load_emote_path(dest)
+                    self._send_json(state.emote_to_dict())
+                    return
+
+                if path == "/api/emote/load-local":
+                    body = self._read_json_body()
+                    raw_path = body.get("path")
+                    if not raw_path and isinstance(body.get("paths"), list) and body["paths"]:
+                        raw_path = body["paths"][0]
+                    state.load_emote_path(str(raw_path or ""))
+                    self._send_json(state.emote_to_dict())
+                    return
+
+                if path == "/api/emote/from-library":
+                    body = self._read_json_body()
+                    state.load_emote_from_library(str(body.get("rel_path") or ""))
+                    self._send_json(state.emote_to_dict())
+                    return
+
+                if path == "/api/emote/from-converter":
+                    body = self._read_json_body()
+                    state.load_emote_from_converter(use_output=bool(body.get("use_output", False)))
+                    self._send_json(state.emote_to_dict())
+                    return
+
+                if path == "/api/emote/clear":
+                    state.clear_emote()
+                    self._send_json(state.emote_to_dict())
+                    return
+
+                if path == "/api/emote/generate":
+                    body = self._read_json_body()
+                    with state.lock:
+                        source = state.emote_source
+                    if source is None:
+                        self._send_error_json("Load an image, GIF, WebP, or video first.", 400)
+                        return
+                    gen_payload = dict(body)
+                    save_name = str(gen_payload.pop("save_name", "") or "").strip() or None
+                    # Force exact emote dimensions — never shrink dimensions to hit file size
+                    gen_payload["keep_aspect"] = False
+                    gen_payload["auto_downscale"] = False
+                    opts = ConvertOptions.from_dict(gen_payload)
+                    job_id = state.create_job("emote")
+                    cancel_event = state.get_cancel_event(job_id)
+
+                    def _run_emote() -> None:
+                        try:
+                            result = convert_to_webp(
+                                source,
+                                opts,
+                                state.workspace,
+                                progress_cb=lambda pct, msg: state.update_job(
+                                    job_id, progress=round(pct, 1), message=msg
+                                ),
+                                cancel_event=cancel_event,
+                            )
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise ConversionCancelled("Cancelled.")
+                            with state.lock:
+                                state.emote_output = result
+                                state.emote_output_version += 1
+                            auto_saved = None
+                            try:
+                                auto_saved = state.save_emote_to_library(
+                                    custom_name=save_name,
+                                    folder=EMOTES_FOLDER,
+                                )
+                            except Exception:
+                                auto_saved = None
+                            payload = state.emote_to_dict()
+                            if auto_saved:
+                                payload["auto_saved"] = auto_saved
+                            payload["app_state"] = state.to_dict()
+                            state.update_job(
+                                job_id,
+                                status="done",
+                                progress=100.0,
+                                message="Emote ready & saved to Emotes" if auto_saved else "Emote ready",
+                                result=payload,
+                            )
+                        except ConversionCancelled:
+                            state.update_job(job_id, status="cancelled", progress=0.0, message="Cancelled")
+                        except Exception as exc:
+                            state.update_job(
+                                job_id,
+                                status="error",
+                                progress=0.0,
+                                message="Emote generation failed",
+                                error=str(exc),
+                            )
+
+                    threading.Thread(target=_run_emote, daemon=True).start()
+                    self._send_json({"job_id": job_id}, 202)
+                    return
+
+                if path == "/api/emote/save-library":
+                    body = self._read_json_body()
+                    saved = state.save_emote_to_library(
+                        custom_name=str(body.get("filename") or "") or None,
+                        folder=str(body.get("folder") or EMOTES_FOLDER),
+                    )
+                    self._send_json({**saved, "state": state.to_dict(), "emote": state.emote_to_dict()})
+                    return
+
+                if path == "/api/emote/copy":
+                    with state.lock:
+                        out = state.emote_output
+                    if not out or not os.path.isfile(out.output_path):
+                        self._send_error_json("No emote generated yet.", 400)
+                        return
+                    copy_file_to_clipboard(out.output_path)
+                    self._send_json({"copied": True})
                     return
 
                 if path == "/api/update/apply":

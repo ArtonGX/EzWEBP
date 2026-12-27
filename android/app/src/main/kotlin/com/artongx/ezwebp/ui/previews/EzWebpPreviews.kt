@@ -27,6 +27,7 @@ fun EditorLandingDarkPreview() {
                 onUrlChange = {},
                 onFetch = {},
                 onCancelFetch = {},
+                onSignInXFromError = {},
                 onOpenDevicePicker = {},
                 onResetEditor = {},
                 onSetPreviewPane = {},
@@ -36,6 +37,8 @@ fun EditorLandingDarkPreview() {
                 onResetCrop = {},
                 onToggleCheckerboard = {},
                 onUpdateOptions = {},
+                onSelectClipDiscordTier = {},
+                onToggleClipLimitBypass = {},
                 onApplyPreset = {},
                 onSetScalePercent = {},
                 onSetWidthPreset = {},
@@ -51,6 +54,7 @@ fun EditorLandingDarkPreview() {
                 onCopyResult = {},
                 onSaveToLibrary = {},
                 onSaveToGallery = {},
+                onSaveOriginal = {},
                 onViewInLibrary = {},
             )
         }
@@ -68,6 +72,7 @@ fun EditorLandingOledNarrowPreview() {
                 onUrlChange = {},
                 onFetch = {},
                 onCancelFetch = {},
+                onSignInXFromError = {},
                 onOpenDevicePicker = {},
                 onResetEditor = {},
                 onSetPreviewPane = {},
@@ -77,6 +82,8 @@ fun EditorLandingOledNarrowPreview() {
                 onResetCrop = {},
                 onToggleCheckerboard = {},
                 onUpdateOptions = {},
+                onSelectClipDiscordTier = {},
+                onToggleClipLimitBypass = {},
                 onApplyPreset = {},
                 onSetScalePercent = {},
                 onSetWidthPreset = {},
@@ -92,6 +99,7 @@ fun EditorLandingOledNarrowPreview() {
                 onCopyResult = {},
                 onSaveToLibrary = {},
                 onSaveToGallery = {},
+                onSaveOriginal = {},
                 onViewInLibrary = {},
             )
         }

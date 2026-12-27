@@ -853,3 +853,348 @@ def test_compute_drag_restore_rect():
     assert r2[2] - r2[0] == 1440
     assert r2[3] - r2[1] == 750
     assert r2[1] == 18
+
+
+def test_discord_tier_settings_persistence_and_validation(server: LocalMediaServer):
+    base = server.url.rstrip("/")
+
+    initial = requests.get(f"{base}/api/state", timeout=5).json()["settings"]
+    assert initial["discord_tier"] == "none"
+    assert initial["has_chosen_discord_tier"] is False
+
+    for valid_tier in ("free", "nitro_basic", "nitro", "none"):
+        resp = requests.post(
+            f"{base}/api/settings",
+            json={"discord_tier": valid_tier, "has_chosen_discord_tier": True},
+            timeout=5,
+        )
+        assert resp.status_code == 200
+        s = resp.json()["settings"]
+        assert s["discord_tier"] == valid_tier
+        assert s["has_chosen_discord_tier"] is True
+
+    # Invalid tier is ignored safely without corrupting the saved tier
+    requests.post(f"{base}/api/settings", json={"discord_tier": "free"}, timeout=5)
+    bad = requests.post(f"{base}/api/settings", json={"discord_tier": "super_duper_ultra"}, timeout=5)
+    assert bad.status_code == 200
+    assert bad.json()["settings"]["discord_tier"] == "free"
+
+
+def test_download_original_source_and_save_source_to(server: LocalMediaServer, tmp_path: Path):
+    base = server.url.rstrip("/")
+    raw_gif = _make_gif_bytes()
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("orig_clip.gif", raw_gif, "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+
+    # Download original via /media/source?download=1
+    dl = requests.get(f"{base}/media/source?download=1&name=my_orig.gif", timeout=5)
+    assert dl.status_code == 200
+    assert dl.content == raw_gif
+    assert 'filename="my_orig.gif"' in dl.headers.get("Content-Disposition", "")
+
+    # Desktop save_source_to preserves exact original bytes & extension
+    dest = tmp_path / "saved_orig"
+    saved_path = server.state.save_source_to(str(dest))
+    assert saved_path.endswith(".gif")
+    assert Path(saved_path).read_bytes() == raw_gif
+
+    # Image sequence has no single original file
+    img1 = tmp_path / "f1.png"
+    img2 = tmp_path / "f2.png"
+    Image.new("RGB", (24, 24), (255, 0, 0)).save(img1)
+    Image.new("RGB", (24, 24), (0, 255, 0)).save(img2)
+    server.state.load_paths([str(img1), str(img2)])
+    with pytest.raises(ValueError):
+        server.state.save_source_to(str(tmp_path / "seq_out.png"))
+
+
+def test_emote_maker_endpoints_upload_library_generate_and_save(server: LocalMediaServer, monkeypatch):
+    import io
+    import app.server as server_mod
+
+    copied: list[str] = []
+    monkeypatch.setattr(server_mod, "copy_file_to_clipboard", lambda p: copied.append(p))
+
+    base = server.url.rstrip("/")
+    buf = io.BytesIO()
+    Image.new("RGBA", (200, 200), (45, 212, 191, 255)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    # Upload PNG to Emote Maker
+    up = requests.post(
+        f"{base}/api/emote/upload",
+        files={"files": ("cat.png", png_bytes, "image/png")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+    assert up.json()["source"]["width"] == 200
+
+    # Generate 312x128 stretched WebP emote
+    gen = requests.post(
+        f"{base}/api/emote/generate",
+        json={
+            "width": 312,
+            "height": 128,
+            "fit_mode": "stretch",
+            "output_format": "webp",
+            "quality": 85,
+            "target_kb": 6900,
+            "max_frames": 1000,
+        },
+        timeout=5,
+    )
+    assert gen.status_code == 202
+    job_id = gen.json()["job_id"]
+    deadline = time.time() + 20
+    final = None
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            final = j
+            break
+        time.sleep(0.1)
+    assert final and final["status"] == "done"
+    out = final["result"]["output"]
+    assert (out["width"], out["height"]) == (312, 128)
+    assert final["result"]["auto_saved"]["folder"] == "Emotes"
+
+    # Dedicated Emotes section lists auto-saved emote and keeps All Items separate
+    em_lib = requests.get(f"{base}/api/library?folder=Emotes", timeout=5).json()
+    assert em_lib["emotes_count"] >= 1
+    assert any(it["folder"] == "Emotes" for it in em_lib["items"])
+
+    all_lib = requests.get(f"{base}/api/library?folder=__all__", timeout=5).json()
+    assert not any(it["folder"] == "Emotes" for it in all_lib["items"])
+
+    all_with_emotes = requests.get(f"{base}/api/library?folder=__all__&include_emotes=1", timeout=5).json()
+    assert any(it["folder"] == "Emotes" for it in all_with_emotes["items"])
+
+    # Download endpoint returns exact attachment
+    dl = requests.get(f"{base}/media/emote/output?download=1&name=wide_cat.webp", timeout=5)
+    assert dl.status_code == 200
+    assert 'filename="wide_cat.webp"' in dl.headers.get("Content-Disposition", "")
+
+    # Copy endpoint invokes clipboard helper
+    cp = requests.post(f"{base}/api/emote/copy", timeout=5)
+    assert cp.status_code == 200
+    assert len(copied) == 1
+
+    # Save to Library, then load back via /api/emote/from-library and make 128x128 GIF
+    sv = requests.post(f"{base}/api/emote/save-library", json={"filename": "wide_cat"}, timeout=5)
+    assert sv.status_code == 200
+    rel = sv.json()["item"]["rel_path"]
+
+    fr = requests.post(f"{base}/api/emote/from-library", json={"rel_path": rel}, timeout=5)
+    assert fr.status_code == 200
+    assert fr.json()["source"]["width"] == 312
+
+    gen2 = requests.post(
+        f"{base}/api/emote/generate",
+        json={"width": 128, "height": 128, "fit_mode": "stretch", "output_format": "gif", "quality": 80},
+        timeout=5,
+    )
+    assert gen2.status_code == 202
+    job_id2 = gen2.json()["job_id"]
+    deadline = time.time() + 20
+    final2 = None
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id2}", timeout=5).json()
+        if j["status"] != "running":
+            final2 = j
+            break
+        time.sleep(0.1)
+    assert final2 and final2["status"] == "done"
+    assert (final2["result"]["output"]["width"], final2["result"]["output"]["height"]) == (128, 128)
+    assert final2["result"]["output"]["output_format"] == "gif"
+
+
+def test_emote_maker_crop_and_stretch(server: LocalMediaServer):
+    import io
+
+    base = server.url.rstrip("/")
+    img = Image.new("RGB", (200, 200), (220, 20, 20))  # left half red
+    right = Image.new("RGB", (100, 200), (20, 40, 230))  # right half blue
+    img.paste(right, (100, 0))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    img.close()
+    right.close()
+
+    up = requests.post(
+        f"{base}/api/emote/upload",
+        files={"files": ("split.png", buf.getvalue(), "image/png")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+
+    gen = requests.post(
+        f"{base}/api/emote/generate",
+        json={
+            "crop_x": 100,
+            "crop_y": 0,
+            "crop_w": 100,
+            "crop_h": 200,
+            "width": 312,
+            "height": 128,
+            "fit_mode": "stretch",
+            "output_format": "webp",
+            "quality": 90,
+        },
+        timeout=5,
+    )
+    assert gen.status_code == 202
+    job_id = gen.json()["job_id"]
+    deadline = time.time() + 20
+    final = None
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            final = j
+            break
+        time.sleep(0.1)
+    assert final and final["status"] == "done"
+    out = final["result"]["output"]
+    assert (out["width"], out["height"]) == (312, 128)
+    assert final["result"]["auto_saved"]["folder"] == "Emotes"
+
+    # Dedicated Emotes section lists auto-saved emote and keeps All Items separate
+    em_lib = requests.get(f"{base}/api/library?folder=Emotes", timeout=5).json()
+    assert em_lib["emotes_count"] >= 1
+    assert any(it["folder"] == "Emotes" for it in em_lib["items"])
+
+    all_lib = requests.get(f"{base}/api/library?folder=__all__", timeout=5).json()
+    assert not any(it["folder"] == "Emotes" for it in all_lib["items"])
+
+    all_with_emotes = requests.get(f"{base}/api/library?folder=__all__&include_emotes=1", timeout=5).json()
+    assert any(it["folder"] == "Emotes" for it in all_with_emotes["items"])
+    with Image.open(out["output_path"]) as res_im:
+        r, g, b = res_im.convert("RGB").getpixel((156, 64))
+        assert b > 180 and r < 80
+
+
+def test_emote_maker_settings_persistence_and_from_converter(server: LocalMediaServer):
+    import io
+
+    base = server.url.rstrip("/")
+
+    # Valid Emote Maker settings persist cleanly
+    s = requests.post(
+        f"{base}/api/settings",
+        json={
+            "emote_width": 312,
+            "emote_height": 128,
+            "emote_fit_mode": "cover",
+            "emote_format": "gif",
+            "emote_quality": 90,
+            "emote_enforce_7tv": False,
+        },
+        timeout=5,
+    )
+    assert s.status_code == 200
+    st = s.json()["settings"]
+    assert st["emote_width"] == 312
+    assert st["emote_height"] == 128
+    assert st["emote_fit_mode"] == "cover"
+    assert st["emote_format"] == "gif"
+    assert st["emote_quality"] == 90
+    assert st["emote_enforce_7tv"] is False
+
+    # Invalid values are ignored/clamped safely
+    bad = requests.post(
+        f"{base}/api/settings",
+        json={
+            "emote_width": 99999,
+            "emote_height": 2,
+            "emote_fit_mode": "invalid_mode",
+            "emote_format": "bmp",
+            "emote_quality": 500,
+        },
+        timeout=5,
+    )
+    assert bad.status_code == 200
+    st2 = bad.json()["settings"]
+    assert st2["emote_width"] == 4096
+    assert st2["emote_height"] == 16
+    assert st2["emote_fit_mode"] == "cover"
+    assert st2["emote_format"] == "gif"
+    assert st2["emote_quality"] == 100
+
+    # Upload to Converter, then hand off straight to Emote Maker without clearing Converter
+    buf = io.BytesIO()
+    Image.new("RGB", (240, 160), (90, 200, 120)).save(buf, format="PNG")
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("conv_clip.png", buf.getvalue(), "image/png")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+    handed = requests.post(f"{base}/api/emote/from-converter", json={"use_output": False}, timeout=5)
+    assert handed.status_code == 200
+    assert (handed.json()["source"]["width"], handed.json()["source"]["height"]) == (240, 160)
+    # Converter source remains intact
+    conv_state = requests.get(f"{base}/api/state", timeout=5).json()
+    assert conv_state["source"]["filename"].startswith("conv_clip")
+    assert conv_state["source"]["filename"].endswith(".png")
+
+
+def test_emote_maker_trim_and_stretch(server: LocalMediaServer):
+    import io
+
+    base = server.url.rstrip("/")
+    frames = [Image.new("RGB", (120, 120), (i * 25 % 255, 100, 180)) for i in range(10)]
+    buf = io.BytesIO()
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    for f in frames:
+        f.close()
+
+    up = requests.post(
+        f"{base}/api/emote/upload",
+        files={"files": ("long_anim.gif", buf.getvalue(), "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+    assert up.json()["source"]["frame_count"] == 10
+
+    gen = requests.post(
+        f"{base}/api/emote/generate",
+        json={
+            "start_time": 0.2,
+            "end_time": 0.6,
+            "width": 312,
+            "height": 128,
+            "fit_mode": "stretch",
+            "output_format": "webp",
+            "quality": 80,
+        },
+        timeout=5,
+    )
+    assert gen.status_code == 202
+    job_id = gen.json()["job_id"]
+    deadline = time.time() + 20
+    final = None
+    while time.time() < deadline:
+        j = requests.get(f"{base}/api/job/{job_id}", timeout=5).json()
+        if j["status"] != "running":
+            final = j
+            break
+        time.sleep(0.1)
+    assert final and final["status"] == "done"
+    out = final["result"]["output"]
+    assert (out["width"], out["height"]) == (312, 128)
+    assert final["result"]["auto_saved"]["folder"] == "Emotes"
+
+    # Dedicated Emotes section lists auto-saved emote and keeps All Items separate
+    em_lib = requests.get(f"{base}/api/library?folder=Emotes", timeout=5).json()
+    assert em_lib["emotes_count"] >= 1
+    assert any(it["folder"] == "Emotes" for it in em_lib["items"])
+
+    all_lib = requests.get(f"{base}/api/library?folder=__all__", timeout=5).json()
+    assert not any(it["folder"] == "Emotes" for it in all_lib["items"])
+
+    all_with_emotes = requests.get(f"{base}/api/library?folder=__all__&include_emotes=1", timeout=5).json()
+    assert any(it["folder"] == "Emotes" for it in all_with_emotes["items"])
+    assert 1 <= out["frame_count"] <= 5

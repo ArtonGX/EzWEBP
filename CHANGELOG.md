@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.0
+### What's New
+- **Discord Upload Limit Presets (Windows & Android)**: Choose your Discord plan at startup or in **Settings** (`Non-Nitro · 20 MB`, `Nitro Basic · 50 MB`, `Full Nitro · 1 GB`, or `No limit`) to automatically optimize quality, dimensions, and frame rate to stay under your limit. Shows the active limit above **Convert** with a 1-click **No limit** override for any clip.
+- **Save Original File (Windows & Android)**: Download or save the untouched source media (`.mp4`, `.gif`, `.png`, `.webp`, etc.) directly without converting it first.
+- **7TV Emote Maker & Emotes Library (Windows)**: New **Emote Maker** tab next to Library with 7TV presets (`128×128` Standard Box, `256×128` Wide, `312×128` Extra Wide, `384×128` Mega Wide) plus custom `W × H`, **Stretch to fit** / **Contain** / **Crop** modes (with interactive drag-to-reposition panning in Crop mode), visual **Crop** & inline **Trim**, 7TV limit checks & auto-fit (`7 MB`, `1000×1000`, `1000 frames`), live `1× / 2× / 4×` chat preview, Converter/Library handoffs, saved preferences, and automatic saving into a dedicated **Emotes** section in Library.
+- **Optional Sign in to X (Android)**: Optional local-only X sign-in in **Settings → X / Twitter account** (and directly from restricted link errors) to fetch age-restricted posts on mobile with your own account, plus one-tap **Sign out** and clearer error hints. Public posts still fetch anonymously without using your account.
+
 ## v1.4.3
 ### Fixes (Android)
 - **Built-In MP4 Demuxer for X / Twitter Clips**: Added a pure-Kotlin MP4 demuxer that bypasses Android's `MPEG4Extractor` when it rejects `Twitter-vork` / `iso5` MP4 containers (fixing `640×360 · 1.0s` blank previews and "Could not decode any frames" on X/Twitter GIF MP4s like `320×244`), plus `FileDescriptor` loading and raw `ByteBuffer` YUV fallback.

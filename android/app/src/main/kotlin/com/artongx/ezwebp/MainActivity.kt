@@ -67,6 +67,7 @@ import coil.decode.ImageDecoderDecoder
 import com.artongx.ezwebp.ui.AppTab
 import com.artongx.ezwebp.ui.EzUiState
 import com.artongx.ezwebp.ui.MainViewModel
+import com.artongx.ezwebp.ui.components.DiscordTierDialog
 import com.artongx.ezwebp.ui.components.EzWebpLogoMark
 import com.artongx.ezwebp.ui.components.HoldForOledThemeButton
 import com.artongx.ezwebp.ui.components.LibraryTrimSheet
@@ -74,6 +75,7 @@ import com.artongx.ezwebp.ui.components.OledEclipseOverlay
 import com.artongx.ezwebp.ui.components.SettingsSheet
 import com.artongx.ezwebp.ui.components.SpotlightTourOverlay
 import com.artongx.ezwebp.ui.components.WhatsNewDialog
+import com.artongx.ezwebp.ui.components.XLoginDialog
 import com.artongx.ezwebp.ui.screens.EditorScreen
 import com.artongx.ezwebp.ui.screens.LibraryScreen
 import com.artongx.ezwebp.ui.theme.EzTheme
@@ -298,6 +300,7 @@ fun EzWebpAppShell(
                         onUrlChange = vm::setUrlInput,
                         onFetch = { vm.fetchUrl() },
                         onCancelFetch = vm::cancelFetch,
+                        onSignInXFromError = { vm.openXLogin(retryCurrentUrl = true) },
                         onOpenDevicePicker = onOpenPicker,
                         onResetEditor = vm::resetEditor,
                         onSetPreviewPane = vm::setPreviewPane,
@@ -307,6 +310,8 @@ fun EzWebpAppShell(
                         onResetCrop = vm::resetCrop,
                         onToggleCheckerboard = vm::toggleCheckerboard,
                         onUpdateOptions = vm::updateOptions,
+                        onSelectClipDiscordTier = vm::setClipDiscordTier,
+                        onToggleClipLimitBypass = vm::toggleClipLimitBypass,
                         onApplyPreset = vm::applyPreset,
                         onSetScalePercent = vm::setScalePercent,
                         onSetWidthPreset = vm::setWidthPreset,
@@ -322,6 +327,7 @@ fun EzWebpAppShell(
                         onCopyResult = vm::copyResult,
                         onSaveToLibrary = vm::saveResultToLibrary,
                         onSaveToGallery = vm::saveResultToGallery,
+                        onSaveOriginal = vm::saveOriginalSource,
                         onViewInLibrary = { vm.setTab(AppTab.LIBRARY) },
                     )
                     AppTab.LIBRARY -> LibraryScreen(
@@ -450,6 +456,7 @@ fun EzWebpAppShell(
             SettingsSheet(
                 settings = state.settings,
                 folders = state.library.folders,
+                xSignedIn = state.xSignedIn,
                 updateChecking = state.updateChecking,
                 updateInfo = state.updateInfo,
                 updateError = state.updateError,
@@ -457,6 +464,9 @@ fun EzWebpAppShell(
                 updateDownloadProgress = state.updateDownloadProgress,
                 onDismiss = vm::closeSettings,
                 onSelectTheme = vm::setThemeMode,
+                onSelectDiscordTier = vm::setDefaultDiscordTier,
+                onSignInX = { vm.openXLogin(retryCurrentUrl = false) },
+                onSignOutX = vm::signOutX,
                 onUpdateSettings = vm::updateSettings,
                 onCheckUpdates = { vm.checkForUpdates(silentIfCurrent = false) },
                 onInstallUpdate = vm::downloadAndInstallUpdate,
@@ -472,6 +482,13 @@ fun EzWebpAppShell(
                 onRangeChange = vm::updateTrimSheetRange,
                 onSave = vm::applyTrimSheet,
                 onDismiss = vm::closeTrimSheet,
+            )
+        }
+
+        // Startup Discord Upload Limit picker (shown before tour / What's New)
+        if (state.showDiscordTierPrompt) {
+            DiscordTierDialog(
+                onConfirm = vm::selectStartupDiscordTier,
             )
         }
 
@@ -495,6 +512,14 @@ fun EzWebpAppShell(
             event = state.eclipseEvent,
             onFinished = vm::clearEclipseEvent,
         )
+
+        // Optional in-app X / Twitter sign-in dialog
+        if (state.showXLoginDialog) {
+            XLoginDialog(
+                onSignedIn = vm::onXSignedIn,
+                onDismiss = vm::closeXLogin,
+            )
+        }
     }
 }
 

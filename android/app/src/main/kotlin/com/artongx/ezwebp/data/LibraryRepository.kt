@@ -376,7 +376,66 @@ class LibraryRepository(val rootDir: File) {
         return candidate
     }
 
+    enum class MediaExportBucket { VIDEO, IMAGE, DOWNLOAD }
+
     companion object {
+        fun detectOriginalMimeAndBucket(extension: String): Pair<String, MediaExportBucket> =
+            when (extension.lowercase().trimStart('.')) {
+                "mp4", "m4v" -> "video/mp4" to MediaExportBucket.VIDEO
+                "webm" -> "video/webm" to MediaExportBucket.VIDEO
+                "mov" -> "video/quicktime" to MediaExportBucket.VIDEO
+                "mkv" -> "video/x-matroska" to MediaExportBucket.VIDEO
+                "3gp" -> "video/3gpp" to MediaExportBucket.VIDEO
+                "avi" -> "video/x-msvideo" to MediaExportBucket.VIDEO
+                "gif" -> "image/gif" to MediaExportBucket.IMAGE
+                "webp" -> "image/webp" to MediaExportBucket.IMAGE
+                "png" -> "image/png" to MediaExportBucket.IMAGE
+                "jpg", "jpeg" -> "image/jpeg" to MediaExportBucket.IMAGE
+                "bmp" -> "image/bmp" to MediaExportBucket.IMAGE
+                else -> "application/octet-stream" to MediaExportBucket.DOWNLOAD
+            }
+
+        /**
+         * Exports the original loaded source file (e.g. MP4, GIF, PNG, WebP) without converting.
+         * Returns the destination folder label on success, or null on failure.
+         */
+        fun exportOriginalMedia(context: Context, file: File): String? {
+            if (!file.exists()) return null
+            val (mime, bucket) = detectOriginalMimeAndBucket(file.extension)
+            return runCatching {
+                val resolver = context.contentResolver
+                val (collectionUri, relDir) = when (bucket) {
+                    MediaExportBucket.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "Movies/EzWEBP"
+                    MediaExportBucket.IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Pictures/EzWEBP"
+                    MediaExportBucket.DOWNLOAD -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI to "Download/EzWEBP"
+                        } else {
+                            return@runCatching null
+                        }
+                    }
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                }
+                val uri = resolver.insert(collectionUri, values) ?: return@runCatching null
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(file).use { input -> input.copyTo(out) }
+                } ?: return@runCatching null
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
+                relDir
+            }.getOrNull()
+        }
+
         fun defaultRoot(context: Context): File {
             val externalBase = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
             if (externalBase != null) {
