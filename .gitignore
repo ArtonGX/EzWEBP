@@ -31,3 +31,13 @@ android/app/build/
 android/*.iml
 android/app/*.iml
 android/app/src/main/assets/CHANGELOG.md
+
+# Local secrets & signing
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+signing.properties
