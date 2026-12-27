@@ -39,6 +39,58 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Pre-release security & privacy scan
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, subprocess, sys
+
+          blocked_exts = (".jks", ".keystore", ".p12", ".pem", ".key")
+          blocked_names = (".env", "signing.properties")
+          binary_exts = (".png", ".webp", ".ico", ".jar", ".jks", ".exe", ".zip", ".apk", ".pyc")
+          skip_files = {"tests/test_security.py", ".github/workflows/release.yml"}
+
+          user_dirs = "User" + "s"
+          home_dir = "ho" + "me"
+          domains = "|".join(("gm" + "ail", "out" + "look", "hot" + "mail", "ya" + "hoo", "ic" + "loud", "pro" + "ton"))
+
+          patterns = [
+              ("hardcoded home path", re.compile(rf"(?:[A-Za-z]:[/\\]{user_dirs}[/\\]|/{user_dirs}/|/{home_dir}/)", re.I)),
+              ("private key header", re.compile("-----BEGIN " + r"[A-Z ]*PRIVATE KEY-----")),
+              ("API or GitHub token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})")),
+              ("personal email", re.compile(rf"[A-Za-z0-9._%+-]+@(?:{domains})\.[A-Za-z]{{2,}}", re.I)),
+          ]
+
+          errors = []
+          tracked = subprocess.check_output(["git", "ls-files"], text=True, errors="ignore").splitlines()
+          for rel in tracked:
+              base = os.path.basename(rel).lower()
+              if base in blocked_names or base.startswith(".env.") or base.endswith(blocked_exts):
+                  errors.append(f"Sensitive tracked file: {rel}")
+                  continue
+              if rel in skip_files or rel.lower().endswith(binary_exts) or not os.path.isfile(rel):
+                  continue
+              raw = open(rel, "rb").read()
+              if b"\x00" in raw[:4096]:
+                  continue
+              text = raw.decode("utf-8", errors="ignore")
+              for label, rx in patterns:
+                  if rx.search(text):
+                      errors.append(f"{rel}: {label}")
+
+          author_line = subprocess.check_output(["git", "log", "-1", "--format=%an <%ae>"], text=True).strip()
+          email_rx = re.compile(rf"[A-Za-z0-9._%+-]+@(?:{domains})\.[A-Za-z]{{2,}}", re.I)
+          if email_rx.search(author_line):
+              errors.append(f"Head commit author uses personal email domain: {author_line}")
+
+          if errors:
+              print("Pre-release security scan failed:", file=sys.stderr)
+              for e in errors:
+                  print(f"  - {e}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Pre-release security scan passed ({len(tracked)} tracked files checked).")
+          PYEOF
+
       - name: Detect release target platforms
         id: meta
         shell: bash
@@ -242,6 +294,20 @@ jobs:
           ./gradlew testDebugUnitTest assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk "EzWEBP-${RELEASE_TAG}-android.apk"
 
+      - name: Verify Android APK signature
+        working-directory: android
+        run: |
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          CERT_OUT="$("$APKSIGNER" verify --print-certs "EzWEBP-${RELEASE_TAG}-android.apk")"
+          echo "$CERT_OUT"
+          if [ -n "${EZWEBP_KEYSTORE_PATH:-}" ]; then
+            if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
+              echo "::error::Release keystore was configured, but APK is debug-signed!"
+              exit 1
+            fi
+            echo "Verified production release signature."
+          fi
+
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
@@ -266,6 +332,13 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
