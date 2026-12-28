@@ -767,10 +767,13 @@
       mode: "none", // "video" | "anim" | "none"
       animPlaying: true,
       animScrubbing: false,
+      animFrameDriven: false,
+      lastAnimPlaySec: -1,
       animFrameUrl: "",
       animInFlight: false,
       animPendingReq: null, // { sec, exact }
       videoPendingSeek: null, // { sec, exact }
+      userPausedVideo: false,
       filmstripToken: 0,
       dragMode: null,
       lastRafTs: 0,
@@ -779,6 +782,22 @@
     };
 
     const el = (id) => $(id);
+
+    function isTrimmed() {
+      return ctrl.duration > 0 && (ctrl.start > 0.05 || ctrl.end < ctrl.duration - 0.05);
+    }
+
+    function isPreviewActive() {
+      return cfg.isPreviewActive ? Boolean(cfg.isPreviewActive()) : true;
+    }
+
+    function ensureSourceView() {
+      if (cfg.onInteract) cfg.onInteract();
+    }
+
+    function quantizeAnimSec(sec) {
+      return Number(Math.max(ctrl.start, Math.min(ctrl.end, Math.round(sec * 24) / 24)).toFixed(3));
+    }
 
     function setPlayButtonVisual(isPlaying) {
       const btn = el(cfg.playBtnId);
@@ -894,7 +913,7 @@
     }
 
     function flushAnimFrameFetch() {
-      if (ctrl.mode !== "anim" || ctrl.animInFlight || ctrl.animPendingReq === null) return;
+      if (ctrl.mode !== "anim" || !isPreviewActive() || ctrl.animInFlight || ctrl.animPendingReq === null) return;
       const req = ctrl.animPendingReq;
       ctrl.animPendingReq = null;
       const urlBase = cfg.getAnimFrameUrl ? cfg.getAnimFrameUrl(req.sec, req.exact) : "";
@@ -903,7 +922,7 @@
       const probe = new Image();
       probe.onload = () => {
         ctrl.animInFlight = false;
-        if (ctrl.animScrubbing && ctrl.mode === "anim") {
+        if (ctrl.mode === "anim" && (ctrl.animScrubbing || ctrl.animFrameDriven) && isPreviewActive()) {
           ctrl.animFrameUrl = urlBase;
           const img = el(cfg.imageId);
           if (img) {
@@ -939,6 +958,7 @@
     }
 
     function scrubPreviewTo(sec, exact = true) {
+      ensureSourceView();
       const clamped = Math.max(0, Math.min(ctrl.duration, sec));
       ctrl.playhead = clamped;
       updatePlayheadUI();
@@ -947,6 +967,8 @@
       } else if (ctrl.mode === "anim") {
         ctrl.animPlaying = false;
         ctrl.animScrubbing = true;
+        ctrl.animFrameDriven = true;
+        ctrl.lastAnimPlaySec = -1;
         setPlayButtonVisual(false);
         ctrl.animPendingReq = { sec: clamped, exact };
         flushAnimFrameFetch();
@@ -955,44 +977,48 @@
 
     function resumeAnimPlayback() {
       if (ctrl.mode !== "anim") return;
+      ensureSourceView();
       ctrl.animPlaying = true;
       ctrl.animScrubbing = false;
-      ctrl.animPendingReq = null;
-      ctrl.animFrameUrl = "";
+      ctrl.animFrameDriven = true;
       ctrl.lastRafTs = performance.now();
-      if (ctrl.playhead < ctrl.start || ctrl.playhead >= ctrl.end) {
+      if (ctrl.playhead < ctrl.start || ctrl.playhead >= ctrl.end - 0.05) {
         ctrl.playhead = ctrl.start;
       }
+      const qSec = quantizeAnimSec(ctrl.playhead);
+      ctrl.lastAnimPlaySec = qSec;
+      ctrl.animPendingReq = { sec: qSec, exact: false };
       setPlayButtonVisual(true);
-      const srcUrl = cfg.getAnimSourceUrl ? cfg.getAnimSourceUrl() : "";
-      const img = el(cfg.imageId);
-      if (img && srcUrl) {
-        img.src = srcUrl;
-        img.setAttribute("data-src", srcUrl);
-      }
+      flushAnimFrameFetch();
       ensureRaf();
     }
 
     function togglePlay() {
       if (!isVisible()) return;
+      const wasInactive = !isPreviewActive();
+      ensureSourceView();
       if (ctrl.mode === "video") {
         const video = el(cfg.videoId);
         if (!video) return;
-        if (video.paused) {
-          if (video.currentTime < ctrl.start || video.currentTime >= ctrl.end - 0.05) {
+        if (video.paused || wasInactive) {
+          ctrl.userPausedVideo = false;
+          if (video.currentTime < ctrl.start - 0.05 || video.currentTime >= ctrl.end - 0.05) {
             video.currentTime = ctrl.start;
           }
           video.play().catch(() => {});
           setPlayButtonVisual(true);
           ensureRaf();
         } else {
+          ctrl.userPausedVideo = true;
           video.pause();
           setPlayButtonVisual(false);
         }
       } else if (ctrl.mode === "anim") {
-        if (ctrl.animPlaying) {
+        if (ctrl.animPlaying && !wasInactive) {
           ctrl.animPlaying = false;
           ctrl.animScrubbing = true;
+          ctrl.animFrameDriven = true;
+          ctrl.lastAnimPlaySec = -1;
           setPlayButtonVisual(false);
           ctrl.animPendingReq = { sec: ctrl.playhead, exact: true };
           flushAnimFrameFetch();
@@ -1019,11 +1045,36 @@
       ctrl.start = Number(s.toFixed(2));
       ctrl.end = Number(e.toFixed(2));
       updateVisuals();
+      if (ctrl.mode === "anim" && isTrimmed()) {
+        ctrl.animFrameDriven = true;
+        ctrl.lastAnimPlaySec = -1;
+        if (ctrl.animPlaying && !ctrl.dragMode) {
+          if (ctrl.playhead < ctrl.start || ctrl.playhead >= ctrl.end) {
+            ctrl.playhead = ctrl.start;
+            updatePlayheadUI();
+          }
+          if (isPreviewActive()) {
+            const qSec = quantizeAnimSec(ctrl.playhead);
+            ctrl.lastAnimPlaySec = qSec;
+            ctrl.animPendingReq = { sec: qSec, exact: false };
+            flushAnimFrameFetch();
+            ensureRaf();
+          }
+        }
+      } else if (ctrl.mode === "video" && !ctrl.dragMode && isTrimmed() && isPreviewActive()) {
+        const video = el(cfg.videoId);
+        if (video && !video.paused && isFinite(video.duration)) {
+          if (video.currentTime < ctrl.start - 0.05 || video.currentTime >= ctrl.end - 0.02) {
+            video.currentTime = ctrl.start;
+          }
+        }
+      }
       if (emitChange && cfg.onChange) cfg.onChange(ctrl.start, ctrl.end);
     }
 
     function markStart() {
       if (!isVisible()) return;
+      ensureSourceView();
       const t = getCurrentTime();
       const dur = Math.max(0.1, ctrl.duration);
       const s = Math.max(0, Math.min(dur - 0.1, Number(t.toFixed(2))));
@@ -1035,6 +1086,7 @@
 
     function markEnd() {
       if (!isVisible()) return;
+      ensureSourceView();
       const t = getCurrentTime();
       const dur = Math.max(0.1, ctrl.duration);
       const e = Math.max(0.1, Math.min(dur, Number(t.toFixed(2))));
@@ -1046,6 +1098,7 @@
 
     function resetTrim() {
       if (!isVisible()) return;
+      ensureSourceView();
       setRange(0, ctrl.duration, true);
       flashHandle("start");
       flashHandle("end");
@@ -1053,6 +1106,7 @@
 
     function nudgePlayhead(delta) {
       if (!isVisible()) return;
+      ensureSourceView();
       scrubPreviewTo(getCurrentTime() + delta);
     }
 
@@ -1067,12 +1121,12 @@
 
     function tick(now) {
       ctrl.rafId = 0;
-      if (!isVisible()) return;
+      if (!isVisible() || !isPreviewActive()) return;
       if (ctrl.mode === "video") {
         const video = el(cfg.videoId);
         if (video && isFinite(video.duration)) {
           if (!ctrl.dragMode) {
-            if (ctrl.end < ctrl.duration - 0.05 && video.currentTime >= ctrl.end) {
+            if (!video.paused && isTrimmed() && (video.currentTime >= ctrl.end - 0.02 || video.currentTime < ctrl.start - 0.05)) {
               video.currentTime = ctrl.start;
             }
             ctrl.playhead = Math.max(0, Math.min(ctrl.duration, video.currentTime || 0));
@@ -1096,13 +1150,25 @@
           }
           ctrl.playhead = next;
           updatePlayheadUI();
+          if (isTrimmed() && !ctrl.animFrameDriven) {
+            ctrl.animFrameDriven = true;
+            ctrl.lastAnimPlaySec = -1;
+          }
+          if (ctrl.animFrameDriven) {
+            const qSec = quantizeAnimSec(ctrl.playhead);
+            if (qSec !== ctrl.lastAnimPlaySec) {
+              ctrl.lastAnimPlaySec = qSec;
+              ctrl.animPendingReq = { sec: qSec, exact: false };
+              flushAnimFrameFetch();
+            }
+          }
           ctrl.rafId = requestAnimationFrame(tick);
         }
       }
     }
 
     function ensureRaf() {
-      if (!ctrl.rafId && isVisible()) {
+      if (!ctrl.rafId && isVisible() && isPreviewActive()) {
         ctrl.lastRafTs = performance.now();
         ctrl.rafId = requestAnimationFrame(tick);
       }
@@ -1116,8 +1182,11 @@
       ctrl.playhead = 0;
       ctrl.animPlaying = true;
       ctrl.animScrubbing = false;
+      ctrl.animFrameDriven = false;
+      ctrl.lastAnimPlaySec = -1;
       ctrl.animPendingReq = null;
       ctrl.videoPendingSeek = null;
+      ctrl.userPausedVideo = false;
       ctrl.animFrameUrl = "";
       ctrl.dragMode = null;
       buildRuler();
@@ -1196,6 +1265,7 @@
         if (e.button !== 0 || ctrl.duration <= 0) return;
         e.preventDefault();
         hideHover();
+        ensureSourceView();
         const handleEl = e.target.closest?.(".trim-handle");
         if (handleEl?.dataset.handle === "start") {
           ctrl.dragMode = "start";
@@ -1251,6 +1321,7 @@
           if (e.button !== 0 || ctrl.duration <= 0) return;
           e.preventDefault();
           hideHover();
+          ensureSourceView();
           ctrl.dragMode = "playhead";
           scrubPreviewTo(clientXToSec(e.clientX), false);
           try { ruler.setPointerCapture(e.pointerId); } catch (_) {}
@@ -1267,6 +1338,7 @@
       el(cfg.resetBtnId)?.addEventListener("click", resetTrim);
 
       const syncFromInputs = () => {
+        ensureSourceView();
         const sVal = parseFloat(el(cfg.startInputId)?.value);
         const eVal = parseFloat(el(cfg.endInputId)?.value);
         setRange(Number.isFinite(sVal) ? sVal : 0, Number.isFinite(eVal) ? eVal : ctrl.duration, true);
@@ -1303,8 +1375,8 @@
           }
         });
         video.addEventListener("timeupdate", () => {
-          if (ctrl.mode !== "video" || !isVisible() || !isFinite(video.duration)) return;
-          if (ctrl.end < ctrl.duration - 0.05 && video.currentTime >= ctrl.end) {
+          if (ctrl.mode !== "video" || !isVisible() || !isPreviewActive() || !isFinite(video.duration)) return;
+          if (!video.paused && !ctrl.dragMode && isTrimmed() && (video.currentTime >= ctrl.end - 0.02 || video.currentTime < ctrl.start - 0.05)) {
             video.currentTime = ctrl.start;
           }
           if (!ctrl.dragMode) {
@@ -1333,12 +1405,32 @@
       nudgePlayhead,
       isVisible,
       ensureRaf,
-      isAnimScrubbing: () => ctrl.mode === "anim" && ctrl.animScrubbing && Boolean(ctrl.animFrameUrl),
+      isAnimScrubbing: () => ctrl.mode === "anim" && (ctrl.animScrubbing || ctrl.animFrameDriven) && Boolean(ctrl.animFrameUrl),
+      isVideoPausedByUser: () => ctrl.userPausedVideo,
       getAnimFrameUrl: () => ctrl.animFrameUrl,
+      syncInactiveView: () => {
+        if (ctrl.rafId) {
+          cancelAnimationFrame(ctrl.rafId);
+          ctrl.rafId = 0;
+        }
+        setPlayButtonVisual(false);
+      },
+      syncActiveView: () => {
+        if (ctrl.mode === "anim") {
+          setPlayButtonVisual(ctrl.animPlaying);
+          if (ctrl.animPlaying) ensureRaf();
+        } else if (ctrl.mode === "video") {
+          const video = el(cfg.videoId);
+          setPlayButtonVisual(Boolean(video && !video.paused));
+          if (video && !video.paused) ensureRaf();
+        }
+      },
       resetAnimScrub: () => {
         if (ctrl.mode === "anim") {
           ctrl.animPlaying = true;
           ctrl.animScrubbing = false;
+          ctrl.animFrameDriven = false;
+          ctrl.lastAnimPlaySec = -1;
           ctrl.animPendingReq = null;
           ctrl.animFrameUrl = "";
           setPlayButtonVisual(true);
@@ -1384,6 +1476,13 @@
     getAnimFrameUrl: (sec, exact) => state.app?.source
       ? `/media/source-frame?t=${Number(sec).toFixed(3)}&v=${state.app.source_version}${exact ? "" : "&fast=1"}`
       : "",
+    isPreviewActive: () => state.activeNav === "converter" && state.viewMode === "source" && !state.cropMode,
+    onInteract: () => {
+      if (state.viewMode !== "source") {
+        state.viewMode = "source";
+        renderApp(state.app);
+      }
+    },
     onChange: () => {
       markDirty(false);
     },
@@ -1419,6 +1518,13 @@
     getAnimFrameUrl: (sec, exact) => state.emote.data?.source
       ? `/media/emote/source-frame?t=${Number(sec).toFixed(3)}&v=${state.emote.data.source_version}${exact ? "" : "&fast=1"}`
       : "",
+    isPreviewActive: () => state.activeNav === "emote" && state.emote.viewTab === "preview" && !state.emote.cropMode,
+    onInteract: () => {
+      if (state.emote.viewTab !== "preview") {
+        state.emote.viewTab = "preview";
+        renderEmoteStudio();
+      }
+    },
     onChange: (s, e) => {
       state.emote.trimStart = s;
       state.emote.trimEnd = e;
@@ -1692,10 +1798,12 @@
 
     if (state.viewMode === "output" && out) {
       $("cropOverlay").classList.add("hidden");
+      mainTrimCtrl.syncInactiveView();
       video.pause();
       video.classList.add("hidden");
       placeholder.classList.add("hidden");
       img.src = state.app.output_url;
+      img.setAttribute("data-src", state.app.output_url);
       img.classList.remove("hidden");
       return;
     }
@@ -1709,6 +1817,7 @@
         video.src = targetSrc;
       }
       video.classList.remove("hidden");
+      mainTrimCtrl.syncActiveView();
     } else if (src.kind === "sequence") {
       video.pause();
       video.classList.add("hidden");
@@ -1728,6 +1837,7 @@
         img.src = targetUrl;
       }
       img.classList.remove("hidden");
+      mainTrimCtrl.syncActiveView();
     }
     if (state.cropMode) {
       requestAnimationFrame(() => syncCropOverlayBounds());
@@ -6520,7 +6630,9 @@
       setMediaSrcIfChanged(pVid, data.source_url);
       applyMediaCropTransform(pVid, src.width, src.height, previewCrop, boxW, boxH, previewFit);
       pVid.classList.remove("hidden");
-      pVid.play().catch(() => {});
+      if (!emoteTrimCtrl.isVideoPausedByUser()) {
+        pVid.play().catch(() => {});
+      }
     } else {
       pVid.pause();
       pVid.classList.add("hidden");

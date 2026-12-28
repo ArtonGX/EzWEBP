@@ -797,6 +797,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- Editor Controls ----
     fun setPreviewPane(pane: PreviewPane) {
+        if (pane == PreviewPane.OUTPUT) {
+            stopPreviewPlayback()
+        }
         _state.update { it.copy(previewPane = pane) }
     }
 
@@ -930,6 +933,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playPreviewJob = null
         _state.update {
             it.copy(
+                previewPane = PreviewPane.SOURCE,
                 playheadSec = safeSec,
                 isPlayingPreview = false,
                 isScrubbedFrame = true,
@@ -959,6 +963,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setTrimRange(startSec: Double, endSec: Double, scrubbedSec: Double, exact: Boolean = true) {
         _state.update { s ->
             s.copy(
+                previewPane = PreviewPane.SOURCE,
                 savedLibraryItem = null,
                 options = s.options.copy(trimStartSec = startSec, trimEndSec = endSec),
             )
@@ -974,6 +979,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val (newStart, newEnd) = ConvertMath.markTrimStart(s.playheadSec, curEnd, dur)
         _state.update {
             it.copy(
+                previewPane = PreviewPane.SOURCE,
                 savedLibraryItem = null,
                 options = it.options.copy(trimStartSec = newStart, trimEndSec = newEnd),
             )
@@ -989,6 +995,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val (newStart, newEnd) = ConvertMath.markTrimEnd(s.playheadSec, curStart, dur)
         _state.update {
             it.copy(
+                previewPane = PreviewPane.SOURCE,
                 savedLibraryItem = null,
                 options = it.options.copy(trimStartSec = newStart, trimEndSec = newEnd),
             )
@@ -1001,6 +1008,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val dur = info.durationSec.coerceAtLeast(0.1)
         _state.update {
             it.copy(
+                previewPane = PreviewPane.SOURCE,
                 savedLibraryItem = null,
                 options = it.options.copy(trimStartSec = 0.0, trimEndSec = dur),
             )
@@ -1011,7 +1019,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val s = _state.value
         val info = s.mediaInfo ?: return
         if (!info.isAnimated || info.durationSec <= 0.25) return
-        if (s.isPlayingPreview) {
+        if (s.isPlayingPreview && s.previewPane == PreviewPane.SOURCE) {
             stopPreviewPlayback()
             if (info.kind == MediaKind.ANIMATED_WEBP || info.kind == MediaKind.ANIMATED_GIF) {
                 scrubVideoPreview(s.playheadSec)
@@ -1023,19 +1031,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val start = s.options.trimStartSec.coerceIn(0.0, dur)
         val end = (s.options.trimEndSec ?: dur).coerceIn(start + 0.1, dur)
         val initialPlayhead = if (s.playheadSec < start || s.playheadSec >= end - 0.05) start else s.playheadSec
+        val isAnimImage = info.kind == MediaKind.ANIMATED_WEBP || info.kind == MediaKind.ANIMATED_GIF
 
         playPreviewJob?.cancel()
         scrubJob?.cancel()
         _state.update {
             it.copy(
+                previewPane = PreviewPane.SOURCE,
                 isPlayingPreview = true,
-                isScrubbedFrame = if (info.kind == MediaKind.VIDEO) it.isScrubbedFrame else false,
+                isScrubbedFrame = if (info.kind == MediaKind.VIDEO || isAnimImage) true else it.isScrubbedFrame,
                 playheadSec = initialPlayhead,
             )
         }
         playPreviewJob = viewModelScope.launch {
+            if (isAnimImage) {
+                val initBmp = scrubSession?.getFrame((initialPlayhead * 1000.0).toLong(), exact = false)
+                if (initBmp != null) {
+                    _state.update { it.copy(sourcePreviewBitmap = initBmp) }
+                }
+            }
             var lastNs = System.nanoTime()
-            var lastFrameMs = 0L
+            var lastFrameMs = System.currentTimeMillis()
             while (true) {
                 val nowNs = System.nanoTime()
                 val dt = ((nowNs - lastNs) / 1_000_000_000.0).coerceIn(0.0, 0.25)
@@ -1059,6 +1075,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     kotlinx.coroutines.delay(40L)
+                } else if (isAnimImage) {
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastFrameMs >= 42L) {
+                        lastFrameMs = nowMs
+                        val ms = (next * 1000.0).toLong()
+                        val bmp = scrubSession?.getFrame(ms, exact = false)
+                        if (bmp != null) {
+                            _state.update { it.copy(sourcePreviewBitmap = bmp) }
+                        }
+                    }
+                    kotlinx.coroutines.delay(24L)
                 } else {
                     kotlinx.coroutines.delay(40L)
                 }

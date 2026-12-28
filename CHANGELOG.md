@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.2
+### Fixes
+- **Trimmed Animated WebP / GIF Playback (Windows & Android)**: Playing a trimmed or scrubbed animated WebP/GIF now loops strictly inside your `[In, Out]` selection in lockstep with the playhead (with browser-cached versioned frame responses on Windows and in-memory `MediaScrubSession` frame playback on Android) instead of replaying the full source clip.
+- **Source / Output Tab & MP4 Loop Sync (Windows & Android)**: Pausing/syncing the source timeline when viewing `WebP Output` / `Output`, automatically switching back to `Source` on any timeline interaction, fixing MP4 `<video>` start-trim wrap-around (`In > 0`), and preserving paused state in Emote Maker.
+
 ## v1.6.1
 ### Fixes & Performance
 - **10×–30× Faster Timeline Scrubbing (Windows & Android)**: Single-pass background frame pre-caching and single-flight request coalescing for animated WebP/GIF scrubbing across Converter, Emote Maker, and Library Trim, coalesced `fastSeek()` video scrubbing on Windows, and a persistent reusable `MediaScrubSession` (`360px` sync frames while dragging, `720px` exact on release) plus in-memory GIF/WebP scrub caching on Android.

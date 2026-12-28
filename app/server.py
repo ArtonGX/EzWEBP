@@ -1047,6 +1047,7 @@ def _make_handler(state: AppState):
                 except ValueError:
                     t_sec = 0.0
                 fast_mode = qs.get("fast", ["0"])[0] == "1"
+                has_ver = bool((qs.get("v", [""])[0] or "").strip())
                 try:
                     data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=720, fast=fast_mode)
                 except Exception as exc:
@@ -1055,7 +1056,7 @@ def _make_handler(state: AppState):
                 self.send_response(200)
                 self.send_header("Content-Type", "image/webp")
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", "private, max-age=300" if has_ver else "no-store")
                 self.end_headers()
                 if self.command != "HEAD":
                     try:
@@ -1246,6 +1247,7 @@ def _make_handler(state: AppState):
                 except ValueError:
                     t_sec = 0.0
                 fast_mode = qs.get("fast", ["0"])[0] == "1"
+                has_ver = bool((qs.get("v", [""])[0] or "").strip())
                 try:
                     data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=720, fast=fast_mode)
                 except Exception as exc:
@@ -1254,7 +1256,7 @@ def _make_handler(state: AppState):
                 self.send_response(200)
                 self.send_header("Content-Type", "image/webp")
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", "private, max-age=300" if has_ver else "no-store")
                 self.end_headers()
                 if self.command != "HEAD":
                     try:

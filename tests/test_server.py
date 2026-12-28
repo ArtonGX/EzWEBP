@@ -1248,10 +1248,23 @@ def test_animated_source_frame_scrub_endpoints(server: LocalMediaServer):
         pe = ime.convert("RGB").getpixel((32, 32))
         assert pe[2] > pe[0]  # Blue frame last
 
-    # Fast-mode frame scrub & horizontal JPEG filmstrip sprites
+    # Fast-mode frame scrub & Cache-Control behavior (no-store without ?v=, cached with ?v=)
     ff = requests.get(f"{base}/media/source-frame?t=0.15&fast=1", timeout=5)
     assert ff.status_code == 200
     assert ff.headers.get("Content-Type") == "image/webp"
+    assert ff.headers.get("Cache-Control") == "no-store"
+
+    fv = requests.get(f"{base}/media/source-frame?t=0.15&v=1", timeout=5)
+    assert fv.status_code == 200
+    assert fv.headers.get("Cache-Control") == "private, max-age=300"
+
+    fe_no_v = requests.get(f"{base}/media/emote/source-frame?t=0.15", timeout=5)
+    assert fe_no_v.status_code == 200
+    assert fe_no_v.headers.get("Cache-Control") == "no-store"
+
+    fe_v = requests.get(f"{base}/media/emote/source-frame?t=0.15&v=1", timeout=5)
+    assert fe_v.status_code == 200
+    assert fe_v.headers.get("Cache-Control") == "private, max-age=300"
 
     fs_main = requests.get(f"{base}/media/source-filmstrip", timeout=10)
     assert fs_main.status_code == 200
