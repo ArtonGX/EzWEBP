@@ -285,7 +285,11 @@ object MediaConverter {
         )
     }
 
-    suspend fun extractPreviewFrame(file: File, timeMs: Long = 0L): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun extractPreviewFrame(
+        file: File,
+        timeMs: Long = 0L,
+        exact: Boolean = true,
+    ): Bitmap? = withContext(Dispatchers.IO) {
         runCatching {
             val ext = file.extension.lowercase()
             when (ext) {
@@ -294,9 +298,17 @@ object MediaConverter {
                     val fromRetriever = try {
                         setRetrieverSource(retriever, file)
                         val us = max(0L, timeMs) * 1000L
+                        val primaryOpt = if (exact) {
+                            MediaMetadataRetriever.OPTION_CLOSEST
+                        } else {
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                        }
                         runCatching {
-                            retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720)
+                            retriever.getScaledFrameAtTime(us, primaryOpt, 720, 720)
                         }.getOrNull()
+                            ?: runCatching {
+                                retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720)
+                            }.getOrNull()
                             ?: runCatching {
                                 retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                             }.getOrNull()
@@ -310,13 +322,31 @@ object MediaConverter {
                 }
                 "webp" -> {
                     val (_, frames) = WebpInspector.extractFrames(file.readBytes())
-                    val first = frames.firstOrNull() ?: return@runCatching null
-                    BitmapFactory.decodeByteArray(first.singleFrameWebp, 0, first.singleFrameWebp.size)
+                    if (frames.isEmpty()) return@runCatching null
+                    val target = if (timeMs <= 0L) {
+                        frames.first()
+                    } else {
+                        var elapsed = 0L
+                        frames.firstOrNull { f ->
+                            elapsed += max(20, f.durationMs).toLong()
+                            elapsed > timeMs
+                        } ?: frames.last()
+                    }
+                    BitmapFactory.decodeByteArray(target.singleFrameWebp, 0, target.singleFrameWebp.size)
                 }
                 "gif" -> {
-                    val decoded = GifFrameDecoder.decode(file.readBytes(), maxFrames = 1)
-                    val first = decoded.frames.firstOrNull() ?: return@runCatching null
-                    Bitmap.createBitmap(first.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                    val decoded = GifFrameDecoder.decode(file.readBytes(), maxFrames = if (timeMs <= 0L) 1 else 600)
+                    if (decoded.frames.isEmpty()) return@runCatching null
+                    val target = if (timeMs <= 0L) {
+                        decoded.frames.first()
+                    } else {
+                        var elapsed = 0L
+                        decoded.frames.firstOrNull { f ->
+                            elapsed += max(20, f.delayMs).toLong()
+                            elapsed > timeMs
+                        } ?: decoded.frames.last()
+                    }
+                    Bitmap.createBitmap(target.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
                 }
                 else -> decodeStaticBitmap(file)
             }

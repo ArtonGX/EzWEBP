@@ -104,6 +104,7 @@ import com.artongx.ezwebp.ui.PreviewPane
 import com.artongx.ezwebp.ui.components.CropControlsBar
 import com.artongx.ezwebp.ui.components.CropOverlay
 import com.artongx.ezwebp.ui.components.EzWebpLogoMark
+import com.artongx.ezwebp.ui.components.TrimTimeline
 import com.artongx.ezwebp.ui.theme.EzTheme
 import java.io.File
 import kotlin.math.min
@@ -132,7 +133,12 @@ fun EditorScreen(
     onSetScalePercent: (Float) -> Unit,
     onSetWidthPreset: (Int?) -> Unit,
     onSetCustomDimensions: (Int?, Int?) -> Unit,
-    onScrubVideo: (Double) -> Unit,
+    onScrubVideo: (Double, Boolean) -> Unit,
+    onTrimRangeChange: (Double, Double, Double, Boolean) -> Unit,
+    onTogglePreviewPlay: () -> Unit,
+    onSetTrimStartAtPlayhead: () -> Unit,
+    onSetTrimEndAtPlayhead: () -> Unit,
+    onResetTrim: () -> Unit,
     onToggleMoreOptions: () -> Unit,
     onToggleSaveExtras: () -> Unit,
     onOutputNameChange: (String) -> Unit,
@@ -174,6 +180,11 @@ fun EditorScreen(
             onSetWidthPreset = onSetWidthPreset,
             onSetCustomDimensions = onSetCustomDimensions,
             onScrubVideo = onScrubVideo,
+            onTrimRangeChange = onTrimRangeChange,
+            onTogglePreviewPlay = onTogglePreviewPlay,
+            onSetTrimStartAtPlayhead = onSetTrimStartAtPlayhead,
+            onSetTrimEndAtPlayhead = onSetTrimEndAtPlayhead,
+            onResetTrim = onResetTrim,
             onToggleMoreOptions = onToggleMoreOptions,
             onToggleSaveExtras = onToggleSaveExtras,
             onOutputNameChange = onOutputNameChange,
@@ -446,7 +457,12 @@ private fun EditorActiveView(
     onSetScalePercent: (Float) -> Unit,
     onSetWidthPreset: (Int?) -> Unit,
     onSetCustomDimensions: (Int?, Int?) -> Unit,
-    onScrubVideo: (Double) -> Unit,
+    onScrubVideo: (Double, Boolean) -> Unit,
+    onTrimRangeChange: (Double, Double, Double, Boolean) -> Unit,
+    onTogglePreviewPlay: () -> Unit,
+    onSetTrimStartAtPlayhead: () -> Unit,
+    onSetTrimEndAtPlayhead: () -> Unit,
+    onResetTrim: () -> Unit,
     onToggleMoreOptions: () -> Unit,
     onToggleSaveExtras: () -> Unit,
     onOutputNameChange: (String) -> Unit,
@@ -649,12 +665,21 @@ private fun EditorActiveView(
                         }
                     } else {
                         if (info.kind == MediaKind.ANIMATED_WEBP || info.kind == MediaKind.ANIMATED_GIF || info.kind == MediaKind.STATIC_IMAGE) {
-                            AsyncImage(
-                                model = File(info.path),
-                                contentDescription = "Source preview",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize().padding(6.dp),
-                            )
+                            if (state.isScrubbedFrame && state.sourcePreviewBitmap != null && info.isAnimated) {
+                                Image(
+                                    bitmap = state.sourcePreviewBitmap.asImageBitmap(),
+                                    contentDescription = "Scrubbed frame preview",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().padding(6.dp),
+                                )
+                            } else {
+                                AsyncImage(
+                                    model = File(info.path),
+                                    contentDescription = "Source preview",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().padding(6.dp),
+                                )
+                            }
                         } else if (state.sourcePreviewBitmap != null) {
                             Image(
                                 bitmap = state.sourcePreviewBitmap.asImageBitmap(),
@@ -697,41 +722,24 @@ private fun EditorActiveView(
                 }
             }
 
-            // Inline Trim Bar (for video, animated WebP, animated GIF)
+            // Inline Segra-style Visual Trim Timeline (for video, animated WebP, animated GIF)
             if (info.isAnimated && info.kind != MediaKind.IMAGE_SEQUENCE && info.durationSec > 0.25) {
                 item {
                     val trimEnd = (options.trimEndSec ?: info.durationSec).coerceIn(0.1, info.durationSec)
                     val trimStart = options.trimStartSec.coerceIn(0.0, (trimEnd - 0.1).coerceAtLeast(0.0))
-                    ControlCard("Trim") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text("In: ${ConvertMath.formatDuration(trimStart)}", fontSize = 12.sp, color = ez.inkSecondary)
-                            Text(
-                                "Clip: ${ConvertMath.formatDuration(trimEnd - trimStart)}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = ez.fresh,
-                            )
-                            Text("Out: ${ConvertMath.formatDuration(trimEnd)}", fontSize = 12.sp, color = ez.inkSecondary)
-                        }
-                        RangeSlider(
-                            value = trimStart.toFloat()..trimEnd.toFloat(),
-                            onValueChange = { range ->
-                                val s = range.start.toDouble()
-                                val e = range.endInclusive.toDouble().coerceAtLeast(s + 0.1)
-                                onUpdateOptions { it.copy(trimStartSec = s, trimEndSec = e) }
-                                onScrubVideo(if (kotlin.math.abs(s - trimStart) > 0.02) s else e)
-                            },
-                            valueRange = 0f..info.durationSec.toFloat(),
-                            colors = SliderDefaults.colors(
-                                thumbColor = ez.fresh,
-                                activeTrackColor = ez.fresh,
-                                inactiveTrackColor = ez.surfaceHover,
-                            ),
-                        )
-                    }
+                    TrimTimeline(
+                        durationSec = info.durationSec,
+                        trimStartSec = trimStart,
+                        trimEndSec = trimEnd,
+                        playheadSec = state.playheadSec,
+                        isPlaying = state.isPlayingPreview,
+                        onTrimRangeChange = onTrimRangeChange,
+                        onScrub = onScrubVideo,
+                        onTogglePlay = onTogglePreviewPlay,
+                        onSetStartAtPlayhead = onSetTrimStartAtPlayhead,
+                        onSetEndAtPlayhead = onSetTrimEndAtPlayhead,
+                        onReset = onResetTrim,
+                    )
                 }
             }
 

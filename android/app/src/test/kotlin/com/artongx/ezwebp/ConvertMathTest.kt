@@ -90,4 +90,28 @@ class ConvertMathTest {
         assertEquals("image/jpeg" to MediaExportBucket.IMAGE, LibraryRepository.detectOriginalMimeAndBucket("jpg"))
         assertEquals("application/octet-stream" to MediaExportBucket.DOWNLOAD, LibraryRepository.detectOriginalMimeAndBucket("bin"))
     }
+
+    @Test
+    fun timelineHelpers_formatTicksAndMarkBounds() {
+        assertEquals("0:00", ConvertMath.formatTimelineTime(0.0, false))
+        assertEquals("0:04.2", ConvertMath.formatTimelineTime(4.2, true))
+        assertEquals("1:05", ConvertMath.formatTimelineTime(65.0, false))
+        assertEquals("1:05.8", ConvertMath.formatTimelineTime(65.8, true))
+
+        assertTrue(ConvertMath.timelineTickInterval(3.0) <= 1.0)
+        assertTrue(ConvertMath.timelineTickInterval(16.0) in 2.0..5.0)
+        assertTrue(ConvertMath.timelineTickInterval(90.0) in 15.0..30.0)
+
+        // Normal mark start / end inside range
+        assertEquals(3.5 to 10.0, ConvertMath.markTrimStart(3.5, 10.0, 12.0))
+        assertEquals(2.0 to 8.25, ConvertMath.markTrimEnd(8.25, 2.0, 12.0))
+
+        // Mark start past current end auto-expands end to duration
+        assertEquals(9.0 to 12.0, ConvertMath.markTrimStart(9.0, 6.0, 12.0))
+        // Mark end before current start auto-pulls start to 0
+        assertEquals(0.0 to 2.5, ConvertMath.markTrimEnd(2.5, 5.0, 12.0))
+        // Clamps safely at extremes
+        assertEquals(11.9 to 12.0, ConvertMath.markTrimStart(12.0, 12.0, 12.0))
+        assertEquals(0.0 to 0.1, ConvertMath.markTrimEnd(0.0, 0.0, 12.0))
+    }
 }

@@ -1198,3 +1198,52 @@ def test_emote_maker_trim_and_stretch(server: LocalMediaServer):
     all_with_emotes = requests.get(f"{base}/api/library?folder=__all__&include_emotes=1", timeout=5).json()
     assert any(it["folder"] == "Emotes" for it in all_with_emotes["items"])
     assert 1 <= out["frame_count"] <= 5
+
+
+def test_animated_source_frame_scrub_endpoints(server: LocalMediaServer):
+    import io
+
+    base = server.url.rstrip("/")
+    colors = [(240, 40, 40), (40, 220, 60), (40, 100, 240)]
+    frames = [Image.new("RGB", (64, 64), c) for c in colors]
+    buf = io.BytesIO()
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    for f in frames:
+        f.close()
+    gif_bytes = buf.getvalue()
+
+    up = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("scrub_test.gif", gif_bytes, "image/gif")},
+        timeout=10,
+    )
+    assert up.status_code == 200
+
+    f0 = requests.get(f"{base}/media/source-frame?t=0.0", timeout=5)
+    f1 = requests.get(f"{base}/media/source-frame?t=0.15", timeout=5)
+    f2 = requests.get(f"{base}/media/source-frame?t=0.25", timeout=5)
+    for r in (f0, f1, f2):
+        assert r.status_code == 200
+        assert r.headers.get("Content-Type") == "image/webp"
+        assert r.content[:4] == b"RIFF"
+
+    # Distinct frames should produce distinct rendered images
+    with Image.open(io.BytesIO(f0.content)) as im0, Image.open(io.BytesIO(f1.content)) as im1:
+        p0 = im0.convert("RGB").getpixel((32, 32))
+        p1 = im1.convert("RGB").getpixel((32, 32))
+        assert p0[0] > p0[1]  # Red frame first
+        assert p1[1] > p1[0]  # Green frame second
+
+    # Emote Maker frame-scrub endpoint works identically
+    up_e = requests.post(
+        f"{base}/api/emote/upload",
+        files={"files": ("emote_scrub.gif", gif_bytes, "image/gif")},
+        timeout=10,
+    )
+    assert up_e.status_code == 200
+    fe = requests.get(f"{base}/media/emote/source-frame?t=0.25", timeout=5)
+    assert fe.status_code == 200
+    assert fe.headers.get("Content-Type") == "image/webp"
+    with Image.open(io.BytesIO(fe.content)) as ime:
+        pe = ime.convert("RGB").getpixel((32, 32))
+        assert pe[2] > pe[0]  # Blue frame last

@@ -263,28 +263,75 @@
           </div>
         </div>
 
-        <!-- Video Trim Bar -->
+        <!-- Segra-Style Visual Trim Timeline -->
         <div class="trim-bar hidden" id="trimBar">
-          <div class="trim-group">
-            <span class="trim-label">Start</span>
-            <input type="number" id="trimStartInput" class="input input-xs" min="0" step="0.1" value="0">
-            <button type="button" class="btn btn-ghost btn-xs" id="useStartBtn" title="Set from current video time">Set</button>
+          <div class="trim-timeline-wrap">
+            <div class="trim-ruler" id="trimRuler" aria-hidden="true"></div>
+            <div class="trim-track" id="trimTrack" role="group" aria-label="Trim timeline">
+              <div class="trim-cut trim-cut-left" id="trimCutLeft"></div>
+              <div class="trim-cut trim-cut-right" id="trimCutRight"></div>
+              <div class="trim-selection" id="trimFill">
+                <div class="trim-handle trim-handle-start" data-handle="start" role="slider" aria-label="Trim start">
+                  <span class="trim-handle-grip"></span>
+                  <span class="trim-drag-tip" id="trimStartTip">0:00.0</span>
+                </div>
+                <div class="trim-handle trim-handle-end" data-handle="end" role="slider" aria-label="Trim end">
+                  <span class="trim-handle-grip"></span>
+                  <span class="trim-drag-tip" id="trimEndTip">0:00.0</span>
+                </div>
+              </div>
+              <div class="trim-hover-line hidden" id="trimHoverLine"></div>
+              <div class="trim-hover-tip hidden" id="trimHoverTip">0:00.0</div>
+              <div class="trim-playhead" id="trimPlayhead">
+                <span class="trim-playhead-cap"></span>
+              </div>
+            </div>
           </div>
 
-          <div class="dual-range">
-            <div class="dual-range-track"></div>
-            <div class="dual-range-fill" id="trimFill"></div>
-            <input type="range" id="trimStartRange" min="0" max="10" step="0.05" value="0" aria-label="Trim start">
-            <input type="range" id="trimEndRange" min="0" max="10" step="0.05" value="10" aria-label="Trim end">
-          </div>
+          <div class="trim-controls-row">
+            <div class="trim-controls-left">
+              <button type="button" class="icon-btn btn-bordered trim-play-btn" id="editorTrimPlayBtn" title="Play / Pause (Space)" aria-label="Play or pause preview">
+                <svg class="icon-play" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                  <polygon points="6,4 20,12 6,20"/>
+                </svg>
+                <svg class="icon-pause hidden" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                  <rect x="6" y="4" width="4" height="16" rx="1"/>
+                  <rect x="14" y="4" width="4" height="16" rx="1"/>
+                </svg>
+              </button>
+              <span class="trim-time-readout" id="trimPlayheadReadout">0:00.0 / 0:00.0</span>
+              <span class="trim-clip-pill" id="trimClipLen">Clip 0.0s</span>
+            </div>
 
-          <div class="trim-group">
-            <button type="button" class="btn btn-ghost btn-xs" id="useEndBtn" title="Set from current video time">Set</button>
-            <input type="number" id="trimEndInput" class="input input-xs" min="0" step="0.1" value="0">
-            <span class="trim-label">End</span>
-          </div>
+            <div class="trim-controls-center">
+              <button type="button" class="btn btn-secondary btn-xs trim-mark-btn" id="useStartBtn" title="Set clip start to current playhead (I)">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="3" y1="3" x2="3" y2="13"/>
+                  <polyline points="12,3.5 7,8 12,12.5"/>
+                </svg>
+                <span>Set Start</span>
+              </button>
+              <button type="button" class="btn btn-secondary btn-xs trim-mark-btn" id="useEndBtn" title="Set clip end to current playhead (O)">
+                <span>Set End</span>
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="4,3.5 9,8 4,12.5"/>
+                  <line x1="13" y1="3" x2="13" y2="13"/>
+                </svg>
+              </button>
+            </div>
 
-          <button type="button" class="btn btn-ghost btn-xs btn-intent-reset" id="trimResetBtn" title="Reset trim">Reset</button>
+            <div class="trim-controls-right">
+              <label class="trim-num-field" title="Start time in seconds">
+                <span>In</span>
+                <input type="number" id="trimStartInput" class="input input-xs" min="0" step="0.05" value="0" aria-label="Trim start seconds">
+              </label>
+              <label class="trim-num-field" title="End time in seconds">
+                <span>Out</span>
+                <input type="number" id="trimEndInput" class="input input-xs" min="0" step="0.05" value="0" aria-label="Trim end seconds">
+              </label>
+              <button type="button" class="btn btn-ghost btn-xs btn-intent-reset" id="trimResetBtn" title="Reset trim to full clip">Reset</button>
+            </div>
+          </div>
         </div>
 
         <!-- Sequence Frame Strip -->
@@ -817,26 +864,73 @@
           </div>
 
           <div class="trim-bar hidden" id="emoteTrimBar">
-            <div class="trim-group">
-              <span class="trim-label">Start</span>
-              <input type="number" id="emoteTrimStartInput" class="input input-xs" min="0" step="0.1" value="0" aria-label="Emote trim start">
-              <button type="button" class="btn btn-ghost btn-xs" id="emoteUseStartBtn" title="Set from current video time">Set</button>
+            <div class="trim-timeline-wrap">
+              <div class="trim-ruler" id="emoteTrimRuler" aria-hidden="true"></div>
+              <div class="trim-track" id="emoteTrimTrack" role="group" aria-label="Emote trim timeline">
+                <div class="trim-cut trim-cut-left" id="emoteTrimCutLeft"></div>
+                <div class="trim-cut trim-cut-right" id="emoteTrimCutRight"></div>
+                <div class="trim-selection" id="emoteTrimFill">
+                  <div class="trim-handle trim-handle-start" data-handle="start" role="slider" aria-label="Emote trim start">
+                    <span class="trim-handle-grip"></span>
+                    <span class="trim-drag-tip" id="emoteTrimStartTip">0:00.0</span>
+                  </div>
+                  <div class="trim-handle trim-handle-end" data-handle="end" role="slider" aria-label="Emote trim end">
+                    <span class="trim-handle-grip"></span>
+                    <span class="trim-drag-tip" id="emoteTrimEndTip">0:00.0</span>
+                  </div>
+                </div>
+                <div class="trim-hover-line hidden" id="emoteTrimHoverLine"></div>
+                <div class="trim-hover-tip hidden" id="emoteTrimHoverTip">0:00.0</div>
+                <div class="trim-playhead" id="emoteTrimPlayhead">
+                  <span class="trim-playhead-cap"></span>
+                </div>
+              </div>
             </div>
 
-            <div class="dual-range">
-              <div class="dual-range-track"></div>
-              <div class="dual-range-fill" id="emoteTrimFill"></div>
-              <input type="range" id="emoteTrimStartRange" min="0" max="10" step="0.05" value="0" aria-label="Emote trim start">
-              <input type="range" id="emoteTrimEndRange" min="0" max="10" step="0.05" value="10" aria-label="Emote trim end">
-            </div>
+            <div class="trim-controls-row">
+              <div class="trim-controls-left">
+                <button type="button" class="icon-btn btn-bordered trim-play-btn" id="emoteTrimPlayBtn" title="Play / Pause (Space)" aria-label="Play or pause emote preview">
+                  <svg class="icon-play" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                    <polygon points="6,4 20,12 6,20"/>
+                  </svg>
+                  <svg class="icon-pause hidden" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="4" width="4" height="16" rx="1"/>
+                    <rect x="14" y="4" width="4" height="16" rx="1"/>
+                  </svg>
+                </button>
+                <span class="trim-time-readout" id="emoteTrimPlayheadReadout">0:00.0 / 0:00.0</span>
+                <span class="trim-clip-pill" id="emoteTrimClipLen">Clip 0.0s</span>
+              </div>
 
-            <div class="trim-group">
-              <button type="button" class="btn btn-ghost btn-xs" id="emoteUseEndBtn" title="Set from current video time">Set</button>
-              <input type="number" id="emoteTrimEndInput" class="input input-xs" min="0" step="0.1" value="0" aria-label="Emote trim end">
-              <span class="trim-label" id="emoteTrimClipLen">0.0s</span>
-            </div>
+              <div class="trim-controls-center">
+                <button type="button" class="btn btn-secondary btn-xs trim-mark-btn" id="emoteUseStartBtn" title="Set emote start to current playhead (I)">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="3" y1="3" x2="3" y2="13"/>
+                    <polyline points="12,3.5 7,8 12,12.5"/>
+                  </svg>
+                  <span>Set Start</span>
+                </button>
+                <button type="button" class="btn btn-secondary btn-xs trim-mark-btn" id="emoteUseEndBtn" title="Set emote end to current playhead (O)">
+                  <span>Set End</span>
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="4,3.5 9,8 4,12.5"/>
+                    <line x1="13" y1="3" x2="13" y2="13"/>
+                  </svg>
+                </button>
+              </div>
 
-            <button type="button" class="btn btn-ghost btn-xs btn-intent-reset" id="emoteTrimResetBtn" title="Reset trim">Reset</button>
+              <div class="trim-controls-right">
+                <label class="trim-num-field" title="Start time in seconds">
+                  <span>In</span>
+                  <input type="number" id="emoteTrimStartInput" class="input input-xs" min="0" step="0.05" value="0" aria-label="Emote trim start seconds">
+                </label>
+                <label class="trim-num-field" title="End time in seconds">
+                  <span>Out</span>
+                  <input type="number" id="emoteTrimEndInput" class="input input-xs" min="0" step="0.05" value="0" aria-label="Emote trim end seconds">
+                </label>
+                <button type="button" class="btn btn-ghost btn-xs btn-intent-reset" id="emoteTrimResetBtn" title="Reset trim to full clip">Reset</button>
+              </div>
+            </div>
           </div>
 
           <div class="emote-chat-strip" id="emoteChatPreview">
@@ -1247,32 +1341,74 @@
 
       <div class="trim-editor-body">
         <div class="trim-timeline-wrap">
-          <div class="trim-filmstrip" id="trimFilmstrip"></div>
-          <div class="trim-mask trim-mask-left" id="trimMaskLeft"></div>
-          <div class="trim-mask trim-mask-right" id="trimMaskRight"></div>
+          <div class="trim-ruler" id="trimModalRuler" aria-hidden="true"></div>
+          <div class="trim-track has-filmstrip" id="trimModalTrack" role="group" aria-label="Library trim timeline">
+            <div class="trim-filmstrip" id="trimFilmstrip"></div>
+            <div class="trim-cut trim-cut-left" id="trimMaskLeft"></div>
+            <div class="trim-cut trim-cut-right" id="trimMaskRight"></div>
+            <div class="trim-selection" id="trimModalFill">
+              <div class="trim-handle trim-handle-start" data-handle="start" role="slider" aria-label="Start frame">
+                <span class="trim-handle-grip"></span>
+                <span class="trim-drag-tip" id="trimModalStartTip">#1</span>
+              </div>
+              <div class="trim-handle trim-handle-end" data-handle="end" role="slider" aria-label="End frame">
+                <span class="trim-handle-grip"></span>
+                <span class="trim-drag-tip" id="trimModalEndTip">#1</span>
+              </div>
+            </div>
+            <div class="trim-hover-line hidden" id="trimModalHoverLine"></div>
+            <div class="trim-hover-tip hidden" id="trimModalHoverTip">#1</div>
+            <div class="trim-playhead" id="trimModalPlayhead">
+              <span class="trim-playhead-cap"></span>
+            </div>
+          </div>
         </div>
 
-        <div class="trim-scrubber-row">
-          <div class="trim-nudge">
-            <span class="trim-label" id="trimStartLabel">Start #1</span>
-            <button type="button" class="btn btn-ghost btn-xs" id="trimStartDecBtn" title="Previous frame">−1</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="trimStartIncBtn" title="Next frame">+1</button>
+        <div class="trim-controls-row">
+          <div class="trim-controls-left">
+            <button type="button" class="icon-btn btn-bordered trim-play-btn" id="trimPlayBtn" title="Play / Pause (Space)" aria-label="Play or pause preview">
+              <svg class="icon-play" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                <polygon points="6,4 20,12 6,20"/>
+              </svg>
+              <svg class="icon-pause hidden" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="4" width="4" height="16" rx="1"/>
+                <rect x="14" y="4" width="4" height="16" rx="1"/>
+              </svg>
+            </button>
+            <span class="trim-time-readout" id="trimModalPlayheadReadout">#1 / 1 · 0:00.0</span>
+            <span class="trim-clip-pill" id="trimModalClipLen">0 frames</span>
           </div>
 
-          <div class="dual-range">
-            <div class="dual-range-track"></div>
-            <div class="dual-range-fill" id="trimModalFill"></div>
-            <input type="range" id="trimModalStartRange" min="0" max="1" step="1" value="0" aria-label="Start frame">
-            <input type="range" id="trimModalEndRange" min="0" max="1" step="1" value="1" aria-label="End frame">
+          <div class="trim-controls-center">
+            <button type="button" class="btn btn-secondary btn-xs trim-mark-btn" id="trimModalSetStartBtn" title="Set start frame to current playhead (I)">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="3" y1="3" x2="3" y2="13"/>
+                <polyline points="12,3.5 7,8 12,12.5"/>
+              </svg>
+              <span>Set Start</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-xs trim-mark-btn" id="trimModalSetEndBtn" title="Set end frame to current playhead (O)">
+              <span>Set End</span>
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4,3.5 9,8 4,12.5"/>
+                <line x1="13" y1="3" x2="13" y2="13"/>
+              </svg>
+            </button>
           </div>
 
-          <div class="trim-nudge">
-            <button type="button" class="btn btn-ghost btn-xs" id="trimEndDecBtn" title="Previous frame">−1</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="trimEndIncBtn" title="Next frame">+1</button>
-            <span class="trim-label" id="trimEndLabel">End #1</span>
+          <div class="trim-controls-right">
+            <div class="trim-nudge-group" title="Fine-tune start frame">
+              <span class="trim-nudge-lbl">In</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="trimStartDecBtn" title="Start −1 frame">−</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="trimStartIncBtn" title="Start +1 frame">+</button>
+            </div>
+            <div class="trim-nudge-group" title="Fine-tune end frame">
+              <span class="trim-nudge-lbl">Out</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="trimEndDecBtn" title="End −1 frame">−</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="trimEndIncBtn" title="End +1 frame">+</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs btn-intent-reset" id="trimModalResetBtn" title="Reset trim to all frames">Reset</button>
           </div>
-
-          <button type="button" class="btn btn-secondary btn-xs" id="trimPlayBtn">Play</button>
         </div>
 
         <div class="trim-save-bar">

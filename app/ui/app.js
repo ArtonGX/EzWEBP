@@ -737,24 +737,638 @@
     markDirty(false);
   }
 
-  function updateTrimFill() {
-    const sRange = $("trimStartRange");
-    const eRange = $("trimEndRange");
-    const max = parseFloat(sRange.max) || 1;
-    const s = parseFloat(sRange.value) || 0;
-    const e = parseFloat(eRange.value) || max;
-    const leftPct = Math.max(0, Math.min(100, (s / max) * 100));
-    const rightPct = Math.max(0, Math.min(100, (e / max) * 100));
-    const fill = $("trimFill");
-    fill.style.left = `${leftPct}%`;
-    fill.style.width = `${Math.max(0, rightPct - leftPct)}%`;
-    if (s >= max * 0.85) {
-      sRange.style.zIndex = "3";
-      eRange.style.zIndex = "2";
-    } else {
-      sRange.style.zIndex = "2";
-      eRange.style.zIndex = "3";
+  function formatTimelineTime(sec, includeTenths = false) {
+    const safe = Math.max(0, Number(sec) || 0);
+    const totalTenths = Math.round(safe * 10);
+    const wholeSec = includeTenths ? Math.floor(totalTenths / 10) : Math.round(safe);
+    const tenths = totalTenths % 10;
+    const mins = Math.floor(wholeSec / 60);
+    const remSec = wholeSec % 60;
+    const base = `${mins}:${String(remSec).padStart(2, "0")}`;
+    return includeTenths ? `${base}.${tenths}` : base;
+  }
+
+  function pickTimelineTickStep(duration) {
+    const dur = Math.max(0.5, Number(duration) || 1);
+    const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+    for (const s of steps) {
+      if (dur / s <= 8) return s;
     }
+    return 600;
+  }
+
+  function createTimelineTrimController(cfg) {
+    const ctrl = {
+      cfg,
+      duration: 0,
+      start: 0,
+      end: 0,
+      playhead: 0,
+      mode: "none", // "video" | "anim" | "none"
+      animPlaying: true,
+      animScrubbing: false,
+      animFrameUrl: "",
+      animInFlight: false,
+      animPendingSec: null,
+      dragMode: null,
+      lastRafTs: 0,
+      rafId: 0,
+      initialized: false,
+    };
+
+    const el = (id) => $(id);
+
+    function setPlayButtonVisual(isPlaying) {
+      const btn = el(cfg.playBtnId);
+      if (!btn) return;
+      const playIcon = btn.querySelector(".icon-play");
+      const pauseIcon = btn.querySelector(".icon-pause");
+      if (playIcon) playIcon.classList.toggle("hidden", isPlaying);
+      if (pauseIcon) pauseIcon.classList.toggle("hidden", !isPlaying);
+      btn.setAttribute("aria-pressed", String(Boolean(isPlaying)));
+    }
+
+    function flashHandle(which) {
+      const bar = el(cfg.barId);
+      if (!bar) return;
+      const h = bar.querySelector(which === "start" ? ".trim-handle-start" : ".trim-handle-end");
+      if (!h) return;
+      h.classList.remove("is-flashing");
+      void h.offsetWidth;
+      h.classList.add("is-flashing");
+      setTimeout(() => h.classList.remove("is-flashing"), 360);
+    }
+
+    function buildRuler() {
+      const ruler = el(cfg.rulerId);
+      if (!ruler) return;
+      ruler.innerHTML = "";
+      const dur = ctrl.duration;
+      if (dur <= 0) return;
+      const majorStep = pickTimelineTickStep(dur);
+      const minorDiv = majorStep <= 1 ? 2 : (majorStep === 2 ? 4 : (majorStep === 5 ? 5 : 4));
+      const minorStep = majorStep / minorDiv;
+
+      const totalMinors = Math.floor(dur / minorStep + 1e-6);
+      for (let i = 0; i <= totalMinors; i++) {
+        const t = i * minorStep;
+        if (t > dur + 1e-4) break;
+        const pct = Math.max(0, Math.min(100, (t / dur) * 100));
+        const isMajor = (i % minorDiv === 0);
+        const tick = document.createElement("span");
+        tick.className = `trim-tick ${isMajor ? "major" : "minor"}`;
+        tick.style.left = `${pct}%`;
+        ruler.appendChild(tick);
+
+        if (isMajor && pct <= 93) {
+          const lbl = document.createElement("span");
+          lbl.className = `trim-tick-label${pct <= 1 ? " is-start" : ""}`;
+          lbl.style.left = `${pct}%`;
+          lbl.textContent = formatTimelineTime(t, majorStep < 1);
+          ruler.appendChild(lbl);
+        }
+      }
+
+      // Always show final duration label cleanly right-aligned
+      const endTick = document.createElement("span");
+      endTick.className = "trim-tick major";
+      endTick.style.left = "100%";
+      ruler.appendChild(endTick);
+      const endLbl = document.createElement("span");
+      endLbl.className = "trim-tick-label is-end";
+      endLbl.style.left = "100%";
+      endLbl.textContent = formatTimelineTime(dur, dur < 10);
+      ruler.appendChild(endLbl);
+    }
+
+    function syncInputsAndBadges() {
+      const sInput = el(cfg.startInputId);
+      const eInput = el(cfg.endInputId);
+      if (sInput) sInput.value = String(Number(ctrl.start.toFixed(2)));
+      if (eInput) eInput.value = String(Number(ctrl.end.toFixed(2)));
+      const sTip = el(cfg.startTipId);
+      const eTip = el(cfg.endTipId);
+      if (sTip) sTip.textContent = formatTimelineTime(ctrl.start, true);
+      if (eTip) eTip.textContent = formatTimelineTime(ctrl.end, true);
+      const clipLenEl = el(cfg.clipLenId);
+      if (clipLenEl) {
+        const len = Math.max(0.1, ctrl.end - ctrl.start);
+        clipLenEl.textContent = `Clip ${len.toFixed(1)}s`;
+      }
+      updatePlayheadUI();
+    }
+
+    function updatePlayheadUI() {
+      const dur = Math.max(0.01, ctrl.duration);
+      const ph = Math.max(0, Math.min(ctrl.duration, ctrl.playhead));
+      const pct = (ph / dur) * 100;
+      const playheadEl = el(cfg.playheadId);
+      if (playheadEl) playheadEl.style.left = `${pct}%`;
+      const readoutEl = el(cfg.readoutId);
+      if (readoutEl) {
+        readoutEl.textContent = `${formatTimelineTime(ph, true)} / ${formatTimelineTime(ctrl.duration, true)}`;
+      }
+    }
+
+    function updateVisuals() {
+      const dur = Math.max(0.01, ctrl.duration);
+      const leftPct = Math.max(0, Math.min(100, (ctrl.start / dur) * 100));
+      const rightPct = Math.max(leftPct, Math.min(100, (ctrl.end / dur) * 100));
+      const fill = el(cfg.fillId);
+      const cutL = el(cfg.cutLeftId);
+      const cutR = el(cfg.cutRightId);
+      if (fill) {
+        fill.style.left = `${leftPct}%`;
+        fill.style.width = `${Math.max(0.6, rightPct - leftPct)}%`;
+      }
+      if (cutL) cutL.style.width = `${leftPct}%`;
+      if (cutR) cutR.style.width = `${Math.max(0, 100 - rightPct)}%`;
+      syncInputsAndBadges();
+    }
+
+    function isVisible() {
+      const bar = el(cfg.barId);
+      return Boolean(bar && !bar.classList.contains("hidden") && ctrl.duration > 0);
+    }
+
+    function flushAnimFrameFetch() {
+      if (ctrl.mode !== "anim" || ctrl.animInFlight || ctrl.animPendingSec === null) return;
+      const urlBase = cfg.getAnimFrameUrl ? cfg.getAnimFrameUrl(ctrl.animPendingSec) : "";
+      if (!urlBase) {
+        ctrl.animPendingSec = null;
+        return;
+      }
+      ctrl.animPendingSec = null;
+      ctrl.animInFlight = true;
+      const probe = new Image();
+      probe.onload = () => {
+        ctrl.animInFlight = false;
+        if (ctrl.animScrubbing && ctrl.mode === "anim") {
+          ctrl.animFrameUrl = urlBase;
+          const img = el(cfg.imageId);
+          if (img) {
+            img.src = urlBase;
+            img.setAttribute("data-src", urlBase);
+          }
+        }
+        if (ctrl.animPendingSec !== null) flushAnimFrameFetch();
+      };
+      probe.onerror = () => {
+        ctrl.animInFlight = false;
+        if (ctrl.animPendingSec !== null) flushAnimFrameFetch();
+      };
+      probe.src = urlBase;
+    }
+
+    function scrubPreviewTo(sec) {
+      const clamped = Math.max(0, Math.min(ctrl.duration, sec));
+      ctrl.playhead = clamped;
+      updatePlayheadUI();
+      if (ctrl.mode === "video") {
+        const video = el(cfg.videoId);
+        if (video && isFinite(video.duration)) {
+          video.currentTime = Math.max(0, Math.min(video.duration, clamped));
+        }
+      } else if (ctrl.mode === "anim") {
+        ctrl.animPlaying = false;
+        ctrl.animScrubbing = true;
+        setPlayButtonVisual(false);
+        ctrl.animPendingSec = clamped;
+        flushAnimFrameFetch();
+      }
+    }
+
+    function resumeAnimPlayback() {
+      if (ctrl.mode !== "anim") return;
+      ctrl.animPlaying = true;
+      ctrl.animScrubbing = false;
+      ctrl.animPendingSec = null;
+      ctrl.animFrameUrl = "";
+      ctrl.lastRafTs = performance.now();
+      if (ctrl.playhead < ctrl.start || ctrl.playhead >= ctrl.end) {
+        ctrl.playhead = ctrl.start;
+      }
+      setPlayButtonVisual(true);
+      const srcUrl = cfg.getAnimSourceUrl ? cfg.getAnimSourceUrl() : "";
+      const img = el(cfg.imageId);
+      if (img && srcUrl) {
+        img.src = srcUrl;
+        img.setAttribute("data-src", srcUrl);
+      }
+      ensureRaf();
+    }
+
+    function togglePlay() {
+      if (!isVisible()) return;
+      if (ctrl.mode === "video") {
+        const video = el(cfg.videoId);
+        if (!video) return;
+        if (video.paused) {
+          if (video.currentTime < ctrl.start || video.currentTime >= ctrl.end - 0.05) {
+            video.currentTime = ctrl.start;
+          }
+          video.play().catch(() => {});
+          setPlayButtonVisual(true);
+          ensureRaf();
+        } else {
+          video.pause();
+          setPlayButtonVisual(false);
+        }
+      } else if (ctrl.mode === "anim") {
+        if (ctrl.animPlaying) {
+          ctrl.animPlaying = false;
+          ctrl.animScrubbing = true;
+          setPlayButtonVisual(false);
+          ctrl.animPendingSec = ctrl.playhead;
+          flushAnimFrameFetch();
+        } else {
+          resumeAnimPlayback();
+        }
+      }
+    }
+
+    function getCurrentTime() {
+      if (ctrl.mode === "video") {
+        const video = el(cfg.videoId);
+        if (video && isFinite(video.duration)) {
+          return Math.max(0, Math.min(ctrl.duration, video.currentTime || 0));
+        }
+      }
+      return Math.max(0, Math.min(ctrl.duration, ctrl.playhead || 0));
+    }
+
+    function setRange(start, end, emitChange = true) {
+      const dur = Math.max(0.1, ctrl.duration);
+      let s = Math.max(0, Math.min(dur - 0.1, Number(start) || 0));
+      let e = Math.max(s + 0.1, Math.min(dur, Number(end) || dur));
+      ctrl.start = Number(s.toFixed(2));
+      ctrl.end = Number(e.toFixed(2));
+      updateVisuals();
+      if (emitChange && cfg.onChange) cfg.onChange(ctrl.start, ctrl.end);
+    }
+
+    function markStart() {
+      if (!isVisible()) return;
+      const t = getCurrentTime();
+      const dur = Math.max(0.1, ctrl.duration);
+      const s = Math.max(0, Math.min(dur - 0.1, Number(t.toFixed(2))));
+      let e = ctrl.end;
+      if (s >= e - 0.1) e = dur;
+      setRange(s, e, true);
+      flashHandle("start");
+    }
+
+    function markEnd() {
+      if (!isVisible()) return;
+      const t = getCurrentTime();
+      const dur = Math.max(0.1, ctrl.duration);
+      const e = Math.max(0.1, Math.min(dur, Number(t.toFixed(2))));
+      let s = ctrl.start;
+      if (e <= s + 0.1) s = 0;
+      setRange(s, e, true);
+      flashHandle("end");
+    }
+
+    function resetTrim() {
+      if (!isVisible()) return;
+      setRange(0, ctrl.duration, true);
+      flashHandle("start");
+      flashHandle("end");
+    }
+
+    function nudgePlayhead(delta) {
+      if (!isVisible()) return;
+      scrubPreviewTo(getCurrentTime() + delta);
+    }
+
+    function clientXToSec(clientX) {
+      const track = el(cfg.trackId);
+      if (!track || ctrl.duration <= 0) return 0;
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      return frac * ctrl.duration;
+    }
+
+    function tick(now) {
+      ctrl.rafId = 0;
+      if (!isVisible()) return;
+      if (ctrl.mode === "video") {
+        const video = el(cfg.videoId);
+        if (video && isFinite(video.duration)) {
+          if (!ctrl.dragMode) {
+            if (ctrl.end < ctrl.duration - 0.05 && video.currentTime >= ctrl.end) {
+              video.currentTime = ctrl.start;
+            }
+            ctrl.playhead = Math.max(0, Math.min(ctrl.duration, video.currentTime || 0));
+            updatePlayheadUI();
+          }
+          if (!video.paused) {
+            setPlayButtonVisual(true);
+            ctrl.rafId = requestAnimationFrame(tick);
+          } else {
+            setPlayButtonVisual(false);
+          }
+        }
+      } else if (ctrl.mode === "anim") {
+        if (ctrl.animPlaying && !ctrl.dragMode) {
+          const dt = ctrl.lastRafTs ? Math.min(0.25, (now - ctrl.lastRafTs) / 1000) : 0;
+          ctrl.lastRafTs = now;
+          const span = Math.max(0.1, ctrl.end - ctrl.start);
+          let next = ctrl.playhead + dt;
+          if (next < ctrl.start || next >= ctrl.end) {
+            next = ctrl.start + ((next - ctrl.start) % span + span) % span;
+          }
+          ctrl.playhead = next;
+          updatePlayheadUI();
+          ctrl.rafId = requestAnimationFrame(tick);
+        }
+      }
+    }
+
+    function ensureRaf() {
+      if (!ctrl.rafId && isVisible()) {
+        ctrl.lastRafTs = performance.now();
+        ctrl.rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    function configure(duration, mode) {
+      ctrl.duration = Math.max(0, Number(duration) || 0);
+      ctrl.mode = mode || "none";
+      ctrl.start = 0;
+      ctrl.end = ctrl.duration;
+      ctrl.playhead = 0;
+      ctrl.animPlaying = true;
+      ctrl.animScrubbing = false;
+      ctrl.animPendingSec = null;
+      ctrl.animFrameUrl = "";
+      ctrl.dragMode = null;
+      buildRuler();
+      updateVisuals();
+      if (mode === "video") {
+        const video = el(cfg.videoId);
+        setPlayButtonVisual(Boolean(video && !video.paused));
+      } else if (mode === "anim") {
+        setPlayButtonVisual(true);
+        ensureRaf();
+      } else {
+        setPlayButtonVisual(false);
+      }
+    }
+
+    function bind() {
+      if (ctrl.initialized) return;
+      ctrl.initialized = true;
+
+      const track = el(cfg.trackId);
+      const ruler = el(cfg.rulerId);
+      const hoverLine = el(cfg.hoverLineId);
+      const hoverTip = el(cfg.hoverTipId);
+      const startHandle = track?.querySelector(".trim-handle-start");
+      const endHandle = track?.querySelector(".trim-handle-end");
+
+      const showHover = (clientX) => {
+        if (!track || ctrl.duration <= 0 || ctrl.dragMode) return;
+        const rect = track.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+        const sec = frac * ctrl.duration;
+        if (hoverLine) {
+          hoverLine.style.left = `${frac * 100}%`;
+          hoverLine.classList.remove("hidden");
+        }
+        if (hoverTip) {
+          hoverTip.style.left = `${Math.max(4, Math.min(96, frac * 100))}%`;
+          hoverTip.textContent = formatTimelineTime(sec, true);
+          hoverTip.classList.remove("hidden");
+        }
+      };
+
+      const hideHover = () => {
+        if (hoverLine) hoverLine.classList.add("hidden");
+        if (hoverTip) hoverTip.classList.add("hidden");
+      };
+
+      const onPointerDown = (e) => {
+        if (e.button !== 0 || ctrl.duration <= 0) return;
+        e.preventDefault();
+        hideHover();
+        const handleEl = e.target.closest?.(".trim-handle");
+        if (handleEl?.dataset.handle === "start") {
+          ctrl.dragMode = "start";
+          startHandle?.classList.add("is-dragging");
+        } else if (handleEl?.dataset.handle === "end") {
+          ctrl.dragMode = "end";
+          endHandle?.classList.add("is-dragging");
+        } else {
+          ctrl.dragMode = "playhead";
+          scrubPreviewTo(clientXToSec(e.clientX));
+        }
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+      };
+
+      const onPointerMove = (e) => {
+        if (!ctrl.dragMode) {
+          showHover(e.clientX);
+          return;
+        }
+        const t = clientXToSec(e.clientX);
+        if (ctrl.dragMode === "start") {
+          const s = Math.max(0, Math.min(ctrl.end - 0.1, Number(t.toFixed(2))));
+          setRange(s, ctrl.end, true);
+          scrubPreviewTo(s);
+        } else if (ctrl.dragMode === "end") {
+          const en = Math.max(ctrl.start + 0.1, Math.min(ctrl.duration, Number(t.toFixed(2))));
+          setRange(ctrl.start, en, true);
+          scrubPreviewTo(en);
+        } else if (ctrl.dragMode === "playhead") {
+          scrubPreviewTo(t);
+        }
+      };
+
+      const onPointerUp = (e) => {
+        if (!ctrl.dragMode) return;
+        ctrl.dragMode = null;
+        startHandle?.classList.remove("is-dragging");
+        endHandle?.classList.remove("is-dragging");
+        try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+      };
+
+      if (track) {
+        track.addEventListener("pointerdown", onPointerDown);
+        track.addEventListener("pointermove", onPointerMove);
+        track.addEventListener("pointerup", onPointerUp);
+        track.addEventListener("pointercancel", onPointerUp);
+        track.addEventListener("pointerleave", hideHover);
+      }
+      if (ruler) {
+        ruler.addEventListener("pointerdown", (e) => {
+          if (e.button !== 0 || ctrl.duration <= 0) return;
+          e.preventDefault();
+          hideHover();
+          ctrl.dragMode = "playhead";
+          scrubPreviewTo(clientXToSec(e.clientX));
+          try { ruler.setPointerCapture(e.pointerId); } catch (_) {}
+        });
+        ruler.addEventListener("pointermove", onPointerMove);
+        ruler.addEventListener("pointerup", onPointerUp);
+        ruler.addEventListener("pointercancel", onPointerUp);
+        ruler.addEventListener("pointerleave", hideHover);
+      }
+
+      el(cfg.playBtnId)?.addEventListener("click", togglePlay);
+      el(cfg.useStartBtnId)?.addEventListener("click", markStart);
+      el(cfg.useEndBtnId)?.addEventListener("click", markEnd);
+      el(cfg.resetBtnId)?.addEventListener("click", resetTrim);
+
+      const syncFromInputs = () => {
+        const sVal = parseFloat(el(cfg.startInputId)?.value);
+        const eVal = parseFloat(el(cfg.endInputId)?.value);
+        setRange(Number.isFinite(sVal) ? sVal : 0, Number.isFinite(eVal) ? eVal : ctrl.duration, true);
+      };
+      el(cfg.startInputId)?.addEventListener("change", syncFromInputs);
+      el(cfg.endInputId)?.addEventListener("change", syncFromInputs);
+
+      const video = el(cfg.videoId);
+      if (video) {
+        video.addEventListener("play", () => {
+          if (ctrl.mode === "video" && isVisible()) {
+            setPlayButtonVisual(true);
+            ensureRaf();
+          }
+        });
+        video.addEventListener("pause", () => {
+          if (ctrl.mode === "video") {
+            setPlayButtonVisual(false);
+            ctrl.playhead = Math.max(0, Math.min(ctrl.duration, video.currentTime || 0));
+            updatePlayheadUI();
+          }
+        });
+        video.addEventListener("seeked", () => {
+          if (ctrl.mode === "video" && !ctrl.dragMode) {
+            ctrl.playhead = Math.max(0, Math.min(ctrl.duration, video.currentTime || 0));
+            updatePlayheadUI();
+          }
+        });
+        video.addEventListener("timeupdate", () => {
+          if (ctrl.mode !== "video" || !isVisible() || !isFinite(video.duration)) return;
+          if (ctrl.end < ctrl.duration - 0.05 && video.currentTime >= ctrl.end) {
+            video.currentTime = ctrl.start;
+          }
+          if (!ctrl.dragMode) {
+            ctrl.playhead = Math.max(0, Math.min(ctrl.duration, video.currentTime || 0));
+            updatePlayheadUI();
+          }
+        });
+        video.addEventListener("loadedmetadata", () => {
+          if (ctrl.mode === "video" && isVisible()) {
+            ctrl.playhead = Math.max(0, Math.min(ctrl.duration, video.currentTime || 0));
+            updatePlayheadUI();
+          }
+        });
+      }
+    }
+
+    return {
+      configure,
+      bind,
+      updateVisuals,
+      updatePlayheadUI,
+      togglePlay,
+      markStart,
+      markEnd,
+      resetTrim,
+      nudgePlayhead,
+      isVisible,
+      ensureRaf,
+      isAnimScrubbing: () => ctrl.mode === "anim" && ctrl.animScrubbing && Boolean(ctrl.animFrameUrl),
+      getAnimFrameUrl: () => ctrl.animFrameUrl,
+      resetAnimScrub: () => {
+        if (ctrl.mode === "anim") {
+          ctrl.animPlaying = true;
+          ctrl.animScrubbing = false;
+          ctrl.animPendingSec = null;
+          ctrl.animFrameUrl = "";
+          setPlayButtonVisual(true);
+          ensureRaf();
+        }
+      },
+      pauseAnimTick: () => {
+        if (ctrl.rafId) {
+          cancelAnimationFrame(ctrl.rafId);
+          ctrl.rafId = 0;
+        }
+      },
+    };
+  }
+
+  const mainTrimCtrl = createTimelineTrimController({
+    barId: "trimBar",
+    rulerId: "trimRuler",
+    trackId: "trimTrack",
+    cutLeftId: "trimCutLeft",
+    cutRightId: "trimCutRight",
+    fillId: "trimFill",
+    startTipId: "trimStartTip",
+    endTipId: "trimEndTip",
+    hoverLineId: "trimHoverLine",
+    hoverTipId: "trimHoverTip",
+    playheadId: "trimPlayhead",
+    playBtnId: "editorTrimPlayBtn",
+    readoutId: "trimPlayheadReadout",
+    clipLenId: "trimClipLen",
+    useStartBtnId: "useStartBtn",
+    useEndBtnId: "useEndBtn",
+    startInputId: "trimStartInput",
+    endInputId: "trimEndInput",
+    resetBtnId: "trimResetBtn",
+    videoId: "previewVideo",
+    imageId: "previewImage",
+    getAnimSourceUrl: () => state.app?.source_url || "",
+    getAnimFrameUrl: (sec) => state.app?.source
+      ? `/media/source-frame?t=${Number(sec).toFixed(3)}&v=${state.app.source_version}`
+      : "",
+    onChange: () => {
+      markDirty(false);
+    },
+  });
+
+  const emoteTrimCtrl = createTimelineTrimController({
+    barId: "emoteTrimBar",
+    rulerId: "emoteTrimRuler",
+    trackId: "emoteTrimTrack",
+    cutLeftId: "emoteTrimCutLeft",
+    cutRightId: "emoteTrimCutRight",
+    fillId: "emoteTrimFill",
+    startTipId: "emoteTrimStartTip",
+    endTipId: "emoteTrimEndTip",
+    hoverLineId: "emoteTrimHoverLine",
+    hoverTipId: "emoteTrimHoverTip",
+    playheadId: "emoteTrimPlayhead",
+    playBtnId: "emoteTrimPlayBtn",
+    readoutId: "emoteTrimPlayheadReadout",
+    clipLenId: "emoteTrimClipLen",
+    useStartBtnId: "emoteUseStartBtn",
+    useEndBtnId: "emoteUseEndBtn",
+    startInputId: "emoteTrimStartInput",
+    endInputId: "emoteTrimEndInput",
+    resetBtnId: "emoteTrimResetBtn",
+    videoId: "emotePreviewVideo",
+    imageId: "emotePreviewImg",
+    getAnimSourceUrl: () => state.emote.data?.source_url || "",
+    getAnimFrameUrl: (sec) => state.emote.data?.source
+      ? `/media/emote/source-frame?t=${Number(sec).toFixed(3)}&v=${state.emote.data.source_version}`
+      : "",
+    onChange: (s, e) => {
+      state.emote.trimStart = s;
+      state.emote.trimEnd = e;
+      updateEmote7tvFramesBadge();
+      markEmoteDirty(false);
+    },
+  });
+
+  function updateTrimFill() {
+    mainTrimCtrl.updateVisuals();
   }
 
   function getEffectiveLimitInfo() {
@@ -851,18 +1465,11 @@
     const isAnimImg = (src.kind === "gif" || src.kind === "webp") && src.is_animated;
     if ((isVideo || isAnimImg) && src.duration && src.duration > 0.2) {
       const dur = Number(src.duration.toFixed(2));
-      $("trimStartRange").max = String(dur);
-      $("trimEndRange").max = String(dur);
-      $("trimStartRange").value = "0";
-      $("trimEndRange").value = String(dur);
-      $("trimStartInput").value = "0";
-      $("trimEndInput").value = String(dur);
-      $("useStartBtn").classList.toggle("hidden", !isVideo);
-      $("useEndBtn").classList.toggle("hidden", !isVideo);
       $("trimBar").classList.remove("hidden");
-      updateTrimFill();
+      mainTrimCtrl.configure(dur, isVideo ? "video" : "anim");
     } else {
       $("trimBar").classList.add("hidden");
+      mainTrimCtrl.configure(0, "none");
     }
 
     $("animTrimField").classList.add("hidden");
@@ -1053,7 +1660,13 @@
       video.pause();
       video.classList.add("hidden");
       placeholder.classList.add("hidden");
-      img.src = state.app.source_url;
+      const targetUrl = mainTrimCtrl.isAnimScrubbing()
+        ? mainTrimCtrl.getAnimFrameUrl()
+        : state.app.source_url;
+      if (img.getAttribute("data-src") !== targetUrl) {
+        img.setAttribute("data-src", targetUrl);
+        img.src = targetUrl;
+      }
       img.classList.remove("hidden");
     }
     if (state.cropMode) {
@@ -2465,57 +3078,134 @@
 
   // ---------------- Library Trim Editor ----------------
 
+  function setTrimModalPlayVisual(isPlaying) {
+    const btn = $("trimPlayBtn");
+    if (!btn) return;
+    const playIcon = btn.querySelector(".icon-play");
+    const pauseIcon = btn.querySelector(".icon-pause");
+    if (playIcon) playIcon.classList.toggle("hidden", isPlaying);
+    if (pauseIcon) pauseIcon.classList.toggle("hidden", !isPlaying);
+    btn.setAttribute("aria-pressed", String(Boolean(isPlaying)));
+  }
+
+  function flashTrimModalHandle(which) {
+    const track = $("trimModalTrack");
+    if (!track) return;
+    const h = track.querySelector(which === "start" ? ".trim-handle-start" : ".trim-handle-end");
+    if (!h) return;
+    h.classList.remove("is-flashing");
+    void h.offsetWidth;
+    h.classList.add("is-flashing");
+    setTimeout(() => h.classList.remove("is-flashing"), 360);
+  }
+
+  function frameTimeMs(idx) {
+    const durs = state.trimMeta?.durations_ms || [];
+    let ms = 0;
+    for (let i = 0; i < idx && i < durs.length; i++) ms += (durs[i] || 100);
+    return ms;
+  }
+
+  function buildTrimModalRuler(meta) {
+    const ruler = $("trimModalRuler");
+    if (!ruler || !meta) return;
+    ruler.innerHTML = "";
+    const durs = meta.durations_ms || [];
+    const totalDur = Math.max(0.1, durs.reduce((a, b) => a + (b || 100), 0) / 1000);
+    const majorStep = pickTimelineTickStep(totalDur);
+    const minorDiv = majorStep <= 1 ? 2 : (majorStep === 2 ? 4 : 4);
+    const minorStep = majorStep / minorDiv;
+    const totalMinors = Math.floor(totalDur / minorStep + 1e-6);
+    for (let i = 0; i <= totalMinors; i++) {
+      const t = i * minorStep;
+      if (t > totalDur + 1e-4) break;
+      const pct = Math.max(0, Math.min(100, (t / totalDur) * 100));
+      const isMajor = (i % minorDiv === 0);
+      const tick = document.createElement("span");
+      tick.className = `trim-tick ${isMajor ? "major" : "minor"}`;
+      tick.style.left = `${pct}%`;
+      ruler.appendChild(tick);
+      if (isMajor && pct <= 92) {
+        const lbl = document.createElement("span");
+        lbl.className = `trim-tick-label${pct <= 1 ? " is-start" : ""}`;
+        lbl.style.left = `${pct}%`;
+        lbl.textContent = formatTimelineTime(t, majorStep < 1);
+        ruler.appendChild(lbl);
+      }
+    }
+    const endTick = document.createElement("span");
+    endTick.className = "trim-tick major";
+    endTick.style.left = "100%";
+    ruler.appendChild(endTick);
+    const endLbl = document.createElement("span");
+    endLbl.className = "trim-tick-label is-end";
+    endLbl.style.left = "100%";
+    endLbl.textContent = formatTimelineTime(totalDur, totalDur < 10);
+    ruler.appendChild(endLbl);
+  }
+
   function stopTrimPlayback() {
     state.trimPlaying = false;
     clearTimeout(state.trimPlayTimer);
     state.trimPlayTimer = null;
-    $("trimPlayBtn").textContent = "Play";
+    setTrimModalPlayVisual(false);
+  }
+
+  function updateTrimModalPlayheadUI() {
+    const meta = state.trimMeta;
+    if (!meta) return;
+    const maxIdx = Math.max(0, meta.frame_count - 1);
+    const ph = Math.max(0, Math.min(maxIdx, state.trimPlayIdx || 0));
+    const pct = maxIdx > 0 ? (ph / maxIdx) * 100 : 0;
+    const el = $("trimModalPlayhead");
+    if (el) el.style.left = `${pct}%`;
+    const readout = $("trimModalPlayheadReadout");
+    if (readout) {
+      readout.textContent = `#${ph + 1} / ${meta.frame_count} · ${formatTimelineTime(frameTimeMs(ph) / 1000, true)}`;
+    }
   }
 
   function showTrimFrame(idx) {
     const meta = state.trimMeta;
     if (!meta) return;
     const safeIdx = Math.max(0, Math.min(meta.frame_count - 1, idx));
+    state.trimPlayIdx = safeIdx;
     $("trimPreviewImg").src =
       `/media/library-frame/${safeIdx}?rel_path=${encodeURIComponent(meta.rel_path)}&t=${meta.cache_key}`;
+    updateTrimModalPlayheadUI();
   }
 
   function updateTrimModalUI(scrubFrame = null) {
     const meta = state.trimMeta;
     if (!meta) return;
     const maxIdx = Math.max(0, meta.frame_count - 1);
-    const s = state.trimStart;
-    const e = state.trimEnd;
-
-    $("trimModalStartRange").value = String(s);
-    $("trimModalEndRange").value = String(e);
-    if (maxIdx > 0 && s >= maxIdx * 0.85) {
-      $("trimModalStartRange").style.zIndex = "3";
-      $("trimModalEndRange").style.zIndex = "2";
-    } else {
-      $("trimModalStartRange").style.zIndex = "2";
-      $("trimModalEndRange").style.zIndex = "3";
-    }
+    const s = Math.max(0, Math.min(maxIdx, state.trimStart));
+    const e = Math.max(s, Math.min(maxIdx, state.trimEnd));
+    state.trimStart = s;
+    state.trimEnd = e;
 
     const leftPct = maxIdx > 0 ? (s / maxIdx) * 100 : 0;
     const rightPct = maxIdx > 0 ? (e / maxIdx) * 100 : 100;
     $("trimModalFill").style.left = `${leftPct}%`;
-    $("trimModalFill").style.width = `${Math.max(0, rightPct - leftPct)}%`;
+    $("trimModalFill").style.width = `${Math.max(1.2, rightPct - leftPct)}%`;
     $("trimMaskLeft").style.width = `${leftPct}%`;
     $("trimMaskRight").style.width = `${Math.max(0, 100 - rightPct)}%`;
 
-    const durs = meta.durations_ms;
+    const durs = meta.durations_ms || [];
     const startMs = durs.slice(0, s).reduce((a, b) => a + b, 0);
     const endMs = durs.slice(0, e + 1).reduce((a, b) => a + b, 0);
     const keptMs = endMs - startMs;
     const keptCount = e - s + 1;
 
-    $("trimStartLabel").textContent = `Start #${s + 1} (${(startMs / 1000).toFixed(1)}s)`;
-    $("trimEndLabel").textContent = `End #${e + 1} (${(endMs / 1000).toFixed(1)}s)`;
+    $("trimModalStartTip").textContent = `#${s + 1} · ${formatTimelineTime(startMs / 1000, true)}`;
+    $("trimModalEndTip").textContent = `#${e + 1} · ${formatTimelineTime(endMs / 1000, true)}`;
+    $("trimModalClipLen").textContent = `${keptCount}f · ${(keptMs / 1000).toFixed(1)}s`;
     $("trimModalSummary").textContent = `Keeping ${keptCount} of ${meta.frame_count} frames · ${(keptMs / 1000).toFixed(2)}s`;
 
     if (scrubFrame !== null) {
       showTrimFrame(scrubFrame);
+    } else {
+      updateTrimModalPlayheadUI();
     }
   }
 
@@ -2543,12 +3233,10 @@
       state.trimPlayIdx = 0;
 
       $("trimModalTitle").textContent = `Trim ${meta.name}`;
-      $("trimModalStartRange").max = String(state.trimEnd);
-      $("trimModalEndRange").max = String(state.trimEnd);
       $("trimCopyNameInput").value = `${meta.stem}_trimmed`;
       $("trimCopyExtLabel").textContent = meta.format === "gif" ? ".gif" : ".webp";
 
-      // Populate filmstrip thumbnails
+      // Populate filmstrip thumbnails and ruler
       const strip = $("trimFilmstrip");
       strip.innerHTML = "";
       (meta.filmstrip_indices || []).forEach((fIdx) => {
@@ -2558,6 +3246,7 @@
         img.src = `/media/library-frame/${fIdx}?rel_path=${encodeURIComponent(meta.rel_path)}&thumb=1&t=${meta.cache_key}`;
         strip.appendChild(img);
       });
+      buildTrimModalRuler(meta);
 
       closeLightbox();
       $("trimModal").classList.remove("hidden");
@@ -3982,62 +4671,8 @@
       renderApp(data);
     });
 
-    // Trim bar events
-    const videoEl = $("previewVideo");
-    const syncTrimFromRanges = (seekTarget = null) => {
-      let s = parseFloat($("trimStartRange").value) || 0;
-      let e = parseFloat($("trimEndRange").value) || 0;
-      if (s > e - 0.1) s = Math.max(0, e - 0.1);
-      $("trimStartRange").value = String(s.toFixed(2));
-      $("trimEndRange").value = String(e.toFixed(2));
-      $("trimStartInput").value = String(Number(s.toFixed(2)));
-      $("trimEndInput").value = String(Number(e.toFixed(2)));
-      updateTrimFill();
-      if (seekTarget !== null && state.app?.source?.kind === "video" && isFinite(videoEl.duration)) {
-        videoEl.currentTime = Math.max(0, Math.min(videoEl.duration, seekTarget));
-      }
-      markDirty(false);
-    };
-    $("trimStartRange").addEventListener("input", (e) => syncTrimFromRanges(parseFloat(e.target.value)));
-    $("trimEndRange").addEventListener("input", (e) => syncTrimFromRanges(parseFloat(e.target.value)));
-
-    videoEl.addEventListener("timeupdate", () => {
-      if ($("trimBar").classList.contains("hidden") || !isFinite(videoEl.duration)) return;
-      const st = parseFloat($("trimStartInput").value) || 0;
-      const en = parseFloat($("trimEndInput").value) || videoEl.duration;
-      if (en < videoEl.duration - 0.05 && videoEl.currentTime >= en) {
-        videoEl.currentTime = st;
-      }
-    });
-
-    const syncTrimFromInputs = () => {
-      const max = parseFloat($("trimStartRange").max) || 0;
-      let s = Math.max(0, Math.min(max, parseFloat($("trimStartInput").value) || 0));
-      let e = Math.max(s + 0.1, Math.min(max, parseFloat($("trimEndInput").value) || max));
-      $("trimStartRange").value = String(s);
-      $("trimEndRange").value = String(e);
-      updateTrimFill();
-      markDirty(false);
-    };
-    $("trimStartInput").addEventListener("change", syncTrimFromInputs);
-    $("trimEndInput").addEventListener("change", syncTrimFromInputs);
-
-    $("useStartBtn").addEventListener("click", () => {
-      const t = videoEl.currentTime || 0;
-      $("trimStartInput").value = String(Number(t.toFixed(2)));
-      syncTrimFromInputs();
-    });
-    $("useEndBtn").addEventListener("click", () => {
-      const t = videoEl.currentTime || 0;
-      $("trimEndInput").value = String(Number(t.toFixed(2)));
-      syncTrimFromInputs();
-    });
-    $("trimResetBtn").addEventListener("click", () => {
-      const max = parseFloat($("trimEndRange").max) || 0;
-      $("trimStartInput").value = "0";
-      $("trimEndInput").value = String(Number(max.toFixed(2)));
-      syncTrimFromInputs();
-    });
+    // Visual timeline trim bar events
+    mainTrimCtrl.bind();
 
     // Convert & Save
     $("convertBtn").addEventListener("click", () => handleConvert());
@@ -4473,70 +5108,8 @@
       }
     });
 
-    // Emote Maker inline trim controls
-    const emoteVideoEl = $("emotePreviewVideo");
-    const syncEmoteTrimFromRanges = (seekTarget = null) => {
-      let s = parseFloat($("emoteTrimStartRange").value) || 0;
-      let e = parseFloat($("emoteTrimEndRange").value) || 0;
-      if (s > e - 0.1) s = Math.max(0, e - 0.1);
-      state.emote.trimStart = Number(s.toFixed(2));
-      state.emote.trimEnd = Number(e.toFixed(2));
-      $("emoteTrimStartRange").value = String(state.emote.trimStart);
-      $("emoteTrimEndRange").value = String(state.emote.trimEnd);
-      $("emoteTrimStartInput").value = String(state.emote.trimStart);
-      $("emoteTrimEndInput").value = String(state.emote.trimEnd);
-      updateEmoteTrimFill();
-      updateEmote7tvFramesBadge();
-      markEmoteDirty(false);
-      if (seekTarget !== null && state.emote.data?.source?.kind === "video" && isFinite(emoteVideoEl.duration)) {
-        emoteVideoEl.currentTime = Math.max(0, Math.min(emoteVideoEl.duration, seekTarget));
-      }
-    };
-    $("emoteTrimStartRange").addEventListener("input", (e) => syncEmoteTrimFromRanges(parseFloat(e.target.value)));
-    $("emoteTrimEndRange").addEventListener("input", (e) => syncEmoteTrimFromRanges(parseFloat(e.target.value)));
-
-    emoteVideoEl.addEventListener("timeupdate", () => {
-      if (!state.emote.trimEligible || !isFinite(emoteVideoEl.duration)) return;
-      const st = state.emote.trimStart || 0;
-      const en = state.emote.trimEnd || emoteVideoEl.duration;
-      if (en < emoteVideoEl.duration - 0.05 && emoteVideoEl.currentTime >= en) {
-        emoteVideoEl.currentTime = st;
-      }
-    });
-
-    const syncEmoteTrimFromInputs = () => {
-      const max = parseFloat($("emoteTrimStartRange").max) || 0;
-      let s = Math.max(0, Math.min(max, parseFloat($("emoteTrimStartInput").value) || 0));
-      let e = Math.max(s + 0.1, Math.min(max, parseFloat($("emoteTrimEndInput").value) || max));
-      state.emote.trimStart = Number(s.toFixed(2));
-      state.emote.trimEnd = Number(e.toFixed(2));
-      $("emoteTrimStartRange").value = String(state.emote.trimStart);
-      $("emoteTrimEndRange").value = String(state.emote.trimEnd);
-      $("emoteTrimStartInput").value = String(state.emote.trimStart);
-      $("emoteTrimEndInput").value = String(state.emote.trimEnd);
-      updateEmoteTrimFill();
-      updateEmote7tvFramesBadge();
-      markEmoteDirty(false);
-    };
-    $("emoteTrimStartInput").addEventListener("change", syncEmoteTrimFromInputs);
-    $("emoteTrimEndInput").addEventListener("change", syncEmoteTrimFromInputs);
-
-    $("emoteUseStartBtn").addEventListener("click", () => {
-      const t = emoteVideoEl.currentTime || 0;
-      $("emoteTrimStartInput").value = String(Number(t.toFixed(2)));
-      syncEmoteTrimFromInputs();
-    });
-    $("emoteUseEndBtn").addEventListener("click", () => {
-      const t = emoteVideoEl.currentTime || 0;
-      $("emoteTrimEndInput").value = String(Number(t.toFixed(2)));
-      syncEmoteTrimFromInputs();
-    });
-    $("emoteTrimResetBtn").addEventListener("click", () => {
-      const max = parseFloat($("emoteTrimEndRange").max) || 0;
-      $("emoteTrimStartInput").value = "0";
-      $("emoteTrimEndInput").value = String(Number(max.toFixed(2)));
-      syncEmoteTrimFromInputs();
-    });
+    // Emote Maker visual timeline trim controls
+    emoteTrimCtrl.bind();
     $("emoteOpenFileBtn").addEventListener("click", handleEmoteOpenFile);
     $("emoteSwapFileBtn").addEventListener("click", handleEmoteOpenFile);
     $("emoteFileInput").addEventListener("change", (e) => {
@@ -4708,19 +5281,131 @@
       btn.setAttribute("aria-pressed", String(!active));
       $("trimModalStage").classList.toggle("checker", !active);
     });
-    $("trimModalStartRange").addEventListener("input", (e) => {
+    // Segra-style Library Trim Modal timeline interactions
+    (() => {
+      const track = $("trimModalTrack");
+      const ruler = $("trimModalRuler");
+      const hoverLine = $("trimModalHoverLine");
+      const hoverTip = $("trimModalHoverTip");
+      const startHandle = track?.querySelector(".trim-handle-start");
+      const endHandle = track?.querySelector(".trim-handle-end");
+      let dragMode = null;
+
+      const clientXToFrame = (clientX) => {
+        const meta = state.trimMeta;
+        if (!meta || !track) return 0;
+        const maxIdx = Math.max(0, meta.frame_count - 1);
+        const rect = track.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+        return Math.round(frac * maxIdx);
+      };
+
+      const showHover = (clientX) => {
+        const meta = state.trimMeta;
+        if (!meta || !track || dragMode) return;
+        const rect = track.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+        const idx = clientXToFrame(clientX);
+        hoverLine.style.left = `${frac * 100}%`;
+        hoverLine.classList.remove("hidden");
+        hoverTip.style.left = `${Math.max(5, Math.min(95, frac * 100))}%`;
+        hoverTip.textContent = `#${idx + 1} · ${formatTimelineTime(frameTimeMs(idx) / 1000, true)}`;
+        hoverTip.classList.remove("hidden");
+      };
+
+      const hideHover = () => {
+        hoverLine.classList.add("hidden");
+        hoverTip.classList.add("hidden");
+      };
+
+      const onDown = (e) => {
+        if (e.button !== 0 || !state.trimMeta) return;
+        e.preventDefault();
+        hideHover();
+        stopTrimPlayback();
+        const handleEl = e.target.closest?.(".trim-handle");
+        const fIdx = clientXToFrame(e.clientX);
+        if (handleEl?.dataset.handle === "start") {
+          dragMode = "start";
+          startHandle?.classList.add("is-dragging");
+          state.trimStart = Math.min(state.trimEnd, fIdx);
+          updateTrimModalUI(state.trimStart);
+        } else if (handleEl?.dataset.handle === "end") {
+          dragMode = "end";
+          endHandle?.classList.add("is-dragging");
+          state.trimEnd = Math.max(state.trimStart, fIdx);
+          updateTrimModalUI(state.trimEnd);
+        } else {
+          dragMode = "playhead";
+          showTrimFrame(fIdx);
+        }
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+      };
+
+      const onMove = (e) => {
+        if (!dragMode) {
+          showHover(e.clientX);
+          return;
+        }
+        const fIdx = clientXToFrame(e.clientX);
+        if (dragMode === "start") {
+          state.trimStart = Math.max(0, Math.min(state.trimEnd, fIdx));
+          updateTrimModalUI(state.trimStart);
+        } else if (dragMode === "end") {
+          const maxIdx = Math.max(0, (state.trimMeta?.frame_count || 1) - 1);
+          state.trimEnd = Math.max(state.trimStart, Math.min(maxIdx, fIdx));
+          updateTrimModalUI(state.trimEnd);
+        } else if (dragMode === "playhead") {
+          showTrimFrame(fIdx);
+        }
+      };
+
+      const onUp = (e) => {
+        if (!dragMode) return;
+        dragMode = null;
+        startHandle?.classList.remove("is-dragging");
+        endHandle?.classList.remove("is-dragging");
+        try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+      };
+
+      [track, ruler].forEach((node) => {
+        if (!node) return;
+        node.addEventListener("pointerdown", onDown);
+        node.addEventListener("pointermove", onMove);
+        node.addEventListener("pointerup", onUp);
+        node.addEventListener("pointercancel", onUp);
+        node.addEventListener("pointerleave", hideHover);
+      });
+    })();
+
+    $("trimModalSetStartBtn").addEventListener("click", () => {
+      if (!state.trimMeta) return;
       stopTrimPlayback();
-      let s = parseInt(e.target.value, 10) || 0;
-      if (s > state.trimEnd) s = state.trimEnd;
-      state.trimStart = s;
-      updateTrimModalUI(s);
+      const maxIdx = Math.max(0, state.trimMeta.frame_count - 1);
+      const cur = Math.max(0, Math.min(maxIdx, state.trimPlayIdx || 0));
+      state.trimStart = cur;
+      if (state.trimStart > state.trimEnd) state.trimEnd = maxIdx;
+      updateTrimModalUI(state.trimStart);
+      flashTrimModalHandle("start");
     });
-    $("trimModalEndRange").addEventListener("input", (e) => {
+    $("trimModalSetEndBtn").addEventListener("click", () => {
+      if (!state.trimMeta) return;
       stopTrimPlayback();
-      let end = parseInt(e.target.value, 10) || 0;
-      if (end < state.trimStart) end = state.trimStart;
-      state.trimEnd = end;
-      updateTrimModalUI(end);
+      const maxIdx = Math.max(0, state.trimMeta.frame_count - 1);
+      const cur = Math.max(0, Math.min(maxIdx, state.trimPlayIdx || 0));
+      state.trimEnd = cur;
+      if (state.trimEnd < state.trimStart) state.trimStart = 0;
+      updateTrimModalUI(state.trimEnd);
+      flashTrimModalHandle("end");
+    });
+    $("trimModalResetBtn").addEventListener("click", () => {
+      if (!state.trimMeta) return;
+      stopTrimPlayback();
+      state.trimStart = 0;
+      state.trimEnd = Math.max(0, state.trimMeta.frame_count - 1);
+      updateTrimModalUI(0);
+      flashTrimModalHandle("start");
+      flashTrimModalHandle("end");
     });
     $("trimStartDecBtn").addEventListener("click", () => {
       stopTrimPlayback();
@@ -4748,8 +5433,10 @@
         stopTrimPlayback();
       } else {
         state.trimPlaying = true;
-        state.trimPlayIdx = state.trimStart;
-        $("trimPlayBtn").textContent = "Pause";
+        if (state.trimPlayIdx < state.trimStart || state.trimPlayIdx >= state.trimEnd) {
+          state.trimPlayIdx = state.trimStart;
+        }
+        setTrimModalPlayVisual(true);
         stepTrimPlayback();
       }
     });
@@ -4900,10 +5587,61 @@
         }
         return;
       }
-      if (!typing && !$("trimModal").classList.contains("hidden") && e.code === "Space") {
-        e.preventDefault();
-        $("trimPlayBtn").click();
-        return;
+      if (!typing && !$("trimModal").classList.contains("hidden")) {
+        if (e.code === "Space") {
+          e.preventDefault();
+          $("trimPlayBtn").click();
+          return;
+        }
+        if (e.code === "KeyI") {
+          e.preventDefault();
+          $("trimModalSetStartBtn").click();
+          return;
+        }
+        if (e.code === "KeyO") {
+          e.preventDefault();
+          $("trimModalSetEndBtn").click();
+          return;
+        }
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          stopTrimPlayback();
+          const step = e.shiftKey ? 5 : 1;
+          const delta = e.key === "ArrowLeft" ? -step : step;
+          showTrimFrame((state.trimPlayIdx || 0) + delta);
+          return;
+        }
+      }
+      if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const modalOpen = Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+        const activeTrim = !modalOpen && state.activeNav === "converter" && state.viewMode === "source" && mainTrimCtrl.isVisible()
+          ? mainTrimCtrl
+          : (!modalOpen && state.activeNav === "emote" && state.emote.viewTab === "preview" && !state.emote.cropMode && emoteTrimCtrl.isVisible()
+            ? emoteTrimCtrl
+            : null);
+        if (activeTrim) {
+          if (e.code === "Space") {
+            e.preventDefault();
+            activeTrim.togglePlay();
+            return;
+          }
+          if (e.code === "KeyI") {
+            e.preventDefault();
+            activeTrim.markStart();
+            return;
+          }
+          if (e.code === "KeyO") {
+            e.preventDefault();
+            activeTrim.markEnd();
+            return;
+          }
+          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            e.preventDefault();
+            const step = e.shiftKey ? 0.5 : 0.1;
+            activeTrim.nudgePlayhead(e.key === "ArrowLeft" ? -step : step);
+            return;
+          }
+        }
       }
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         if (state.activeNav === "converter" && state.app?.source) {
@@ -5330,24 +6068,7 @@
   }
 
   function updateEmoteTrimFill() {
-    const sRange = $("emoteTrimStartRange");
-    const eRange = $("emoteTrimEndRange");
-    const max = parseFloat(sRange.max) || 1;
-    const s = parseFloat(sRange.value) || 0;
-    const e = parseFloat(eRange.value) || max;
-    const leftPct = Math.max(0, Math.min(100, (s / max) * 100));
-    const rightPct = Math.max(0, Math.min(100, (e / max) * 100));
-    const fill = $("emoteTrimFill");
-    fill.style.left = `${leftPct}%`;
-    fill.style.width = `${Math.max(0, rightPct - leftPct)}%`;
-    if (s >= max * 0.85) {
-      sRange.style.zIndex = "3";
-      eRange.style.zIndex = "2";
-    } else {
-      sRange.style.zIndex = "2";
-      eRange.style.zIndex = "3";
-    }
-    $("emoteTrimClipLen").textContent = `${Math.max(0.1, e - s).toFixed(1)}s`;
+    emoteTrimCtrl.updateVisuals();
   }
 
   function initEmoteTrimForSource(src) {
@@ -5358,20 +6079,13 @@
       state.emote.trimEligible = true;
       state.emote.trimStart = 0;
       state.emote.trimEnd = dur;
-      $("emoteTrimStartRange").max = String(dur);
-      $("emoteTrimEndRange").max = String(dur);
-      $("emoteTrimStartRange").value = "0";
-      $("emoteTrimEndRange").value = String(dur);
-      $("emoteTrimStartInput").value = "0";
-      $("emoteTrimEndInput").value = String(dur);
-      $("emoteUseStartBtn").classList.toggle("hidden", !isVideo);
-      $("emoteUseEndBtn").classList.toggle("hidden", !isVideo);
-      updateEmoteTrimFill();
+      emoteTrimCtrl.configure(dur, isVideo ? "video" : "anim");
     } else {
       state.emote.trimEligible = false;
       state.emote.trimStart = 0;
       state.emote.trimEnd = 0;
       $("emoteTrimBar").classList.add("hidden");
+      emoteTrimCtrl.configure(0, "none");
     }
   }
 
@@ -5675,6 +6389,11 @@
       "hidden",
       !(state.emote.trimEligible && state.emote.viewTab === "preview")
     );
+    if (state.emote.trimEligible && state.emote.viewTab === "preview") {
+      emoteTrimCtrl.ensureRaf();
+    } else {
+      emoteTrimCtrl.pauseAnimTick();
+    }
 
     // Live preview box scaled nicely to target W/H aspect ratio
     const canvasRect = $("emoteCanvas").getBoundingClientRect();
@@ -5716,7 +6435,10 @@
       pVid.classList.add("hidden");
       rImg.classList.add("hidden");
       applyMediaCropTransform(pImg, src.width, src.height, previewCrop, boxW, boxH, previewFit);
-      setMediaSrcIfChanged(pImg, data.source_url);
+      const emoteSrcUrl = emoteTrimCtrl.isAnimScrubbing()
+        ? emoteTrimCtrl.getAnimFrameUrl()
+        : data.source_url;
+      setMediaSrcIfChanged(pImg, emoteSrcUrl);
       pImg.classList.remove("hidden");
     }
 

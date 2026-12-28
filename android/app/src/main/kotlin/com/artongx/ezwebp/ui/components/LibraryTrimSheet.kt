@@ -23,13 +23,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.RangeSlider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,6 +42,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.artongx.ezwebp.ui.TrimSheetState
 import com.artongx.ezwebp.ui.theme.EzTheme
+import kotlinx.coroutines.delay
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -55,6 +57,18 @@ fun LibraryTrimSheet(
     val ez = EzTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var previewIndex by remember(state.frames.size) { mutableIntStateOf(state.startIdx) }
+    var isPlaying by remember(state.frames.size) { mutableStateOf(false) }
+
+    LaunchedEffect(isPlaying, state.startIdx, state.endIdx, state.frames.size) {
+        if (!isPlaying || state.frames.isEmpty()) return@LaunchedEffect
+        val s = state.startIdx.coerceIn(0, state.frames.lastIndex)
+        val e = state.endIdx.coerceIn(s, state.frames.lastIndex)
+        if (previewIndex < s || previewIndex > e) previewIndex = s
+        while (true) {
+            delay(90L)
+            previewIndex = if (previewIndex >= e) s else previewIndex + 1
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = { if (!state.isSaving) onDismiss() },
@@ -84,9 +98,9 @@ fun LibraryTrimSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 16.dp)
+                .padding(horizontal = 20.dp, vertical = 14.dp)
                 .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -115,12 +129,18 @@ fun LibraryTrimSheet(
                     }
                 }
             } else if (state.frames.isNotEmpty()) {
+                val maxIdx = max(1, state.frames.lastIndex)
                 val safeIdx = previewIndex.coerceIn(0, state.frames.lastIndex)
                 val bmp = state.frames[safeIdx]
+                val realStart = state.sourceIndices.getOrElse(state.startIdx) { state.startIdx }
+                val realEnd = state.sourceIndices.getOrElse(state.endIdx) { state.endIdx }
+                val realCurrent = state.sourceIndices.getOrElse(safeIdx) { safeIdx }
+                val realTotal = if (state.totalSourceFrames > 0) state.totalSourceFrames else state.frames.size
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp)
+                        .height(210.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(ez.bg)
                         .border(1.dp, ez.border, RoundedCornerShape(12.dp)),
@@ -134,49 +154,65 @@ fun LibraryTrimSheet(
                     )
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val realStart = state.sourceIndices.getOrElse(state.startIdx) { state.startIdx }
-                    val realEnd = state.sourceIndices.getOrElse(state.endIdx) { state.endIdx }
-                    val realTotal = if (state.totalSourceFrames > 0) state.totalSourceFrames else state.frames.size
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "Start: #${realStart + 1}",
-                            fontSize = 12.sp,
-                            color = ez.inkSecondary,
-                        )
-                        Text(
-                            text = "Keeping ${realEnd - realStart + 1} of $realTotal frames",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = ez.fresh,
-                        )
-                        Text(
-                            text = "End: #${realEnd + 1}",
-                            fontSize = 12.sp,
-                            color = ez.inkSecondary,
-                        )
-                    }
-
-                    RangeSlider(
-                        value = state.startIdx.toFloat()..state.endIdx.toFloat(),
-                        onValueChange = { range ->
-                            val s = range.start.roundToInt().coerceIn(0, state.frames.lastIndex - 1)
-                            val e = range.endInclusive.roundToInt().coerceIn(s + 1, state.frames.lastIndex)
-                            previewIndex = if (s != state.startIdx) s else e
-                            onRangeChange(s, e)
-                        },
-                        valueRange = 0f..state.frames.lastIndex.toFloat(),
-                        enabled = !state.isSaving,
-                        colors = SliderDefaults.colors(
-                            thumbColor = ez.fresh,
-                            activeTrackColor = ez.fresh,
-                            inactiveTrackColor = ez.surfaceHover,
-                        ),
+                // Frame readout above timeline
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Frame #${realCurrent + 1} / $realTotal",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = ez.inkSecondary,
+                    )
+                    Text(
+                        text = "Keeping ${realEnd - realStart + 1} frames (#${realStart + 1}–#${realEnd + 1})",
+                        fontSize = 11.5.sp,
+                        color = ez.muted,
                     )
                 }
+
+                // Same Segra-style visual timeline used in the Editor
+                val frameStepSec = 0.1
+                val virtualDur = maxIdx * frameStepSec
+                TrimTimeline(
+                    durationSec = virtualDur,
+                    trimStartSec = state.startIdx * frameStepSec,
+                    trimEndSec = state.endIdx * frameStepSec,
+                    playheadSec = safeIdx * frameStepSec,
+                    isPlaying = isPlaying,
+                    onTrimRangeChange = { sSec, eSec, scrubbedSec, _ ->
+                        isPlaying = false
+                        val sIdx = (sSec / frameStepSec).roundToInt().coerceIn(0, state.frames.lastIndex - 1)
+                        val eIdx = (eSec / frameStepSec).roundToInt().coerceIn(sIdx + 1, state.frames.lastIndex)
+                        previewIndex = (scrubbedSec / frameStepSec).roundToInt().coerceIn(0, state.frames.lastIndex)
+                        onRangeChange(sIdx, eIdx)
+                    },
+                    onScrub = { sec, _ ->
+                        isPlaying = false
+                        previewIndex = (sec / frameStepSec).roundToInt().coerceIn(0, state.frames.lastIndex)
+                    },
+                    onTogglePlay = {
+                        isPlaying = !isPlaying
+                    },
+                    onSetStartAtPlayhead = {
+                        isPlaying = false
+                        val cur = safeIdx.coerceIn(0, state.frames.lastIndex - 1)
+                        val newEnd = if (cur >= state.endIdx) state.frames.lastIndex else state.endIdx
+                        onRangeChange(cur, newEnd)
+                    },
+                    onSetEndAtPlayhead = {
+                        isPlaying = false
+                        val cur = safeIdx.coerceIn(1, state.frames.lastIndex)
+                        val newStart = if (cur <= state.startIdx) 0 else state.startIdx
+                        onRangeChange(newStart, cur)
+                    },
+                    onReset = {
+                        isPlaying = false
+                        previewIndex = 0
+                        onRangeChange(0, state.frames.lastIndex)
+                    },
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -188,7 +224,10 @@ fun LibraryTrimSheet(
                             .clip(RoundedCornerShape(10.dp))
                             .background(ez.surfaceSubtle)
                             .border(1.dp, ez.borderStrong, RoundedCornerShape(10.dp))
-                            .clickable(enabled = !state.isSaving) { onSave(true) }
+                            .clickable(enabled = !state.isSaving) {
+                                isPlaying = false
+                                onSave(true)
+                            }
                             .padding(vertical = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -199,7 +238,10 @@ fun LibraryTrimSheet(
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .background(ez.primary)
-                            .clickable(enabled = !state.isSaving) { onSave(false) }
+                            .clickable(enabled = !state.isSaving) {
+                                isPlaying = false
+                                onSave(false)
+                            }
                             .padding(vertical = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {

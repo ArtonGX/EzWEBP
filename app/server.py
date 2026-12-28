@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import io
 import json
 import mimetypes
@@ -102,7 +103,73 @@ class AppState:
         self.jobs: dict[str, dict] = {}
         self._job_cancel_events: dict[str, threading.Event] = {}
         self.thumb_cache: dict[tuple[str, int], bytes] = {}
+        self._anim_timeline_cache: dict[tuple[str, int, int], list[float]] = {}
+        self._anim_frame_cache: dict[tuple[str, int, int, int, int], bytes] = {}
         self._capabilities: Optional[dict] = None
+
+    def render_animated_frame_at_time(
+        self,
+        path: str | Path,
+        t_sec: float,
+        max_dim: int = 960,
+    ) -> bytes:
+        """Render the frame of an animated GIF/WebP (or image) at timestamp `t_sec` as WebP bytes."""
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError("Source file not found.")
+        stat = p.stat()
+        tl_key = (str(p), stat.st_mtime_ns, stat.st_size)
+
+        with self.lock:
+            end_times = self._anim_timeline_cache.get(tl_key)
+
+        if end_times is None:
+            computed: list[float] = []
+            running = 0.0
+            with Image.open(p) as im:
+                n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+                for idx in range(n_frames):
+                    if n_frames > 1:
+                        im.seek(idx)
+                    raw_dur = im.info.get("duration", 100)
+                    dur_ms = max(20, int(raw_dur) if raw_dur else 100)
+                    running += dur_ms / 1000.0
+                    computed.append(running)
+            end_times = computed or [0.1]
+            with self.lock:
+                if len(self._anim_timeline_cache) >= 8:
+                    self._anim_timeline_cache.pop(next(iter(self._anim_timeline_cache)), None)
+                self._anim_timeline_cache[tl_key] = end_times
+
+        safe_t = max(0.0, float(t_sec))
+        total_dur = end_times[-1] if end_times else 0.0
+        if total_dur > 0 and safe_t >= total_dur:
+            frame_idx = len(end_times) - 1
+        else:
+            frame_idx = min(len(end_times) - 1, bisect.bisect_right(end_times, safe_t))
+
+        safe_max = max(0, int(max_dim or 0))
+        frame_key = (str(p), stat.st_mtime_ns, stat.st_size, frame_idx, safe_max)
+        with self.lock:
+            cached = self._anim_frame_cache.get(frame_key)
+        if cached is not None:
+            return cached
+
+        with Image.open(p) as im:
+            n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+            im.seek(max(0, min(frame_idx, n_frames - 1)))
+            frame = im.copy().convert("RGBA")
+        if safe_max > 0 and max(frame.size) > safe_max:
+            frame.thumbnail((safe_max, safe_max), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        frame.save(buf, format="WEBP", quality=75, method=1)
+        frame.close()
+        data = buf.getvalue()
+        with self.lock:
+            if len(self._anim_frame_cache) >= 48:
+                self._anim_frame_cache.pop(next(iter(self._anim_frame_cache)), None)
+            self._anim_frame_cache[frame_key] = data
+        return data
 
     def get_capabilities(self) -> dict:
         if self._capabilities is None:
@@ -775,6 +842,33 @@ def _make_handler(state: AppState):
                 self._serve_file_with_range(src.path, ctype)
                 return
 
+            if path == "/media/emote/source-frame":
+                with state.lock:
+                    src = state.emote_source
+                if not src or not os.path.isfile(src.path):
+                    self._send_error_json("No emote source loaded.", 404)
+                    return
+                try:
+                    t_sec = max(0.0, float(qs.get("t", ["0"])[0] or "0"))
+                except ValueError:
+                    t_sec = 0.0
+                try:
+                    data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=960)
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                return
+
             if path == "/media/emote/output":
                 with state.lock:
                     out = state.emote_output
@@ -920,6 +1014,33 @@ def _make_handler(state: AppState):
                         safe_name = f"{(safe_stem or 'original')[:80]}{ext}"
                     dl_name = safe_name[:96] if safe_name else Path(src.path).name
                 self._serve_file_with_range(src.path, ctype, download_name=dl_name)
+                return
+
+            if path == "/media/source-frame":
+                with state.lock:
+                    src = state.source
+                if not src or not os.path.isfile(src.path):
+                    self._send_error_json("No source loaded.", 404)
+                    return
+                try:
+                    t_sec = max(0.0, float(qs.get("t", ["0"])[0] or "0"))
+                except ValueError:
+                    t_sec = 0.0
+                try:
+                    data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=960)
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
                 return
 
             if path == "/media/output":

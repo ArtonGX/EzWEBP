@@ -309,6 +309,51 @@ object ConvertMath {
         return String.format(Locale.US, "%d:%02d", m, s)
     }
 
+    fun formatTimelineTime(sec: Double, showTenths: Boolean = false): String {
+        val safe = max(0.0, sec)
+        val totalTenths = (safe * 10.0).roundToInt()
+        val wholeSec = if (showTenths) totalTenths / 10 else safe.roundToInt()
+        val tenths = totalTenths % 10
+        val mins = wholeSec / 60
+        val rem = wholeSec % 60
+        return if (showTenths) {
+            String.format(Locale.US, "%d:%02d.%d", mins, rem, tenths)
+        } else {
+            String.format(Locale.US, "%d:%02d", mins, rem)
+        }
+    }
+
+    fun timelineTickInterval(durationSec: Double): Double {
+        val dur = max(0.5, durationSec)
+        val steps = doubleArrayOf(0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0)
+        for (step in steps) {
+            if (dur / step <= 6.0) return step
+        }
+        return 600.0
+    }
+
+    fun markTrimStart(
+        playheadSec: Double,
+        currentEndSec: Double,
+        durationSec: Double,
+    ): Pair<Double, Double> {
+        val dur = max(0.1, durationSec)
+        val s = ((playheadSec * 100.0).roundToInt() / 100.0).coerceIn(0.0, max(0.0, dur - 0.1))
+        val e = if (s >= currentEndSec - 0.1) dur else currentEndSec.coerceIn(s + 0.1, dur)
+        return s to e
+    }
+
+    fun markTrimEnd(
+        playheadSec: Double,
+        currentStartSec: Double,
+        durationSec: Double,
+    ): Pair<Double, Double> {
+        val dur = max(0.1, durationSec)
+        val e = ((playheadSec * 100.0).roundToInt() / 100.0).coerceIn(min(dur, 0.1), dur)
+        val s = if (e <= currentStartSec + 0.1) 0.0 else currentStartSec.coerceIn(0.0, max(0.0, e - 0.1))
+        return s to e
+    }
+
     fun formatFps(fps: Double): String {
         if (fps <= 0.0) return "—"
         return if (kotlin.math.abs(fps - fps.roundToInt()) < 0.05) {

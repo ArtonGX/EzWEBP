@@ -667,7 +667,7 @@ private fun LibraryCard(
                 SmallCardIcon(Icons.Rounded.ContentCopy, "Copy", ez.inkSecondary, onCopy)
                 SmallCardIcon(Icons.Rounded.Edit, "Open in Editor", ez.fresh, onEdit)
                 if (item.isAnimated) {
-                    SmallCardIcon(Icons.Rounded.ContentCut, "Trim", ez.accent, onTrim)
+                    SmallCardIcon(Icons.Rounded.ContentCut, "Trim", ez.fresh, onTrim)
                 }
                 Box {
                     SmallCardIcon(Icons.Rounded.MoreVert, "More", ez.muted) { menuExpanded = true }

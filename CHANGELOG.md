@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.0
+### What's New
+- **Visual Trim Timeline Everywhere (Windows & Android)**: Upgraded **Converter**, **Emote Maker**, and **Library Trim** on both platforms to a unified timeline with a time ruler, dimmed hatched cut-out zones, bold draggable trim brackets, scrubbable high-contrast vertical playhead cursor, Play/Pause, **`Set Start`** / **`Set End`** at playhead, live `Clip` duration pill, frame-accurate animated GIF/WebP scrubbing, and keyboard shortcuts (`Space`, `I`, `O`, `←`/`→`).
+- **Unified EzWEBP Emerald Color System (Windows & Android)**: Reworked and aligned every theme token hex-for-hex across Editor, Library, Emote Maker, and Trim Timeline to match the brand logo across Dark and Light themes.
+- **Smooth Android Timeline Scrubbing**: Replaced gesture-cancelling drag handlers with a continuous 1:1 touch loop and a conflated decode queue (`OPTION_CLOSEST_SYNC` during drag, exact `OPTION_CLOSEST` on release).
+- **Cross-Platform Benchmarks**: Added real measured Windows vs. Android launch and conversion benchmarks to `README.md`.
+
 ## v1.5.0
 ### What's New
 - **Discord Upload Limit Presets (Windows & Android)**: Choose your Discord plan at startup or in **Settings** (`Non-Nitro · 20 MB`, `Nitro Basic · 50 MB`, `Full Nitro · 1 GB`, or `No limit`) to automatically optimize quality, dimensions, and frame rate to stay under your limit. Shows the active limit above **Convert** with a 1-click **No limit** override for any clip.

@@ -97,6 +97,9 @@ data class EzUiState(
     val sourceFiles: List<File> = emptyList(),
     val mediaInfo: MediaInfo? = null,
     val sourcePreviewBitmap: Bitmap? = null,
+    val playheadSec: Double = 0.0,
+    val isPlayingPreview: Boolean = false,
+    val isScrubbedFrame: Boolean = false,
     val options: ConvertOptions = ConvertOptions(),
     val activePreset: OptimizePreset? = OptimizePreset.BALANCED,
     val cropActive: Boolean = false,
@@ -152,6 +155,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingUpdateApk: File? = null
     private var convertJob: Job? = null
     private var fetchJob: Job? = null
+    private var scrubJob: Job? = null
+    private var pendingScrubRequest: Pair<Double, Boolean>? = null
+    private var playPreviewJob: Job? = null
     private var activeConvertOutFile: File? = null
     private var retryFetchAfterXSignIn: Boolean = false
 
@@ -266,6 +272,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setTab(tab: AppTab) {
+        if (tab != AppTab.EDITOR) stopPreviewPlayback()
         _state.update { it.copy(activeTab = tab) }
         if (tab == AppTab.LIBRARY) refreshLibrary()
     }
@@ -701,6 +708,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sourceFiles = list,
                         mediaInfo = info,
                         sourcePreviewBitmap = thumb,
+                        playheadSec = 0.0,
+                        isPlayingPreview = info.kind == MediaKind.ANIMATED_WEBP || info.kind == MediaKind.ANIMATED_GIF,
+                        isScrubbedFrame = false,
                         options = ConvertOptions(
                             outputFormat = defaultFmt,
                             quality = 75,
@@ -734,12 +744,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetEditor() {
+        stopPreviewPlayback()
         val editing = _state.value.editingLibraryItem
         _state.update {
             it.copy(
                 sourceFiles = emptyList(),
                 mediaInfo = null,
                 sourcePreviewBitmap = null,
+                playheadSec = 0.0,
+                isPlayingPreview = false,
+                isScrubbedFrame = false,
                 cropActive = false,
                 convertResult = null,
                 convertError = null,
@@ -765,6 +779,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleCropMode() {
         val info = _state.value.mediaInfo ?: return
+        stopPreviewPlayback()
         _state.update { s ->
             val nextActive = !s.cropActive
             val nextCrop = s.options.crop ?: CropRect(0, 0, info.width, info.height)
@@ -880,20 +895,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(outputFolder = folder) }
     }
 
-    fun scrubVideoPreview(sec: Double) {
+    fun scrubVideoPreview(sec: Double, exact: Boolean = true) {
         val info = _state.value.mediaInfo ?: return
-        if (info.kind != MediaKind.VIDEO) return
         val file = _state.value.sourceFiles.firstOrNull() ?: return
-        viewModelScope.launch {
-            val bmp = MediaConverter.extractPreviewFrame(file, (sec * 1000.0).toLong())
-            if (bmp != null) {
-                _state.update { it.copy(sourcePreviewBitmap = bmp) }
+        val safeSec = sec.coerceIn(0.0, info.durationSec.coerceAtLeast(0.1))
+        playPreviewJob?.cancel()
+        playPreviewJob = null
+        _state.update {
+            it.copy(
+                playheadSec = safeSec,
+                isPlayingPreview = false,
+                isScrubbedFrame = true,
+            )
+        }
+        if (info.kind == MediaKind.IMAGE_SEQUENCE) return
+        // Conflated decode queue: never cancel in-flight decodes on every touch event,
+        // just overwrite the pending target so frames stream live under the finger.
+        pendingScrubRequest = safeSec to exact
+        if (scrubJob?.isActive != true) {
+            scrubJob = viewModelScope.launch {
+                while (true) {
+                    val req = pendingScrubRequest ?: break
+                    pendingScrubRequest = null
+                    val (reqSec, reqExact) = req
+                    val bmp = MediaConverter.extractPreviewFrame(
+                        file = file,
+                        timeMs = (reqSec * 1000.0).toLong(),
+                        exact = reqExact,
+                    )
+                    if (bmp != null) {
+                        _state.update { it.copy(sourcePreviewBitmap = bmp) }
+                    }
+                }
             }
         }
     }
 
+    fun setTrimRange(startSec: Double, endSec: Double, scrubbedSec: Double, exact: Boolean = true) {
+        _state.update { s ->
+            s.copy(
+                savedLibraryItem = null,
+                options = s.options.copy(trimStartSec = startSec, trimEndSec = endSec),
+            )
+        }
+        scrubVideoPreview(scrubbedSec, exact = exact)
+    }
+
+    fun setTrimStartAtPlayhead() {
+        val s = _state.value
+        val info = s.mediaInfo ?: return
+        val dur = info.durationSec.coerceAtLeast(0.1)
+        val curEnd = (s.options.trimEndSec ?: dur).coerceIn(0.1, dur)
+        val (newStart, newEnd) = ConvertMath.markTrimStart(s.playheadSec, curEnd, dur)
+        _state.update {
+            it.copy(
+                savedLibraryItem = null,
+                options = it.options.copy(trimStartSec = newStart, trimEndSec = newEnd),
+            )
+        }
+        showToast("Start set to ${ConvertMath.formatTimelineTime(newStart, true)}")
+    }
+
+    fun setTrimEndAtPlayhead() {
+        val s = _state.value
+        val info = s.mediaInfo ?: return
+        val dur = info.durationSec.coerceAtLeast(0.1)
+        val curStart = s.options.trimStartSec.coerceIn(0.0, dur)
+        val (newStart, newEnd) = ConvertMath.markTrimEnd(s.playheadSec, curStart, dur)
+        _state.update {
+            it.copy(
+                savedLibraryItem = null,
+                options = it.options.copy(trimStartSec = newStart, trimEndSec = newEnd),
+            )
+        }
+        showToast("End set to ${ConvertMath.formatTimelineTime(newEnd, true)}")
+    }
+
+    fun resetTrim() {
+        val info = _state.value.mediaInfo ?: return
+        val dur = info.durationSec.coerceAtLeast(0.1)
+        _state.update {
+            it.copy(
+                savedLibraryItem = null,
+                options = it.options.copy(trimStartSec = 0.0, trimEndSec = dur),
+            )
+        }
+    }
+
+    fun togglePreviewPlayback() {
+        val s = _state.value
+        val info = s.mediaInfo ?: return
+        if (!info.isAnimated || info.durationSec <= 0.25) return
+        if (s.isPlayingPreview) {
+            stopPreviewPlayback()
+            if (info.kind == MediaKind.ANIMATED_WEBP || info.kind == MediaKind.ANIMATED_GIF) {
+                scrubVideoPreview(s.playheadSec)
+            }
+            return
+        }
+        val file = s.sourceFiles.firstOrNull() ?: return
+        val dur = info.durationSec
+        val start = s.options.trimStartSec.coerceIn(0.0, dur)
+        val end = (s.options.trimEndSec ?: dur).coerceIn(start + 0.1, dur)
+        val initialPlayhead = if (s.playheadSec < start || s.playheadSec >= end - 0.05) start else s.playheadSec
+
+        playPreviewJob?.cancel()
+        scrubJob?.cancel()
+        _state.update {
+            it.copy(
+                isPlayingPreview = true,
+                isScrubbedFrame = if (info.kind == MediaKind.VIDEO) it.isScrubbedFrame else false,
+                playheadSec = initialPlayhead,
+            )
+        }
+        playPreviewJob = viewModelScope.launch {
+            var lastNs = System.nanoTime()
+            var lastFrameMs = 0L
+            while (true) {
+                val nowNs = System.nanoTime()
+                val dt = ((nowNs - lastNs) / 1_000_000_000.0).coerceIn(0.0, 0.25)
+                lastNs = nowNs
+                val cur = _state.value
+                val curStart = cur.options.trimStartSec.coerceIn(0.0, dur)
+                val curEnd = (cur.options.trimEndSec ?: dur).coerceIn(curStart + 0.1, dur)
+                var next = cur.playheadSec + dt
+                if (next < curStart || next >= curEnd) next = curStart
+                _state.update { it.copy(playheadSec = next) }
+
+                if (info.kind == MediaKind.VIDEO) {
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastFrameMs >= 120L) {
+                        lastFrameMs = nowMs
+                        val bmp = MediaConverter.extractPreviewFrame(file, (next * 1000.0).toLong())
+                        if (bmp != null) {
+                            _state.update { it.copy(sourcePreviewBitmap = bmp) }
+                        }
+                    }
+                    kotlinx.coroutines.delay(50L)
+                } else {
+                    kotlinx.coroutines.delay(40L)
+                }
+            }
+        }
+    }
+
+    fun stopPreviewPlayback() {
+        playPreviewJob?.cancel()
+        playPreviewJob = null
+        pendingScrubRequest = null
+        scrubJob?.cancel()
+        scrubJob = null
+        _state.update { it.copy(isPlayingPreview = false) }
+    }
+
+    override fun onCleared() {
+        stopPreviewPlayback()
+        super.onCleared()
+    }
+
     // ---- Conversion & Saving ----
     fun convert(saveAsCopyInEditMode: Boolean = false) {
+        stopPreviewPlayback()
         val s = _state.value
         val info = s.mediaInfo ?: return
         if (s.sourceFiles.isEmpty() || s.isConverting) return
