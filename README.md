@@ -61,3 +61,9 @@ Requires **Windows 10/11** and **Python 3.10+** *(check "Add Python to PATH" dur
 - EzWEBP automatically checks GitHub for updates on startup (you can also click **Settings → Check for updates**).
 - Click **Update now** to download, apply, and restart automatically on the latest version.
 - Source installs can also run **`update.bat`** to pull the latest changes and update `yt-dlp`.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
