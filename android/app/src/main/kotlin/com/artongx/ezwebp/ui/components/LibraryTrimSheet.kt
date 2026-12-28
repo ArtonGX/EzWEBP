@@ -172,15 +172,26 @@ fun LibraryTrimSheet(
                     )
                 }
 
-                // Same Segra-style visual timeline used in the Editor
+                // Same Segra-style visual timeline used in the Editor (with filmstrip thumbnails)
                 val frameStepSec = 0.1
                 val virtualDur = maxIdx * frameStepSec
+                val stripFrames = remember(state.frames) {
+                    val total = state.frames.size
+                    val count = 10
+                    if (total <= count) {
+                        state.frames
+                    } else {
+                        val step = (total - 1).toDouble() / (count - 1)
+                        (0 until count).map { state.frames[(it * step).roundToInt().coerceIn(0, total - 1)] }
+                    }
+                }
                 TrimTimeline(
                     durationSec = virtualDur,
                     trimStartSec = state.startIdx * frameStepSec,
                     trimEndSec = state.endIdx * frameStepSec,
                     playheadSec = safeIdx * frameStepSec,
                     isPlaying = isPlaying,
+                    filmstrip = stripFrames,
                     onTrimRangeChange = { sSec, eSec, scrubbedSec, _ ->
                         isPlaying = false
                         val sIdx = (sSec / frameStepSec).roundToInt().coerceIn(0, state.frames.lastIndex - 1)

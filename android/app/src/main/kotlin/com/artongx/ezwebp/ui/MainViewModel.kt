@@ -23,6 +23,7 @@ import com.artongx.ezwebp.core.MediaConverter
 import com.artongx.ezwebp.core.MediaDownloader
 import com.artongx.ezwebp.core.MediaInfo
 import com.artongx.ezwebp.core.MediaKind
+import com.artongx.ezwebp.core.MediaScrubSession
 import com.artongx.ezwebp.core.OptimizePreset
 import com.artongx.ezwebp.core.OutputFormat
 import com.artongx.ezwebp.core.ResolveResult
@@ -97,6 +98,7 @@ data class EzUiState(
     val sourceFiles: List<File> = emptyList(),
     val mediaInfo: MediaInfo? = null,
     val sourcePreviewBitmap: Bitmap? = null,
+    val trimFilmstrip: List<Bitmap> = emptyList(),
     val playheadSec: Double = 0.0,
     val isPlayingPreview: Boolean = false,
     val isScrubbedFrame: Boolean = false,
@@ -156,6 +158,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var convertJob: Job? = null
     private var fetchJob: Job? = null
     private var scrubJob: Job? = null
+    private var filmstripJob: Job? = null
+    private var scrubSession: MediaScrubSession? = null
     private var pendingScrubRequest: Pair<Double, Boolean>? = null
     private var playPreviewJob: Job? = null
     private var activeConvertOutFile: File? = null
@@ -703,11 +707,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val defaultFmt = if (editingItem?.extension == "gif") OutputFormat.GIF else OutputFormat.WEBP
                 val defaultStem = editingItem?.stem ?: list.first().nameWithoutExtension
                 val defaultFolder = editingItem?.folder ?: _state.value.settings.defaultFolder
+                filmstripJob?.cancel()
+                scrubSession?.close()
+                scrubSession = null
+                val newSession = if (list.size == 1 && info.isAnimated && info.kind != MediaKind.IMAGE_SEQUENCE) {
+                    MediaScrubSession(list.first(), info.kind)
+                } else {
+                    null
+                }
+                scrubSession = newSession
                 _state.update {
                     it.copy(
                         sourceFiles = list,
                         mediaInfo = info,
                         sourcePreviewBitmap = thumb,
+                        trimFilmstrip = emptyList(),
                         playheadSec = 0.0,
                         isPlayingPreview = info.kind == MediaKind.ANIMATED_WEBP || info.kind == MediaKind.ANIMATED_GIF,
                         isScrubbedFrame = false,
@@ -737,6 +751,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         fetchError = null,
                     )
                 }
+                if (newSession != null && info.durationSec > 0.25) {
+                    filmstripJob = viewModelScope.launch {
+                        val strip = newSession.extractFilmstrip(count = 10, durationSec = info.durationSec)
+                        if (scrubSession === newSession && strip.isNotEmpty()) {
+                            _state.update { it.copy(trimFilmstrip = strip) }
+                        }
+                    }
+                }
             }.onFailure { err ->
                 showToast(err.message ?: "Unsupported media file")
             }
@@ -745,12 +767,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetEditor() {
         stopPreviewPlayback()
+        filmstripJob?.cancel()
+        filmstripJob = null
+        scrubSession?.close()
+        scrubSession = null
         val editing = _state.value.editingLibraryItem
         _state.update {
             it.copy(
                 sourceFiles = emptyList(),
                 mediaInfo = null,
                 sourcePreviewBitmap = null,
+                trimFilmstrip = emptyList(),
                 playheadSec = 0.0,
                 isPlayingPreview = false,
                 isScrubbedFrame = false,
@@ -918,11 +945,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val req = pendingScrubRequest ?: break
                     pendingScrubRequest = null
                     val (reqSec, reqExact) = req
-                    val bmp = MediaConverter.extractPreviewFrame(
-                        file = file,
-                        timeMs = (reqSec * 1000.0).toLong(),
-                        exact = reqExact,
-                    )
+                    val ms = (reqSec * 1000.0).toLong()
+                    val bmp = scrubSession?.getFrame(ms, reqExact)
+                        ?: MediaConverter.extractPreviewFrame(file = file, timeMs = ms, exact = reqExact)
                     if (bmp != null) {
                         _state.update { it.copy(sourcePreviewBitmap = bmp) }
                     }
@@ -1024,14 +1049,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (info.kind == MediaKind.VIDEO) {
                     val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastFrameMs >= 120L) {
+                    if (nowMs - lastFrameMs >= 80L) {
                         lastFrameMs = nowMs
-                        val bmp = MediaConverter.extractPreviewFrame(file, (next * 1000.0).toLong())
+                        val ms = (next * 1000.0).toLong()
+                        val bmp = scrubSession?.getFrame(ms, exact = false)
+                            ?: MediaConverter.extractPreviewFrame(file, ms, exact = false)
                         if (bmp != null) {
                             _state.update { it.copy(sourcePreviewBitmap = bmp) }
                         }
                     }
-                    kotlinx.coroutines.delay(50L)
+                    kotlinx.coroutines.delay(40L)
                 } else {
                     kotlinx.coroutines.delay(40L)
                 }
@@ -1050,6 +1077,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         stopPreviewPlayback()
+        filmstripJob?.cancel()
+        scrubSession?.close()
+        scrubSession = null
         super.onCleared()
     }
 

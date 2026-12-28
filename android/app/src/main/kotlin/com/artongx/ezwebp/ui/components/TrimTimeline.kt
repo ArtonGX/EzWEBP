@@ -1,5 +1,6 @@
 package com.artongx.ezwebp.ui.components
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,11 +37,14 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.artongx.ezwebp.core.ConvertMath
@@ -58,6 +62,7 @@ fun TrimTimeline(
     trimEndSec: Double,
     playheadSec: Double,
     isPlaying: Boolean,
+    filmstrip: List<Bitmap> = emptyList(),
     onTrimRangeChange: (startSec: Double, endSec: Double, scrubbedSec: Double, exact: Boolean) -> Unit,
     onScrub: (sec: Double, exact: Boolean) -> Unit,
     onTogglePlay: () -> Unit,
@@ -289,17 +294,51 @@ fun TrimTimeline(
                 cornerRadius = radius,
             )
 
-            // Minor tick marks inside top edge of track
-            val tickCount = 20
-            for (i in 1 until tickCount) {
-                val tx = (w * i) / tickCount
-                val isMajorTick = i % 5 == 0
-                drawLine(
-                    color = ez.borderStrong.copy(alpha = if (isMajorTick) 0.85f else 0.4f),
-                    start = Offset(tx, trackTop),
-                    end = Offset(tx, trackTop + if (isMajorTick) 8.dp.toPx() else 4.dp.toPx()),
-                    strokeWidth = 1.dp.toPx(),
-                )
+            // Filmstrip thumbnails & minor tick marks clipped cleanly inside rounded track
+            clipPath(trackPath) {
+                if (filmstrip.isNotEmpty()) {
+                    val n = filmstrip.size
+                    val tileW = w / n
+                    val tileH = trackH
+                    val tileAspect = tileW / max(1f, tileH)
+                    for (i in 0 until n) {
+                        val bmp = filmstrip[i]
+                        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) continue
+                        val imgBmp = bmp.asImageBitmap()
+                        val srcAspect = bmp.width.toFloat() / bmp.height.toFloat()
+                        val (srcX, srcY, srcW, srcH) = if (srcAspect > tileAspect) {
+                            val cw = (bmp.height * tileAspect).toInt().coerceIn(1, bmp.width)
+                            val cx = (bmp.width - cw) / 2
+                            listOf(cx, 0, cw, bmp.height)
+                        } else {
+                            val ch = (bmp.width / tileAspect).toInt().coerceIn(1, bmp.height)
+                            val cy = (bmp.height - ch) / 2
+                            listOf(0, cy, bmp.width, ch)
+                        }
+                        val dstLeft = (i * tileW).toInt()
+                        val dstRight = if (i == n - 1) w.toInt() else ((i + 1) * tileW).toInt()
+                        drawImage(
+                            image = imgBmp,
+                            srcOffset = IntOffset(srcX, srcY),
+                            srcSize = IntSize(srcW, srcH),
+                            dstOffset = IntOffset(dstLeft, trackTop.toInt()),
+                            dstSize = IntSize(max(1, dstRight - dstLeft), max(1, tileH.toInt())),
+                            alpha = 0.9f,
+                        )
+                    }
+                } else {
+                    val tickCount = 20
+                    for (i in 1 until tickCount) {
+                        val tx = (w * i) / tickCount
+                        val isMajorTick = i % 5 == 0
+                        drawLine(
+                            color = ez.borderStrong.copy(alpha = if (isMajorTick) 0.85f else 0.4f),
+                            start = Offset(tx, trackTop),
+                            end = Offset(tx, trackTop + if (isMajorTick) 8.dp.toPx() else 4.dp.toPx()),
+                            strokeWidth = 1.dp.toPx(),
+                        )
+                    }
+                }
             }
 
             val startX = ((safeStart / safeDur).toFloat() * w).coerceIn(0f, w)

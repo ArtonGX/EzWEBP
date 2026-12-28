@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.1
+### Fixes & Performance
+- **10×–30× Faster Timeline Scrubbing (Windows & Android)**: Single-pass background frame pre-caching and single-flight request coalescing for animated WebP/GIF scrubbing across Converter, Emote Maker, and Library Trim, coalesced `fastSeek()` video scrubbing on Windows, and a persistent reusable `MediaScrubSession` (`360px` sync frames while dragging, `720px` exact on release) plus in-memory GIF/WebP scrub caching on Android.
+- **Filmstrip Thumbnails Everywhere (Windows & Android)**: Added horizontal filmstrip thumbnail strips inside Converter, Emote Maker, and Android Editor/Library Trim timelines, plus fixed left-edge clipping on the `0:00` ruler label.
+
 ## v1.6.0
 ### What's New
 - **Visual Trim Timeline Everywhere (Windows & Android)**: Upgraded **Converter**, **Emote Maker**, and **Library Trim** on both platforms to a unified timeline with a time ruler, dimmed hatched cut-out zones, bold draggable trim brackets, scrubbable high-contrast vertical playhead cursor, Play/Pause, **`Set Start`** / **`Set End`** at playhead, live `Clip` duration pill, frame-accurate animated GIF/WebP scrubbing, and keyboard shortcuts (`Space`, `I`, `O`, `←`/`→`).

@@ -22,8 +22,8 @@ android {
     applicationId = "com.artongx.ezwebp"
     minSdk = 28
     targetSdk = 37
-    versionCode = 10600
-    versionName = "1.6.0"
+    versionCode = 10601
+    versionName = "1.6.1"
     buildConfigField("String", "GITHUB_REPO", "\"ArtonGX/EzWEBP\"")
   }
 

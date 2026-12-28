@@ -18,7 +18,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -117,7 +119,7 @@ object MediaConverter {
         )
     }
 
-    private fun setRetrieverSource(retriever: MediaMetadataRetriever, file: File) {
+    internal fun setRetrieverSource(retriever: MediaMetadataRetriever, file: File) {
         val ok = runCatching {
             FileInputStream(file).use { retriever.setDataSource(it.fd) }
         }.isSuccess
@@ -1208,5 +1210,196 @@ object MediaConverter {
         val nw = max(1, (src.width * scale).roundToInt())
         val nh = max(1, (src.height * scale).roundToInt())
         return Bitmap.createScaledBitmap(src, nw, nh, true)
+    }
+}
+
+/**
+ * Keeps a single persistent [MediaMetadataRetriever] open for video scrubbing or a
+ * pre-sampled in-memory bitmap cache for animated GIF/WebP scrubbing, plus generates
+ * lightweight filmstrip thumbnails for the timeline background.
+ */
+class MediaScrubSession(
+    private val file: File,
+    private val kind: MediaKind,
+) {
+    private val mutex = Mutex()
+    private var retriever: MediaMetadataRetriever? = null
+    private var retrieverFailed = false
+
+    private var cachedFrames: List<Bitmap> = emptyList()
+    private var cachedEndTimesMs: LongArray = LongArray(0)
+    private var cacheLoaded = false
+
+    @Volatile
+    private var closed = false
+
+    private fun ensureRetriever(): MediaMetadataRetriever? {
+        if (closed || retrieverFailed || kind != MediaKind.VIDEO) return null
+        retriever?.let { return it }
+        return runCatching {
+            MediaMetadataRetriever().also { r ->
+                MediaConverter.setRetrieverSource(r, file)
+                retriever = r
+            }
+        }.onFailure {
+            retrieverFailed = true
+        }.getOrNull()
+    }
+
+    private fun ensureAnimCache() {
+        if (closed || cacheLoaded || (kind != MediaKind.ANIMATED_WEBP && kind != MediaKind.ANIMATED_GIF)) return
+        cacheLoaded = true
+        runCatching {
+            val maxSamples = 48
+            val maxDim = 480
+            val framesOut = mutableListOf<Bitmap>()
+            val endTimes = mutableListOf<Long>()
+            if (kind == MediaKind.ANIMATED_WEBP) {
+                val (_, frames) = WebpInspector.extractFrames(file.readBytes())
+                if (frames.isEmpty()) return@runCatching
+                val total = frames.size
+                val targetIndices = if (total <= maxSamples) {
+                    (0 until total).toList()
+                } else {
+                    val step = (total - 1).toDouble() / (maxSamples - 1)
+                    (0 until maxSamples).map { (it * step).roundToInt().coerceIn(0, total - 1) }.distinct()
+                }
+                val targetSet = targetIndices.toHashSet()
+                var elapsed = 0L
+                for (i in frames.indices) {
+                    val f = frames[i]
+                    elapsed += max(20, f.durationMs).toLong()
+                    if (i in targetSet) {
+                        val raw = BitmapFactory.decodeByteArray(f.singleFrameWebp, 0, f.singleFrameWebp.size)
+                        if (raw != null) {
+                            framesOut += scaleDown(raw, maxDim)
+                            endTimes += elapsed
+                        }
+                    }
+                }
+            } else {
+                val decoded = GifFrameDecoder.decode(file.readBytes(), maxFrames = 600)
+                if (decoded.frames.isEmpty()) return@runCatching
+                val total = decoded.frames.size
+                val targetIndices = if (total <= maxSamples) {
+                    (0 until total).toList()
+                } else {
+                    val step = (total - 1).toDouble() / (maxSamples - 1)
+                    (0 until maxSamples).map { (it * step).roundToInt().coerceIn(0, total - 1) }.distinct()
+                }
+                val targetSet = targetIndices.toHashSet()
+                var elapsed = 0L
+                for (i in decoded.frames.indices) {
+                    val f = decoded.frames[i]
+                    elapsed += max(20, f.delayMs).toLong()
+                    if (i in targetSet) {
+                        val raw = Bitmap.createBitmap(f.argb, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                        framesOut += scaleDown(raw, maxDim)
+                        endTimes += elapsed
+                    }
+                }
+            }
+            if (!closed && framesOut.isNotEmpty()) {
+                cachedFrames = framesOut
+                cachedEndTimesMs = endTimes.toLongArray()
+            }
+        }
+    }
+
+    private fun scaleDown(src: Bitmap, maxDim: Int): Bitmap {
+        val largest = max(src.width, src.height)
+        if (largest <= maxDim || maxDim <= 0) return src
+        val ratio = maxDim.toFloat() / largest.toFloat()
+        val w = max(2, (src.width * ratio).roundToInt())
+        val h = max(2, (src.height * ratio).roundToInt())
+        return Bitmap.createScaledBitmap(src, w, h, true)
+    }
+
+    suspend fun getFrame(timeMs: Long, exact: Boolean): Bitmap? = withContext(Dispatchers.IO) {
+        if (closed) return@withContext null
+        mutex.withLock {
+            if (closed) return@withLock null
+            when (kind) {
+                MediaKind.VIDEO -> {
+                    val r = ensureRetriever() ?: return@withLock HardwareVideoDecoder.decodeFirstFrame(file)
+                    val us = max(0L, timeMs) * 1000L
+                    val opt = if (exact) MediaMetadataRetriever.OPTION_CLOSEST else MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    val size = if (exact) 720 else 360
+                    runCatching { r.getScaledFrameAtTime(us, opt, size, size) }.getOrNull()
+                        ?: runCatching { r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, size, size) }.getOrNull()
+                        ?: runCatching { r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) }.getOrNull()
+                        ?: runCatching { r.getFrameAtIndex(0) }.getOrNull()
+                }
+                MediaKind.ANIMATED_WEBP, MediaKind.ANIMATED_GIF -> {
+                    ensureAnimCache()
+                    val frames = cachedFrames
+                    if (frames.isEmpty()) return@withLock null
+                    if (timeMs <= 0L) return@withLock frames.first()
+                    val ends = cachedEndTimesMs
+                    var lo = 0
+                    var hi = ends.size - 1
+                    while (lo < hi) {
+                        val mid = (lo + hi) ushr 1
+                        if (ends[mid] <= timeMs) lo = mid + 1 else hi = mid
+                    }
+                    frames[lo.coerceIn(0, frames.lastIndex)]
+                }
+                else -> null
+            }
+        }
+    }
+
+    suspend fun extractFilmstrip(count: Int = 10, durationSec: Double): List<Bitmap> = withContext(Dispatchers.IO) {
+        if (closed) return@withContext emptyList()
+        val safeCount = count.coerceIn(2, 14)
+        mutex.withLock {
+            if (closed) return@withLock emptyList()
+            when (kind) {
+                MediaKind.VIDEO -> {
+                    val r = ensureRetriever() ?: return@withLock emptyList()
+                    val totalMs = (max(0.2, durationSec) * 1000.0).toLong()
+                    val out = mutableListOf<Bitmap>()
+                    for (i in 0 until safeCount) {
+                        if (closed) break
+                        val frac = i.toDouble() / max(1, safeCount - 1)
+                        val us = (totalMs * frac).toLong() * 1000L
+                        val bmp = runCatching {
+                            r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 144, 90)
+                        }.getOrNull() ?: runCatching {
+                            r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        }.getOrNull()?.let { scaleDown(it, 144) }
+                        if (bmp != null) out += bmp
+                    }
+                    out
+                }
+                MediaKind.ANIMATED_WEBP, MediaKind.ANIMATED_GIF -> {
+                    ensureAnimCache()
+                    val frames = cachedFrames
+                    if (frames.isEmpty()) return@withLock emptyList()
+                    if (frames.size <= safeCount) {
+                        frames.map { scaleDown(it, 144) }
+                    } else {
+                        val step = (frames.size - 1).toDouble() / (safeCount - 1)
+                        (0 until safeCount).map {
+                            val idx = (it * step).roundToInt().coerceIn(0, frames.lastIndex)
+                            scaleDown(frames[idx], 144)
+                        }
+                    }
+                }
+                else -> emptyList()
+            }
+        }
+    }
+
+    fun close() {
+        closed = true
+        val r = retriever
+        retriever = null
+        if (r != null) {
+            runCatching { r.release() }
+        }
+        // Clear references without forcing recycle() so any Bitmap still painted by Compose stays safe.
+        cachedFrames = emptyList()
+        cachedEndTimesMs = LongArray(0)
     }
 }

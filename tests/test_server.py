@@ -1247,3 +1247,18 @@ def test_animated_source_frame_scrub_endpoints(server: LocalMediaServer):
     with Image.open(io.BytesIO(fe.content)) as ime:
         pe = ime.convert("RGB").getpixel((32, 32))
         assert pe[2] > pe[0]  # Blue frame last
+
+    # Fast-mode frame scrub & horizontal JPEG filmstrip sprites
+    ff = requests.get(f"{base}/media/source-frame?t=0.15&fast=1", timeout=5)
+    assert ff.status_code == 200
+    assert ff.headers.get("Content-Type") == "image/webp"
+
+    fs_main = requests.get(f"{base}/media/source-filmstrip", timeout=10)
+    assert fs_main.status_code == 200
+    assert fs_main.headers.get("Content-Type") == "image/jpeg"
+    with Image.open(io.BytesIO(fs_main.content)) as sp:
+        assert sp.width > sp.height
+
+    fs_emote = requests.get(f"{base}/media/emote/source-filmstrip", timeout=10)
+    assert fs_emote.status_code == 200
+    assert fs_emote.headers.get("Content-Type") == "image/jpeg"

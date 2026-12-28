@@ -733,6 +733,7 @@ private fun EditorActiveView(
                         trimEndSec = trimEnd,
                         playheadSec = state.playheadSec,
                         isPlaying = state.isPlayingPreview,
+                        filmstrip = state.trimFilmstrip,
                         onTrimRangeChange = onTrimRangeChange,
                         onScrub = onScrubVideo,
                         onTogglePlay = onTogglePreviewPlay,

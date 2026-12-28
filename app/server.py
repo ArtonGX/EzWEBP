@@ -9,6 +9,8 @@ import mimetypes
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -21,7 +23,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app import __version__
 from app.clipboard import copy_file_to_clipboard
@@ -105,13 +107,78 @@ class AppState:
         self.thumb_cache: dict[tuple[str, int], bytes] = {}
         self._anim_timeline_cache: dict[tuple[str, int, int], list[float]] = {}
         self._anim_frame_cache: dict[tuple[str, int, int, int, int], bytes] = {}
+        self._anim_prewarm_inflight: set[tuple[str, int, int]] = set()
+        self._filmstrip_cache: dict[tuple[str, int, int, int], bytes] = {}
         self._capabilities: Optional[dict] = None
+
+    def prewarm_animated_source(self, path: str | Path, max_dim: int = 720) -> None:
+        """Sequentially pre-decode an animated GIF/WebP source into RAM once for instant scrubbing."""
+        p = Path(path)
+        if not p.is_file():
+            return
+        try:
+            stat = p.stat()
+        except OSError:
+            return
+        tl_key = (str(p), stat.st_mtime_ns, stat.st_size)
+        with self.lock:
+            if tl_key in self._anim_prewarm_inflight or tl_key in self._anim_timeline_cache:
+                return
+            self._anim_prewarm_inflight.add(tl_key)
+
+        def _worker() -> None:
+            try:
+                end_times: list[float] = []
+                cached_frames: dict[tuple[str, int, int, int, int], bytes] = {}
+                running = 0.0
+                with Image.open(p) as im:
+                    n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+                    max_cached = 160
+                    if n_frames <= max_cached:
+                        targets = set(range(n_frames))
+                    else:
+                        step = (n_frames - 1) / (max_cached - 1)
+                        targets = {round(i * step) for i in range(max_cached)}
+                        targets.add(0)
+                        targets.add(n_frames - 1)
+                    for idx in range(n_frames):
+                        if n_frames > 1:
+                            im.seek(idx)
+                        raw_dur = im.info.get("duration", 100)
+                        dur_ms = max(20, int(raw_dur) if raw_dur else 100)
+                        running += dur_ms / 1000.0
+                        end_times.append(running)
+                        if idx not in targets:
+                            continue
+                        frame = im.copy().convert("RGBA")
+                        if max_dim > 0 and max(frame.size) > max_dim:
+                            frame.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                        buf = io.BytesIO()
+                        frame.save(buf, format="WEBP", quality=72, method=0)
+                        frame.close()
+                        cached_frames[(str(p), stat.st_mtime_ns, stat.st_size, idx, max_dim)] = buf.getvalue()
+                with self.lock:
+                    if len(self._anim_timeline_cache) >= 8:
+                        self._anim_timeline_cache.pop(next(iter(self._anim_timeline_cache)), None)
+                    self._anim_timeline_cache[tl_key] = end_times or [0.1]
+                    for fk, fb in cached_frames.items():
+                        if len(self._anim_frame_cache) >= 220:
+                            self._anim_frame_cache.pop(next(iter(self._anim_frame_cache)), None)
+                        self._anim_frame_cache[fk] = fb
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    self._anim_prewarm_inflight.discard(tl_key)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def render_animated_frame_at_time(
         self,
         path: str | Path,
         t_sec: float,
-        max_dim: int = 960,
+        max_dim: int = 720,
+        fast: bool = False,
     ) -> bytes:
         """Render the frame of an animated GIF/WebP (or image) at timestamp `t_sec` as WebP bytes."""
         p = Path(path)
@@ -152,6 +219,18 @@ class AppState:
         frame_key = (str(p), stat.st_mtime_ns, stat.st_size, frame_idx, safe_max)
         with self.lock:
             cached = self._anim_frame_cache.get(frame_key)
+            if cached is None and fast:
+                # Try nearest pre-warmed frame within 3 frames for instant drag feedback
+                best_k = None
+                best_d = 4
+                for k in self._anim_frame_cache:
+                    if k[0] == str(p) and k[1] == stat.st_mtime_ns and k[2] == stat.st_size and k[4] == safe_max:
+                        d = abs(k[3] - frame_idx)
+                        if d < best_d:
+                            best_d = d
+                            best_k = k
+                if best_k is not None:
+                    cached = self._anim_frame_cache[best_k]
         if cached is not None:
             return cached
 
@@ -160,15 +239,124 @@ class AppState:
             im.seek(max(0, min(frame_idx, n_frames - 1)))
             frame = im.copy().convert("RGBA")
         if safe_max > 0 and max(frame.size) > safe_max:
-            frame.thumbnail((safe_max, safe_max), Image.Resampling.LANCZOS)
+            resample = Image.Resampling.BILINEAR if fast else Image.Resampling.LANCZOS
+            frame.thumbnail((safe_max, safe_max), resample)
         buf = io.BytesIO()
-        frame.save(buf, format="WEBP", quality=75, method=1)
+        frame.save(buf, format="WEBP", quality=72 if fast else 78, method=0 if fast else 1)
         frame.close()
         data = buf.getvalue()
         with self.lock:
-            if len(self._anim_frame_cache) >= 48:
+            if len(self._anim_frame_cache) >= 220:
                 self._anim_frame_cache.pop(next(iter(self._anim_frame_cache)), None)
             self._anim_frame_cache[frame_key] = data
+        return data
+
+    def render_filmstrip_sprite(
+        self,
+        path: str | Path,
+        kind: str,
+        duration: float,
+        count: int = 12,
+        tile_w: int = 128,
+        tile_h: int = 72,
+    ) -> bytes:
+        """Build a single horizontal JPEG filmstrip sprite for any video or animated GIF/WebP."""
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError("Source file not found.")
+        stat = p.stat()
+        safe_count = max(2, min(16, int(count)))
+        cache_key = (str(p), stat.st_mtime_ns, stat.st_size, safe_count)
+        with self.lock:
+            cached = self._filmstrip_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        data: bytes = b""
+        if kind == "video":
+            ffmpeg = get_ffmpeg_path()
+            dur = max(0.25, float(duration or 1.0))
+            fps_val = safe_count / dur
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+                tmp_jpg = tf.name
+            try:
+                vf = (
+                    f"fps={fps_val:.5f},"
+                    f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase,"
+                    f"crop={tile_w}:{tile_h},"
+                    f"tile={safe_count}x1"
+                )
+                cmd = [
+                    ffmpeg, "-y",
+                    "-threads", "0",
+                    "-i", str(p),
+                    "-vf", vf,
+                    "-frames:v", "1",
+                    "-q:v", "6",
+                    tmp_jpg,
+                ]
+                kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 15}
+                if os.name == "nt":
+                    kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(cmd, check=True, **kw)
+                if os.path.isfile(tmp_jpg) and os.path.getsize(tmp_jpg) > 100:
+                    data = Path(tmp_jpg).read_bytes()
+            except Exception:
+                # Fallback: grab a single frame as a minimal 1-tile sprite
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf2:
+                    tmp2 = tf2.name
+                try:
+                    cmd2 = [
+                        ffmpeg, "-y", "-i", str(p),
+                        "-frames:v", "1",
+                        "-vf", f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase,crop={tile_w}:{tile_h}",
+                        "-q:v", "6",
+                        tmp2,
+                    ]
+                    kw2: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 10}
+                    if os.name == "nt":
+                        kw2["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.run(cmd2, check=True, **kw2)
+                    data = Path(tmp2).read_bytes()
+                finally:
+                    try:
+                        os.unlink(tmp2)
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    os.unlink(tmp_jpg)
+                except OSError:
+                    pass
+        else:
+            with Image.open(p) as im:
+                n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+                actual_count = min(safe_count, n_frames) if n_frames > 1 else 1
+                if actual_count == 1:
+                    indices = [0]
+                else:
+                    step = (n_frames - 1) / (actual_count - 1)
+                    indices = [round(i * step) for i in range(actual_count)]
+                sprite = Image.new("RGB", (tile_w * len(indices), tile_h), (16, 16, 20))
+                for col, idx in enumerate(indices):
+                    if n_frames > 1:
+                        im.seek(max(0, min(idx, n_frames - 1)))
+                    fr = im.copy().convert("RGB")
+                    fitted = ImageOps.fit(fr, (tile_w, tile_h), method=Image.Resampling.BILINEAR)
+                    fr.close()
+                    sprite.paste(fitted, (col * tile_w, 0))
+                    fitted.close()
+                buf = io.BytesIO()
+                sprite.save(buf, format="JPEG", quality=76, optimize=False)
+                sprite.close()
+                data = buf.getvalue()
+
+        if not data:
+            raise ValueError("Could not build filmstrip sprite.")
+        with self.lock:
+            if len(self._filmstrip_cache) >= 8:
+                self._filmstrip_cache.pop(next(iter(self._filmstrip_cache)), None)
+            self._filmstrip_cache[cache_key] = data
         return data
 
     def get_capabilities(self) -> dict:
@@ -221,6 +409,8 @@ class AppState:
             self.output_version += 1
             self.editing_library_item = None
             self.thumb_cache.clear()
+        if info.kind in ("gif", "webp") and info.is_animated:
+            self.prewarm_animated_source(info.path)
         return info
 
     def select_clip(self, index: int) -> MediaInfo:
@@ -479,6 +669,8 @@ class AppState:
                 "folder": folder_name,
             }
             self.thumb_cache.clear()
+        if info.kind in ("gif", "webp") and info.is_animated:
+            self.prewarm_animated_source(info.path)
         return info
 
     def save_output_to_editing_item(self) -> dict:
@@ -558,6 +750,8 @@ class AppState:
             self.emote_source_version += 1
             self.emote_output = None
             self.emote_output_version += 1
+        if info.kind in ("gif", "webp") and info.is_animated:
+            self.prewarm_animated_source(info.path)
         return info
 
     def load_emote_from_library(self, rel_path: str) -> MediaInfo:
@@ -852,13 +1046,37 @@ def _make_handler(state: AppState):
                     t_sec = max(0.0, float(qs.get("t", ["0"])[0] or "0"))
                 except ValueError:
                     t_sec = 0.0
+                fast_mode = qs.get("fast", ["0"])[0] == "1"
                 try:
-                    data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=960)
+                    data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=720, fast=fast_mode)
                 except Exception as exc:
                     self._send_error_json(str(exc), 400)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                return
+
+            if path == "/media/emote/source-filmstrip":
+                with state.lock:
+                    src = state.emote_source
+                if not src or not os.path.isfile(src.path):
+                    self._send_error_json("No emote source loaded.", 404)
+                    return
+                try:
+                    data = state.render_filmstrip_sprite(src.path, src.kind, src.duration or 1.0, count=12)
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -936,10 +1154,11 @@ def _make_handler(state: AppState):
                 elif thumb_mode == "card":
                     max_dim = 420
                 else:
-                    max_dim = 960
+                    max_dim = 720
+                fast_mode = qs.get("fast", ["0"])[0] == "1"
                 try:
                     idx = int(raw_idx)
-                    data = state.library.render_item_frame(rel_path, idx, max_dim=max_dim)
+                    data = state.library.render_item_frame(rel_path, idx, max_dim=max_dim, fast=fast_mode)
                 except FileNotFoundError:
                     self._send_error_json("Library item not found.", 404)
                     return
@@ -1026,13 +1245,37 @@ def _make_handler(state: AppState):
                     t_sec = max(0.0, float(qs.get("t", ["0"])[0] or "0"))
                 except ValueError:
                     t_sec = 0.0
+                fast_mode = qs.get("fast", ["0"])[0] == "1"
                 try:
-                    data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=960)
+                    data = state.render_animated_frame_at_time(src.path, t_sec, max_dim=720, fast=fast_mode)
                 except Exception as exc:
                     self._send_error_json(str(exc), 400)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                return
+
+            if path == "/media/source-filmstrip":
+                with state.lock:
+                    src = state.source
+                if not src or not os.path.isfile(src.path):
+                    self._send_error_json("No source loaded.", 404)
+                    return
+                try:
+                    data = state.render_filmstrip_sprite(src.path, src.kind, src.duration or 1.0, count=12)
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()

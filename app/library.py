@@ -75,6 +75,8 @@ class LibraryManager:
         self._lock = threading.RLock()
         self._meta_cache: dict[tuple[str, int, int], dict] = {}
         self._thumb_cache: dict[tuple[str, int, int, int, int], bytes] = {}
+        self._scrub_cache: dict[tuple[str, int, int], dict[int, bytes]] = {}
+        self._prewarm_inflight: set[tuple[str, int, int]] = set()
 
     def ensure_root(self) -> Path:
         root = Path(self._get_root_fn()).resolve()
@@ -546,7 +548,7 @@ class LibraryManager:
         else:
             step = (n_frames - 1) / (max_thumbs - 1)
             filmstrip_indices = sorted({round(i * step) for i in range(max_thumbs)})
-        return {
+        result = {
             "rel_path": f"{folder_name}/{src.name}" if folder_name else src.name,
             "name": src.name,
             "stem": src.stem,
@@ -559,13 +561,88 @@ class LibraryManager:
             "total_duration_ms": total_ms,
             "filmstrip_indices": filmstrip_indices,
         }
+        if n_frames > 1:
+            self.prewarm_item_frames(rel_path)
+        return result
 
-    def render_item_frame(self, rel_path: str, frame_index: int, max_dim: int = 720) -> bytes:
+    def prewarm_item_frames(self, rel_path: str, max_dim: int = 720) -> None:
+        """Decode and cache frames sequentially once in a background thread so scrubbing is O(1)."""
+        try:
+            src = self.resolve_item_path(rel_path)
+            stat = src.stat()
+        except Exception:
+            return
+        item_key = (str(src), stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            if item_key in self._scrub_cache or item_key in self._prewarm_inflight:
+                return
+            self._prewarm_inflight.add(item_key)
+
+        def _worker() -> None:
+            frames_map: dict[int, bytes] = {}
+            try:
+                with Image.open(src) as im:
+                    n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+                    max_cached = 180
+                    if n_frames <= max_cached:
+                        target_indices = set(range(n_frames))
+                    else:
+                        step = (n_frames - 1) / (max_cached - 1)
+                        target_indices = {round(i * step) for i in range(max_cached)}
+                        target_indices.add(0)
+                        target_indices.add(n_frames - 1)
+                    for idx in range(n_frames):
+                        im.seek(idx)
+                        if idx not in target_indices:
+                            continue
+                        frame = im.copy().convert("RGBA")
+                        if max_dim > 0 and max(frame.size) > max_dim:
+                            frame.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                        buf = io.BytesIO()
+                        frame.save(buf, format="WEBP", quality=72, method=0)
+                        frame.close()
+                        frames_map[idx] = buf.getvalue()
+                if frames_map:
+                    with self._lock:
+                        if len(self._scrub_cache) >= 2:
+                            self._scrub_cache.pop(next(iter(self._scrub_cache)), None)
+                        self._scrub_cache[item_key] = frames_map
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._prewarm_inflight.discard(item_key)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def render_item_frame(
+        self,
+        rel_path: str,
+        frame_index: int,
+        max_dim: int = 720,
+        fast: bool = False,
+    ) -> bytes:
         """Render a single frame from a saved Library WebP/GIF as WebP bytes (cached)."""
         src = self.resolve_item_path(rel_path)
         stat = src.stat()
         safe_max = int(max_dim or 0)
-        cache_key = (str(src), stat.st_mtime_ns, stat.st_size, int(frame_index), safe_max)
+        idx_req = int(frame_index)
+        item_key = (str(src), stat.st_mtime_ns, stat.st_size)
+
+        # Fast RAM lookup from sequential pre-warm cache
+        if safe_max >= 480:
+            with self._lock:
+                scrub_map = self._scrub_cache.get(item_key)
+                if scrub_map:
+                    hit = scrub_map.get(idx_req)
+                    if hit is not None:
+                        return hit
+                    if fast:
+                        nearest_idx = min(scrub_map.keys(), key=lambda k: abs(k - idx_req))
+                        if abs(nearest_idx - idx_req) <= 3:
+                            return scrub_map[nearest_idx]
+
+        cache_key = (str(src), stat.st_mtime_ns, stat.st_size, idx_req, safe_max)
         with self._lock:
             cached = self._thumb_cache.get(cache_key)
         if cached is not None:
@@ -573,20 +650,27 @@ class LibraryManager:
 
         with Image.open(src) as im:
             n_frames = int(getattr(im, "n_frames", 1) or 1)
-            idx = max(0, min(int(frame_index), n_frames - 1))
+            idx = max(0, min(idx_req, n_frames - 1))
             im.seek(idx)
             frame = im.copy().convert("RGBA")
         if safe_max > 0 and max(frame.size) > safe_max:
-            frame.thumbnail((safe_max, safe_max), Image.Resampling.LANCZOS)
+            resample = Image.Resampling.BILINEAR if fast else Image.Resampling.LANCZOS
+            frame.thumbnail((safe_max, safe_max), resample)
         buf = io.BytesIO()
-        frame.save(buf, format="WEBP", quality=78, method=2)
+        frame.save(
+            buf,
+            format="WEBP",
+            quality=72 if fast else 78,
+            method=0 if fast else 2,
+        )
         frame.close()
         data = buf.getvalue()
-        with self._lock:
-            if len(self._thumb_cache) >= _MAX_THUMB_CACHE:
-                oldest_key = next(iter(self._thumb_cache))
-                self._thumb_cache.pop(oldest_key, None)
-            self._thumb_cache[cache_key] = data
+        if not fast:
+            with self._lock:
+                if len(self._thumb_cache) >= _MAX_THUMB_CACHE:
+                    oldest_key = next(iter(self._thumb_cache))
+                    self._thumb_cache.pop(oldest_key, None)
+                self._thumb_cache[cache_key] = data
         return data
 
     def trim_item(
