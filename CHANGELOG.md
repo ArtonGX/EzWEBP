@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.0
+### Performance & Engine Overhaul (Windows & Android)
+- **71.7× Faster Target-Size Auto-Optimizer (Windows)**: Rebuilt target-KB / Discord upload-limit optimization to decode video frames once into a shared in-memory buffer and run physics-seeded 16-thread probes (`84.99s` → `1.18s` on 720p 4s `target_kb=600`), guarded by a **512 MB RAM cap** that automatically falls back to bounded 16-thread streaming probes on long or high-resolution clips.
+- **151.9× Faster Lossless Library WebP Trimming (Windows & Android)**: Trimming full-canvas animated WebPs now slices raw RIFF `ANMF` frame chunks directly without decoding or re-encoding pixels (`744 ms` → `4.9 ms` on Windows, zero generation loss), with automatic multi-core fallback for delta-blended frames.
+- **Zero-Disk 16-Thread Video-to-WebP Pipeline (Windows)**: Replaced temporary PNG extraction on disk with a backpressured FFmpeg `rawvideo` RGB24/RGBA pipe feeding up to 16 parallel `libwebp` workers (`0.72s` → `0.20s` on 720p 6s MP4 → WebP, `0.72s` → `0.18s` on Boomerang → WebP, and `2.6×` faster frame-skipping encodes). `Max` effort retains `libwebp_anim` inter-frame sub-rectangle compression.
+- **Zero-Decode Media Probing & Faster Local UI Transport (Windows)**: Added O(chunks) binary RIFF WebP and GIF header scanners (`1.04 ms` → `0.34 ms` on 80-frame WebPs, `0.73 ms` at 400 frames), enabled `TCP_NODELAY` on the local HTTP bridge, eliminated redundant frame copies, and fixed cancel-event propagation during single-pass conversions.
+- **Android Native Engine Acceleration**: Upgraded `HardwareVideoDecoder` to 2×2 pixel-quad BT.601 YUV420→ARGB with hoisted rotation loops and reusable scratch buffers (`14.0 ms/frame` at 1080p), rewrote `WebpMuxer` to a single-allocation zero-copy RIFF muxer (`1.23 ms` for 50 frames), made `GifEncoder` median-cut quantization allocation-free with a shared daemon thread pool, and added parallel frame downscaling + analytical ratio skipping to Target-KB optimization.
+
 ## v1.6.3
 ### What's New & Improvements
 - **Direct `+ Add` Import in Library (Windows & Android)**: Added a **`+ Add`** button in the Library toolbar to import one or more existing `.webp` or `.gif` files straight into the active folder (or Unsorted) without going through the Converter.

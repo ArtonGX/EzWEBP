@@ -17,8 +17,8 @@
 - **Resize, Optimize & Discord Upload Limit Presets** — Sticky percentage slider (snaps to `25%`, `50%`, `75%`; hold `Shift` for free drag), quick width presets, aspect-ratio lock, 1-click presets (`Crisp`, `Balanced`, `Small`, `Tiny`), **Discord upload limit presets** (`Non-Nitro 20 MB`, `Nitro Basic 50 MB`, `Full Nitro 1 GB`, or `No limit`) with smart multi-stage auto-optimization, original FPS readout, lossless mode, frame skipping, and custom target size.
 - **7TV Emote Maker & Emotes Library (Windows)** — Dedicated **Emote Maker** tab with popular 7TV size presets (`128×128`, `256×128`, `312×128`, `384×128`) plus custom `W × H`, Stretch / Contain / Crop fit modes (with interactive drag-to-reposition panning), visual Crop & inline Trim timeline, 7TV limit checks (`7 MB`, `1000×1000`, `1000 frames`), live `1× / 2× / 4×` chat preview, and auto-save into a dedicated **Emotes** section in Library.
 - **Creative & Original Export Options** — Inside **More options**: **Boomerang (ping-pong) loop**, playback speed, loop count, reverse playback, and optional **GIF export** — plus **Save Original** to export the raw source file untouched.
-- **Built-in Library & Favorites** — Real folders under `%USERPROFILE%\Pictures\EzWEBP` on Windows (configurable in Settings) and local/device storage on Android. Dedicated **★ Favorites** rail, hover-to-play animated thumbnails, search & sort, inline rename, drag-to-folder, bulk **Select** for move/delete, and **Open in Editor** with in-place **Save Changes**.
-- **Hardware & Multi-Core Acceleration + Instant Cancel** — Hardware `MediaCodec` streaming + multi-core encoding on Android, multi-threaded `ffmpeg` + parallel Pillow workers on Windows, and instant cancellation for active conversions (and Android downloads).
+- **Built-in Library & Favorites** — Real folders under `%USERPROFILE%\Pictures\EzWEBP` on Windows (configurable in Settings) and local/device storage on Android. Direct **`+ Add`** WebP/GIF import, one-click **`Add to Library`** for loaded `.webp` files, auto-save to Library by default (with subtle first-convert popouts), lossless instant WebP Library trimming, dedicated **★ Favorites** rail, hover-to-play animated thumbnails, search & sort, inline rename, drag-to-folder, bulk **Select** for move/delete, and **Open in Editor** with in-place **Save Changes**.
+- **Hardware & Multi-Core Acceleration + Instant Cancel** — Zero-disk FFmpeg `rawvideo` RGB24 streaming pipe with 16-thread parallel `libwebp` encoding and a decode-once Target-KB optimizer (guarded by a 512 MB RAM cap) on Windows; hardware `MediaCodec` streaming with 2×2 quad YUV420→ARGB conversion, single-allocation zero-copy WebP muxing, and multi-core encoding on Android; plus instant cancellation for active conversions (and Android downloads).
 - **1-Click Copy, Platform-Smart Auto-Updates & Unified UI** — Copy outputs straight to your clipboard, custom frameless Windows command bar, unified **EzWEBP Emerald** dark/light theme across both platforms, interactive spotlight tour, and automatic What's New popups after feature updates.
 
 ---
@@ -35,15 +35,29 @@ Measured on identical synthetic inputs (Balanced effort, `q=75`) comparing:
 | **Cold launch** | `0.26s` server boot + `0.10s` webview import *(`~0.35s` backend+UI init)* | **`0.26s`** (`256 ms`) |
 | **Warm resume** | — | **`0.02s`** (`19 ms`) |
 
-### Compression speed & output size
-| Clip | Input | Windows | Android | Speed ratio | Output size (Win / And) |
-| --- | --- | --- | --- | --- | --- |
-| **720p MP4 (6s) → WebP** (`480w`, `15 fps`) | `2.18 MB` | **`0.72s`** | `2.08s` | **2.9×** faster on PC | `509 KB` / `565 KB` |
-| **Animated GIF (80f) → WebP** (`480×360`) | `188 KB` | **`0.22s`** | `0.29s` | **1.3×** faster on PC | `125 KB` / `125 KB` |
-| **720p MP4 (4s) → GIF** (`360w`, `12 fps`) | `1.48 MB` | **`0.44s`** | `2.45s` | **5.6×** faster on PC | `399 KB` / `317 KB` |
-| **360p MP4 (3s) Boomerang → WebP** (`480w`, `15 fps`) | `274 KB` | **`0.72s`** | `0.83s` | **1.15×** faster on PC | `518 KB` / `395 KB` |
+### v1.7.0 Engine Speedups *(Windows Before vs. After)*
+| Workload | Before (`v1.6.x`) | After (`v1.7.0`) | Speedup | What changed |
+| --- | --- | --- | --- | --- |
+| **Library WebP Trim** (`80f → 41f`, lossless) | `744 ms` | **`4.9 ms`** | **151.9× faster** | Zero-decode RIFF `ANMF` frame slicing |
+| **Target-Size Auto-Optimize** (`720p → 720p`, `600 KB`, 80f) | `84.99s` | **`1.18s`** | **71.7× faster** | Decode-once + 16-thread probes + 512 MB RAM streaming guard |
+| **360p MP4 (3s) Boomerang → WebP** (`480w`, `15 fps`) | `0.72s` | **`0.18s`** | **4.1× faster** | Zero-disk `rawvideo` RGB24 pipe + 16-thread `libwebp` |
+| **720p MP4 (6s) → WebP** (`480w`, `15 fps`) | `0.72s` | **`0.20s`** | **3.5× faster** | Zero-disk `rawvideo` RGB24 pipe + 16-thread `libwebp` |
+| **Animated WebP Metadata Probe** (`80f` / `400f`) | `1.04 ms` | **`0.34 ms`** *(0.73 ms @ 400f)* | **3.1× faster** | Zero-decode binary RIFF/GIF header scanner |
+| **720p MP4 (4s) → WebP** (`480w`, `20 fps`, 80f) | `634 ms` | **`241 ms`** | **2.6× faster** | Pipelined streaming decode/encode (`43 Mpx/s`) |
+| **Video → WebP** (`drop_every=2`, 40f) | `406 ms` | **`158 ms`** | **2.6× faster** | Streaming pipe + parallel encode |
+| **Full Windows Test Suite** (`88` tests) | `105.3s` | **`20.9s`** | **5.1× faster** | End-to-end conversion & probe acceleration |
 
-*(GIF → WebP and short Boomerangs run nearly neck-and-neck across desktop and mobile; Windows pulls ahead on MP4 → GIF thanks to native C `ffmpeg` palette/LZW encoding.)*
+*(Android `v1.7.0` native engine upgrades — JVM micro-benchmarks: `14.0 ms/frame` 1080p 2×2 quad YUV420→ARGB with hoisted rotation, `1.23 ms` single-allocation zero-copy 50-frame WebP muxing, `71.4 ms` allocation-free 16-frame GIF median-cut, lossless RIFF WebP trim, and parallel Target-KB downscaling.)*
+
+### Compression speed & output size
+| Clip | Input | Windows (`v1.7.0`) | Android (`v1.6.0` baseline) | Speed ratio | Output size (Win / And) |
+| --- | --- | --- | --- | --- | --- |
+| **720p MP4 (6s) → WebP** (`480w`, `15 fps`) | `2.21 MB` | **`0.20s`** | `2.08s` | **10.2×** faster on PC | `516 KB` / `565 KB` |
+| **Animated GIF (80f) → WebP** (`480×360`) | `117 KB` *(Win)* / `188 KB` *(And)* | **`0.20s`** | `0.29s` | **1.5×** faster on PC | `77 KB` / `125 KB` |
+| **720p MP4 (4s) → GIF** (`360w`, `12 fps`) | `1.50 MB` | **`0.41s`** | `2.45s` | **6.0×** faster on PC | `410 KB` / `317 KB` |
+| **360p MP4 (3s) Boomerang → WebP** (`480w`, `15 fps`) | `293 KB` | **`0.18s`** | `0.83s` | **4.7×** faster on PC | `520 KB` / `395 KB` |
+
+*(Windows `v1.7.0` uses zero-disk `rawvideo` piping with 16-thread `libwebp` encoding; Android numbers reflect the `v1.6.0` on-device `SM8850` baseline prior to `v1.7.0`'s Android native optimizations.)*
 
 ---
 
