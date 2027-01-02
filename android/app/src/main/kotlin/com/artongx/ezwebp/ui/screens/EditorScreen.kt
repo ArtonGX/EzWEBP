@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -148,6 +149,7 @@ fun EditorScreen(
     onShareResult: () -> Unit,
     onCopyResult: () -> Unit,
     onSaveToLibrary: () -> Unit,
+    onAddSourceToLibrary: () -> Unit,
     onSaveToGallery: () -> Unit,
     onSaveOriginal: () -> Unit,
     onViewInLibrary: () -> Unit,
@@ -194,6 +196,7 @@ fun EditorScreen(
             onShareResult = onShareResult,
             onCopyResult = onCopyResult,
             onSaveToLibrary = onSaveToLibrary,
+            onAddSourceToLibrary = onAddSourceToLibrary,
             onSaveToGallery = onSaveToGallery,
             onSaveOriginal = onSaveOriginal,
             onViewInLibrary = onViewInLibrary,
@@ -472,6 +475,7 @@ private fun EditorActiveView(
     onShareResult: () -> Unit,
     onCopyResult: () -> Unit,
     onSaveToLibrary: () -> Unit,
+    onAddSourceToLibrary: () -> Unit,
     onSaveToGallery: () -> Unit,
     onSaveOriginal: () -> Unit,
     onViewInLibrary: () -> Unit,
@@ -759,6 +763,54 @@ private fun EditorActiveView(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 2.dp),
                 )
+            }
+
+            // Direct Add to Library shortcut when source is already a WebP
+            val isSourceWebp = info.kind != MediaKind.IMAGE_SEQUENCE &&
+                state.editingLibraryItem == null &&
+                (info.kind == MediaKind.ANIMATED_WEBP || File(info.path).extension.equals("webp", ignoreCase = true))
+            if (isSourceWebp) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ez.freshBg)
+                            .border(1.dp, ez.freshBorder, RoundedCornerShape(10.dp))
+                            .clickable(onClick = onAddSourceToLibrary)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (state.sourceAddedToLibrary) Icons.Rounded.CheckCircle else Icons.Rounded.LibraryAdd,
+                            contentDescription = null,
+                            tint = ez.fresh,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = if (state.sourceAddedToLibrary) "Added to Library" else "Add WebP to Library",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ez.fresh,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (state.sourceAddedToLibrary) {
+                            Text(
+                                text = "View",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ez.ink,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(ez.surface)
+                                    .border(1.dp, ez.border, RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onViewInLibrary)
+                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             // Resize Card

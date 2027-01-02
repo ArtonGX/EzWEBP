@@ -71,6 +71,11 @@ data class MultiClipPickerState(
     val clips: List<MediaClipOption>,
 )
 
+enum class FirstConvertPopout {
+    AUTO_SAVED_LIBRARY,
+    ASK_AUTO_COPY,
+}
+
 data class TrimSheetState(
     val item: LibraryItem,
     val frames: List<Bitmap>,
@@ -115,6 +120,7 @@ data class EzUiState(
     val outputFileName: String = "",
     val outputFolder: String = "",
     val savedLibraryItem: LibraryItem? = null,
+    val sourceAddedToLibrary: Boolean = false,
     val copyReadyPulse: Int = 0,
     val moreOptionsExpanded: Boolean = false,
     val saveExtrasExpanded: Boolean = false,
@@ -144,6 +150,7 @@ data class EzUiState(
     val updateDownloadProgress: Float = 0f,
     val updateBannerDismissed: Boolean = false,
     val eclipseEvent: OledEclipseEvent? = null,
+    val activePopout: FirstConvertPopout? = null,
     val toastMessage: String? = null,
     val toastId: Long = 0L,
 )
@@ -155,6 +162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val exportsDir = File(application.cacheDir, "exports").also { it.mkdirs() }
     private val updatesDir = File(application.cacheDir, "updates").also { it.mkdirs() }
     private var pendingUpdateApk: File? = null
+    private val pendingPopouts = ArrayDeque<FirstConvertPopout>()
     private var convertJob: Job? = null
     private var fetchJob: Job? = null
     private var scrubJob: Job? = null
@@ -743,6 +751,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         convertResult = null,
                         convertError = null,
                         savedLibraryItem = null,
+                        sourceAddedToLibrary = false,
                         outputFileName = defaultStem,
                         outputFolder = defaultFolder,
                         editingLibraryItem = editingItem,
@@ -785,6 +794,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 convertResult = null,
                 convertError = null,
                 savedLibraryItem = null,
+                sourceAddedToLibrary = false,
                 editingLibraryItem = null,
                 activeTab = if (editing != null) AppTab.LIBRARY else AppTab.EDITOR,
                 previewPane = PreviewPane.SOURCE,
@@ -1210,6 +1220,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("Converted & copied")
                 }
 
+                val nextPopout = if (res.outputFormat == OutputFormat.WEBP && editing == null) {
+                    val curSettings = _state.value.settings
+                    if (!curSettings.hasPromptedFirstConvertAutoSave && savedItem != null) {
+                        if (!pendingPopouts.contains(FirstConvertPopout.AUTO_SAVED_LIBRARY)) {
+                            pendingPopouts.addLast(FirstConvertPopout.AUTO_SAVED_LIBRARY)
+                        }
+                    }
+                    if (!curSettings.hasPromptedFirstConvertAutoCopy && !curSettings.autoCopyOnConvert) {
+                        if (!pendingPopouts.contains(FirstConvertPopout.ASK_AUTO_COPY)) {
+                            pendingPopouts.addLast(FirstConvertPopout.ASK_AUTO_COPY)
+                        }
+                    }
+                    _state.value.activePopout ?: pendingPopouts.removeFirstOrNull()
+                } else {
+                    _state.value.activePopout
+                }
+
                 _state.update {
                     it.copy(
                         isConverting = false,
@@ -1219,6 +1246,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         savedLibraryItem = savedItem,
                         editingLibraryItem = if (editing != null && !saveAsCopyInEditMode) savedItem else editing,
                         copyReadyPulse = it.copyReadyPulse + 1,
+                        activePopout = nextPopout,
                     )
                 }
             }.onFailure { err ->
@@ -1231,6 +1259,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun onPopoutKeepAutoSave() {
+        updateSettings { it.copy(hasPromptedFirstConvertAutoSave = true) }
+        advancePopout()
+    }
+
+    fun onPopoutDisableAutoSave() {
+        updateSettings { it.copy(autoSaveToLibrary = false, hasPromptedFirstConvertAutoSave = true) }
+        showToast("Auto-save turned off — change anytime in Settings")
+        advancePopout()
+    }
+
+    fun onPopoutEnableAutoCopy() {
+        updateSettings { it.copy(autoCopyOnConvert = true, hasPromptedFirstConvertAutoCopy = true) }
+        val path = _state.value.convertResult?.outputPath
+        if (path != null) {
+            val ok = LibraryRepository.copyFileToClipboard(getApplication(), File(path))
+            showToast(if (ok) "Auto-copy enabled & copied" else "Auto-copy enabled")
+        } else {
+            showToast("Auto-copy enabled")
+        }
+        advancePopout()
+    }
+
+    fun onPopoutDeclineAutoCopy() {
+        updateSettings { it.copy(hasPromptedFirstConvertAutoCopy = true) }
+        advancePopout()
+    }
+
+    fun dismissActivePopout() {
+        when (_state.value.activePopout) {
+            FirstConvertPopout.AUTO_SAVED_LIBRARY -> updateSettings { it.copy(hasPromptedFirstConvertAutoSave = true) }
+            FirstConvertPopout.ASK_AUTO_COPY -> updateSettings { it.copy(hasPromptedFirstConvertAutoCopy = true) }
+            null -> return
+        }
+        advancePopout()
+    }
+
+    private fun advancePopout() {
+        val next = pendingPopouts.removeFirstOrNull()
+        _state.update { it.copy(activePopout = next) }
     }
 
     fun cancelConvert() {
@@ -1269,6 +1339,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val ok = LibraryRepository.exportToGallery(getApplication(), File(res.outputPath), s.outputFolder)
             showToast(if (ok) "Saved to Pictures/EzWEBP" else "Couldn't save to Gallery")
+        }
+    }
+
+    fun addOriginalWebpToLibrary() {
+        val s = _state.value
+        val info = s.mediaInfo ?: return
+        if (info.kind == MediaKind.IMAGE_SEQUENCE) return
+        val file = s.sourceFiles.firstOrNull()?.takeIf { it.exists() } ?: return
+        val isWebp = info.kind == MediaKind.ANIMATED_WEBP || file.extension.equals("webp", ignoreCase = true)
+        if (!isWebp) return
+        val stem = s.outputFileName.ifBlank { file.nameWithoutExtension }.ifBlank { "ezwebp_${System.currentTimeMillis()}" }
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepo.saveToLibrary(file, stem, s.outputFolder, "webp")
+            refreshLibrary()
+            _state.update { it.copy(sourceAddedToLibrary = true) }
+            showToast(if (s.outputFolder.isBlank()) "Added to Library" else "Added to ${s.outputFolder}")
+        }
+    }
+
+    fun importFilesToLibrary(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val targetFolder = when (val f = _state.value.libraryFilter) {
+            is LibraryFilter.Folder -> f.name
+            else -> ""
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            var added = 0
+            var skipped = 0
+            uris.forEach { uri ->
+                val tmp = copyUriToCache(uri)
+                if (tmp == null) {
+                    skipped++
+                    return@forEach
+                }
+                try {
+                    val ext = tmp.extension.lowercase()
+                    if (ext != "webp" && ext != "gif") {
+                        skipped++
+                        return@forEach
+                    }
+                    val stem = tmp.nameWithoutExtension.ifBlank { "imported_${System.currentTimeMillis()}" }
+                    libraryRepo.saveToLibrary(tmp, stem, targetFolder, ext)
+                    added++
+                } finally {
+                    runCatching { tmp.delete() }
+                }
+            }
+            if (added > 0) {
+                refreshLibrary()
+                val dest = targetFolder.ifBlank { "Library" }
+                val skipNote = if (skipped > 0) " ($skipped skipped)" else ""
+                showToast("Added $added ${if (added == 1) "item" else "items"} to $dest$skipNote")
+            } else {
+                showToast("Only WebP and GIF files can be added directly to the Library")
+            }
         }
     }
 

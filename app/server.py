@@ -644,6 +644,63 @@ class AppState:
         shutil.copy2(src_path, dest_path)
         return {"saved_path": dest_path, "destination": "custom"}
 
+    def save_source_to_library(self, custom_name: Optional[str] = None, folder: Optional[str] = None) -> dict:
+        with self.lock:
+            if not self.source or self.source.kind == "sequence" or not os.path.isfile(self.source.path):
+                raise ValueError("Only WebP source files can be added directly to the Library.")
+            src_path = self.source.path
+            if not src_path.lower().endswith(".webp"):
+                raise ValueError("Only WebP source files can be added directly to the Library.")
+            default_stem = self._suggest_output_stem()
+            target_folder = self.settings.default_library_folder if folder is None else str(folder)
+
+        stem = (custom_name or "").strip()
+        if stem.lower().endswith(".webp"):
+            stem = stem[:-5].strip()
+        elif stem.lower().endswith(".gif"):
+            stem = stem[:-4].strip()
+        if not stem:
+            stem = default_stem
+
+        saved = self.library.save_webp(src_path, stem, folder=target_folder)
+        return {
+            "saved_path": saved["saved_path"],
+            "destination": "library",
+            "folder": saved["item"]["folder"],
+            "item": saved["item"],
+        }
+
+    def import_files_to_library(
+        self,
+        entries: list[str] | list[tuple[str, str]],
+        folder: str = "",
+    ) -> dict:
+        """Copy existing WebP/GIF files straight into the Library."""
+        added: list[dict] = []
+        skipped = 0
+        target_folder = str(folder or "").strip()
+        for entry in entries:
+            if isinstance(entry, tuple):
+                file_path, orig_name = entry
+            else:
+                file_path = str(entry)
+                orig_name = Path(file_path).name
+            lower_name = orig_name.lower()
+            if not (lower_name.endswith(".webp") or lower_name.endswith(".gif")) or not os.path.isfile(file_path):
+                skipped += 1
+                continue
+            stem = Path(orig_name).stem.strip() or "imported"
+            saved = self.library.save_webp(file_path, stem, folder=target_folder)
+            added.append(saved["item"])
+        if not added:
+            raise ValueError("Only WebP and GIF files can be added directly to the Library.")
+        return {
+            "added": added,
+            "count": len(added),
+            "skipped": skipped,
+            "folder": added[0]["folder"],
+        }
+
     def open_library_item(self, rel_path: str) -> MediaInfo:
         """Open a saved Library WebP via a workspace copy so edits can safely replace it."""
         fp = self.library.resolve_item_path(rel_path)
@@ -893,6 +950,25 @@ def _parse_multipart(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
                 payload = part.get_payload(decode=True) or b""
                 files.append((Path(filename).name, payload))
     return files
+
+
+def _parse_multipart_with_fields(content_type: str, body: bytes) -> tuple[list[tuple[str, bytes]], dict[str, str]]:
+    """Parse multipart/form-data file uploads and text form fields using stdlib email.parser."""
+    raw_msg = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + body
+    msg = BytesParser(policy=policy.default).parsebytes(raw_msg)
+    files: list[tuple[str, bytes]] = []
+    fields: dict[str, str] = {}
+    if msg.is_multipart():
+        for part in msg.iter_parts():
+            filename = part.get_filename()
+            name = part.get_param("name", header="content-disposition")
+            if filename:
+                payload = part.get_payload(decode=True) or b""
+                files.append((Path(filename).name, payload))
+            elif name:
+                payload = part.get_payload(decode=True) or b""
+                fields[str(name)] = payload.decode("utf-8", errors="replace").strip()
+    return files, fields
 
 
 def _make_handler(state: AppState):
@@ -1573,6 +1649,57 @@ def _make_handler(state: AppState):
                         destination=str(destination) if destination else None,
                     )
                     self._send_json({**saved, "state": state.to_dict()})
+                    return
+
+                if path == "/api/source/save-library":
+                    body = self._read_json_body()
+                    custom_name = body.get("filename") if isinstance(body, dict) else None
+                    folder = body.get("folder") if isinstance(body, dict) and "folder" in body else None
+                    saved = state.save_source_to_library(
+                        custom_name=str(custom_name) if custom_name else None,
+                        folder=str(folder) if folder is not None else None,
+                    )
+                    self._send_json({**saved, "state": state.to_dict()})
+                    return
+
+                if path == "/api/library/import":
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "multipart/form-data" in ctype:
+                        length = int(self.headers.get("Content-Length") or 0)
+                        if length <= 0:
+                            self._send_error_json("No files received.", 400)
+                            return
+                        raw_body = self.rfile.read(length)
+                        files, fields = _parse_multipart_with_fields(self.headers.get("Content-Type") or "", raw_body)
+                        if not files:
+                            self._send_error_json("No files received.", 400)
+                            return
+                        folder = fields.get("folder", "")
+                        temp_entries: list[tuple[str, str]] = []
+                        try:
+                            for orig_name, content in files:
+                                dest = state.workspace.safe_upload_path(orig_name)
+                                with open(dest, "wb") as fh:
+                                    fh.write(content)
+                                temp_entries.append((dest, orig_name))
+                            result = state.import_files_to_library(temp_entries, folder=folder)
+                        finally:
+                            for dest, _ in temp_entries:
+                                try:
+                                    if os.path.isfile(dest):
+                                        os.remove(dest)
+                                except OSError:
+                                    pass
+                        self._send_json({**result, "state": state.to_dict()})
+                        return
+                    body = self._read_json_body()
+                    paths = body.get("paths") if isinstance(body, dict) else None
+                    if not isinstance(paths, list) or not paths:
+                        self._send_error_json("paths must be a non-empty list.", 400)
+                        return
+                    folder = str(body.get("folder") or "")
+                    result = state.import_files_to_library([str(p) for p in paths], folder=folder)
+                    self._send_json({**result, "state": state.to_dict()})
                     return
 
                 if path == "/api/library/folders":

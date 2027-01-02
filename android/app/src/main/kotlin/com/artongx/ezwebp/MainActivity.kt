@@ -11,6 +11,8 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -66,6 +68,7 @@ import coil.ImageLoader
 import coil.decode.ImageDecoderDecoder
 import com.artongx.ezwebp.ui.AppTab
 import com.artongx.ezwebp.ui.EzUiState
+import com.artongx.ezwebp.ui.FirstConvertPopout
 import com.artongx.ezwebp.ui.MainViewModel
 import com.artongx.ezwebp.ui.components.DiscordTierDialog
 import com.artongx.ezwebp.ui.components.EzWebpLogoMark
@@ -113,10 +116,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val libraryImportPicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenMultipleDocuments(),
+            ) { uris ->
+                if (uris.isNotEmpty()) {
+                    viewModel.importFilesToLibrary(uris)
+                }
+            }
+
             EzWebpTheme(themeMode = state.settings.theme) {
                 EzWebpAppShell(
                     state = state,
                     onOpenPicker = { mediaPicker.launch(arrayOf("video/*", "image/*")) },
+                    onImportToLibrary = { libraryImportPicker.launch(arrayOf("image/webp", "image/gif")) },
                     vm = viewModel,
                 )
             }
@@ -139,6 +151,7 @@ class MainActivity : ComponentActivity() {
 fun EzWebpAppShell(
     state: EzUiState,
     onOpenPicker: () -> Unit,
+    onImportToLibrary: () -> Unit,
     vm: MainViewModel,
 ) {
     val ez = EzTheme.colors
@@ -331,6 +344,7 @@ fun EzWebpAppShell(
                         onShareResult = vm::shareResult,
                         onCopyResult = vm::copyResult,
                         onSaveToLibrary = vm::saveResultToLibrary,
+                        onAddSourceToLibrary = vm::addOriginalWebpToLibrary,
                         onSaveToGallery = vm::saveResultToGallery,
                         onSaveOriginal = vm::saveOriginalSource,
                         onViewInLibrary = { vm.setTab(AppTab.LIBRARY) },
@@ -359,6 +373,7 @@ fun EzWebpAppShell(
                         onSaveToGallery = vm::saveLibraryItemToGallery,
                         onOpenLightbox = vm::openLightbox,
                         onCloseLightbox = vm::closeLightbox,
+                        onImportFiles = onImportToLibrary,
                     )
                 }
             }
@@ -395,7 +410,107 @@ fun EzWebpAppShell(
             }
         }
 
-        // Transient Toast Pill (clamped neatly above bottom nav)
+        // Subtle non-blocking first-convert popout card
+        AnimatedVisibility(
+            visible = state.activePopout != null,
+            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 70.dp, start = 14.dp, end = 14.dp),
+        ) {
+            val popout = state.activePopout
+            if (popout != null) {
+                val isAutoSave = popout == FirstConvertPopout.AUTO_SAVED_LIBRARY
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ez.surface)
+                        .border(1.dp, ez.freshBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(ez.fresh),
+                        )
+                        Text(
+                            text = if (isAutoSave) "Auto-saved to Library" else "Auto-copy converted WebPs?",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ez.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Dismiss",
+                            tint = ez.muted,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clickable(onClick = vm::dismissActivePopout),
+                        )
+                    }
+                    Text(
+                        text = if (isAutoSave) {
+                            "Converted WebPs save to your Library automatically. Keep it on?"
+                        } else {
+                            "Automatically copy each WebP to your clipboard right after converting?"
+                        },
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = ez.inkSecondary,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ez.primary)
+                                .clickable {
+                                    if (isAutoSave) vm.onPopoutKeepAutoSave() else vm.onPopoutEnableAutoCopy()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = if (isAutoSave) "Keep on" else "Yes, turn on",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ez.primaryInk,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ez.surfaceSubtle)
+                                .border(1.dp, ez.border, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    if (isAutoSave) vm.onPopoutDisableAutoSave() else vm.onPopoutDeclineAutoCopy()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = if (isAutoSave) "Turn off" else "No thanks",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = ez.inkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Transient Toast Pill (clamped neatly above bottom nav / popout)
         AnimatedVisibility(
             visible = state.toastMessage != null,
             enter = fadeIn(),
@@ -403,7 +518,7 @@ fun EzWebpAppShell(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = 72.dp, start = 24.dp, end = 24.dp),
+                .padding(bottom = if (state.activePopout != null) 202.dp else 72.dp, start = 24.dp, end = 24.dp),
         ) {
             Box(
                 modifier = Modifier

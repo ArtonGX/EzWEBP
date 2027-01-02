@@ -23,6 +23,8 @@ data class AppSettings(
     val autoSaveToLibrary: Boolean = true,
     val autoSaveToGallery: Boolean = false,
     val autoCopyOnConvert: Boolean = false,
+    val hasPromptedFirstConvertAutoSave: Boolean = false,
+    val hasPromptedFirstConvertAutoCopy: Boolean = false,
     val autoPlayLibrary: Boolean = true,
     val checkUpdatesOnStartup: Boolean = true,
     val tutorialCompleted: Boolean = false,
@@ -42,6 +44,8 @@ class SettingsStore(context: Context) {
         autoSaveToLibrary = prefs.getBoolean("auto_save_library", true),
         autoSaveToGallery = prefs.getBoolean("auto_save_gallery", false),
         autoCopyOnConvert = prefs.getBoolean("auto_copy_on_convert", false),
+        hasPromptedFirstConvertAutoSave = prefs.getBoolean("prompted_first_autosave", false),
+        hasPromptedFirstConvertAutoCopy = prefs.getBoolean("prompted_first_autocopy", false),
         autoPlayLibrary = prefs.getBoolean("auto_play_library", true),
         checkUpdatesOnStartup = prefs.getBoolean("check_updates_startup", true),
         tutorialCompleted = prefs.getBoolean("tutorial_completed", false),
@@ -59,6 +63,8 @@ class SettingsStore(context: Context) {
             .putBoolean("auto_save_library", next.autoSaveToLibrary)
             .putBoolean("auto_save_gallery", next.autoSaveToGallery)
             .putBoolean("auto_copy_on_convert", next.autoCopyOnConvert)
+            .putBoolean("prompted_first_autosave", next.hasPromptedFirstConvertAutoSave)
+            .putBoolean("prompted_first_autocopy", next.hasPromptedFirstConvertAutoCopy)
             .putBoolean("auto_play_library", next.autoPlayLibrary)
             .putBoolean("check_updates_startup", next.checkUpdatesOnStartup)
             .putBoolean("tutorial_completed", next.tutorialCompleted)

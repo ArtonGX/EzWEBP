@@ -21,9 +21,12 @@
     customNameDirty: false,
     savedOutputInfo: null,
     saveStatusStale: false,
+    sourceAddedToLib: false,
     shiftDown: false,
     toastTimer: null,
     toastActionFn: null,
+    popoutQueue: [],
+    activePopout: null,
     dragDepth: 0,
 
     // Library state
@@ -169,6 +172,94 @@
     state.toastTimer = setTimeout(() => {
       toast.classList.add("hidden");
     }, actionLabel ? 5200 : 3000);
+  }
+
+  function showNextSubtlePopout() {
+    if (state.activePopout || !state.popoutQueue.length) return;
+    const next = state.popoutQueue.shift();
+    state.activePopout = next;
+    $("subtlePopoutTitle").textContent = next.title;
+    $("subtlePopoutBody").textContent = next.body;
+    $("subtlePopoutPrimaryBtn").textContent = next.primaryLabel;
+    $("subtlePopoutSecondaryBtn").textContent = next.secondaryLabel;
+    $("subtlePopout").classList.remove("hidden");
+  }
+
+  function dismissSubtlePopout(runDismiss = false) {
+    const cur = state.activePopout;
+    state.activePopout = null;
+    $("subtlePopout").classList.add("hidden");
+    if (runDismiss && cur?.onDismiss) {
+      Promise.resolve(cur.onDismiss()).catch(() => {});
+    }
+    if (state.popoutQueue.length) {
+      setTimeout(() => showNextSubtlePopout(), 160);
+    }
+  }
+
+  function maybeQueueFirstConvertPopouts(updated) {
+    if (updated?.output?.output_format !== "webp" || updated.editing_library_item) return;
+    const settings = updated.settings || {};
+    if (
+      !settings.has_prompted_first_convert_autosave &&
+      updated.last_auto_saved?.destination === "library" &&
+      !state.popoutQueue.some((p) => p.id === "autosave") &&
+      state.activePopout?.id !== "autosave"
+    ) {
+      state.popoutQueue.push({
+        id: "autosave",
+        title: "Auto-saved to Library",
+        body: "Converted WebPs save to your Library automatically. Keep it on?",
+        primaryLabel: "Keep on",
+        secondaryLabel: "Turn off",
+        onPrimary: async () => {
+          await patchSettings({ has_prompted_first_convert_autosave: true });
+        },
+        onSecondary: async () => {
+          await patchSettings({
+            auto_save_on_convert: false,
+            has_prompted_first_convert_autosave: true,
+          });
+          showToast("Auto-save turned off — change anytime in Settings");
+        },
+        onDismiss: async () => {
+          await patchSettings({ has_prompted_first_convert_autosave: true });
+        },
+      });
+    }
+    if (
+      !settings.has_prompted_first_convert_autocopy &&
+      !settings.auto_copy_on_convert &&
+      !state.popoutQueue.some((p) => p.id === "autocopy") &&
+      state.activePopout?.id !== "autocopy"
+    ) {
+      state.popoutQueue.push({
+        id: "autocopy",
+        title: "Auto-copy converted WebPs?",
+        body: "Automatically copy each WebP to your clipboard right after converting?",
+        primaryLabel: "Yes, turn on",
+        secondaryLabel: "No thanks",
+        onPrimary: async () => {
+          await patchSettings({
+            auto_copy_on_convert: true,
+            has_prompted_first_convert_autocopy: true,
+          });
+          try {
+            await apiFetch("/api/output/copy", { method: "POST" });
+            showToast("Auto-copy enabled & copied");
+          } catch (_) {
+            showToast("Auto-copy enabled");
+          }
+        },
+        onSecondary: async () => {
+          await patchSettings({ has_prompted_first_convert_autocopy: true });
+        },
+        onDismiss: async () => {
+          await patchSettings({ has_prompted_first_convert_autocopy: true });
+        },
+      });
+    }
+    showNextSubtlePopout();
   }
 
   async function apiFetch(url, options = {}) {
@@ -1913,6 +2004,8 @@
       $("cropOverlay").classList.add("hidden");
       $("editingLibPill").classList.add("hidden");
       $("editLibActions").classList.add("hidden");
+      $("addSourceToLibBtn").classList.add("hidden");
+      state.sourceAddedToLib = false;
       $("downloadSourceBtn").classList.add("hidden");
       $("sendToEmoteBtn").classList.add("hidden");
       updateCropIndicator();
@@ -1946,6 +2039,7 @@
     if (state.lastSourceId !== sourceId) {
       state.lastSourceId = sourceId;
       state.viewMode = "source";
+      state.sourceAddedToLib = false;
       delete $("saveFolderSelect").dataset.userPicked;
       $("saveFolderSelect").value = appData.settings?.default_library_folder || "";
       initDefaultsForSource(src);
@@ -1959,6 +2053,13 @@
       const dims = getEffectiveSourceDims() || src;
       $("widthInput").placeholder = String(dims.width);
       $("heightInput").placeholder = String(dims.height);
+    }
+
+    const addSrcBtn = $("addSourceToLibBtn");
+    const showAddSrc = isSourceWebp(src) && !editItem;
+    addSrcBtn.classList.toggle("hidden", !showAddSrc);
+    if (showAddSrc) {
+      $("addSourceToLibLabel").textContent = state.sourceAddedToLib ? "Added ✓" : "Add to Library";
     }
 
     const clipPills = $("clipPills");
@@ -2404,6 +2505,7 @@
           ? `Ready & copied · ${formatBytes(updated.output?.file_size)}`
           : `Ready · ${formatBytes(updated.output?.file_size)}`
       );
+      maybeQueueFirstConvertPopouts(updated);
     } catch (err) {
       $("convertProgress").classList.add("hidden");
       if (err && err.cancelled) {
@@ -2436,6 +2538,39 @@
     const raw = (src?.filename || src?.path || "").trim();
     const m = raw.match(/\.([a-z0-9]{2,5})$/i);
     return m ? m[1].toUpperCase() : "Original";
+  }
+
+  function isSourceWebp(src) {
+    if (!src || src.kind === "sequence") return false;
+    if (src.kind === "webp") return true;
+    return (src.filename || src.path || "").toLowerCase().endsWith(".webp");
+  }
+
+  async function handleAddSourceToLibrary() {
+    const src = state.app?.source;
+    if (!isSourceWebp(src)) return;
+    const btn = $("addSourceToLibBtn");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/source/save-library", {
+        method: "POST",
+        body: JSON.stringify({
+          filename: $("outputNameInput").value.trim() || undefined,
+          folder: $("saveFolderSelect").value,
+        }),
+      });
+      state.sourceAddedToLib = true;
+      renderApp(res.state);
+      showToast(
+        res.folder ? `Added to ${res.folder}` : "Added to Library",
+        "View in Library",
+        () => setActiveNav("library")
+      );
+    } catch (err) {
+      showToast(err?.message || "Could not add WebP to Library.");
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   async function handleSaveOriginal() {
@@ -2654,6 +2789,58 @@
 
     const allSelected = visibleItems.length > 0 && count === visibleItems.length;
     $("bulkSelectAllBtn").textContent = allSelected ? "Clear" : "Select All";
+  }
+
+  function getActiveLibraryImportFolder() {
+    const f = state.libFolder || "";
+    if (!f || f === "__all__" || f === "__favorites__") return "";
+    return f;
+  }
+
+  async function onLibraryImported(res) {
+    if (res?.state) renderApp(res.state);
+    await loadLibrary();
+    const count = Number(res?.count || 0);
+    const dest = res?.folder ? res.folder : "Library";
+    const skipNote = res?.skipped ? ` (${res.skipped} skipped)` : "";
+    showToast(`Added ${count} ${count === 1 ? "item" : "items"} to ${dest}${skipNote}`);
+  }
+
+  async function uploadLibraryImportFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const fd = new FormData();
+    fd.append("folder", getActiveLibraryImportFolder());
+    files.forEach((f) => fd.append("files", f, f.name));
+    try {
+      const resp = await fetch("/api/library/import", { method: "POST", body: fd });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || "Could not add files to Library.");
+      await onLibraryImported(data);
+    } catch (err) {
+      showToast(err?.message || "Could not add files to Library.");
+    }
+  }
+
+  async function handleLibraryImport() {
+    if (hasBridge() && typeof window.pywebview.api.open_library_import_files === "function") {
+      try {
+        const paths = await window.pywebview.api.open_library_import_files();
+        if (!paths || !paths.length) return;
+        const res = await apiFetch("/api/library/import", {
+          method: "POST",
+          body: JSON.stringify({
+            paths,
+            folder: getActiveLibraryImportFolder(),
+          }),
+        });
+        await onLibraryImported(res);
+      } catch (err) {
+        showToast(err?.message || "Could not add files to Library.");
+      }
+    } else {
+      $("libraryImportInput").click();
+    }
   }
 
   function setSelectMode(enabled) {
@@ -4425,7 +4612,8 @@
       renderApp(state.app);
     });
 
-    // Visual Crop & Save Original controls
+    // Visual Crop, Add to Library & Save Original controls
+    $("addSourceToLibBtn").addEventListener("click", handleAddSourceToLibrary);
     $("downloadSourceBtn").addEventListener("click", handleSaveOriginal);
     $("cropBtn").addEventListener("click", () => setCropMode(!state.cropMode));
     $("cropDoneBtn").addEventListener("click", () => setCropMode(false));
@@ -4914,6 +5102,19 @@
       $("toast").classList.add("hidden");
     });
 
+    // Subtle first-convert popout actions
+    $("subtlePopoutPrimaryBtn").addEventListener("click", async () => {
+      const p = state.activePopout;
+      dismissSubtlePopout(false);
+      if (p?.onPrimary) await p.onPrimary();
+    });
+    $("subtlePopoutSecondaryBtn").addEventListener("click", async () => {
+      const p = state.activePopout;
+      dismissSubtlePopout(false);
+      if (p?.onSecondary) await p.onSecondary();
+    });
+    $("subtlePopoutCloseBtn").addEventListener("click", () => dismissSubtlePopout(true));
+
     // Library controls
     $("railAllBtn").addEventListener("click", () => {
       resetBulkDeleteArm();
@@ -4981,7 +5182,13 @@
       }
     });
 
-    // Selection mode & bulk action bar
+    // Direct import to Library & selection mode
+    $("libraryImportBtn").addEventListener("click", handleLibraryImport);
+    $("libraryImportInput").addEventListener("change", async (e) => {
+      const files = e.target.files;
+      await uploadLibraryImportFiles(files);
+      e.target.value = "";
+    });
     $("librarySelectBtn").addEventListener("click", () => setSelectMode(!state.libSelectMode));
     $("bulkDoneBtn").addEventListener("click", () => setSelectMode(false));
     $("bulkSelectAllBtn").addEventListener("click", () => {
@@ -6416,6 +6623,7 @@
 
   function closeEmoteLibraryModal() {
     $("emoteLibraryModal").classList.add("hidden");
+    $("emoteLibGrid").innerHTML = "";
   }
 
   function renderEmoteLibGrid() {
@@ -6431,19 +6639,52 @@
       return;
     }
     empty.classList.add("hidden");
+    const hoverPlay = state.app?.settings?.library_hover_play !== false;
     items.forEach((it) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "emote-lib-card";
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "emote-lib-thumb-wrap";
       const img = document.createElement("img");
       img.className = "emote-lib-thumb";
       img.loading = "lazy";
       img.alt = it.name;
-      img.src = `/media/library/${encodeRelPath(it.rel_path)}`;
+      const cacheBust = it.modified_at ? Math.round(it.modified_at * 1000) : Date.now();
+      const isAnimated = (it.frame_count || 1) > 1;
+      const animUrl = `/media/library/${encodeRelPath(it.rel_path)}?t=${cacheBust}`;
+      if (isAnimated && hoverPlay) {
+        const staticUrl = `/media/library-frame/0?rel_path=${encodeURIComponent(it.rel_path)}&thumb=card&t=${cacheBust}`;
+        let playing = false;
+        img.src = staticUrl;
+        const playBadge = document.createElement("span");
+        playBadge.className = "lib-anim-badge";
+        playBadge.textContent = "▶";
+        thumbWrap.append(img, playBadge);
+        const startPlay = () => {
+          if (playing) return;
+          playing = true;
+          img.src = animUrl;
+          btn.classList.add("is-playing");
+        };
+        const stopPlay = () => {
+          if (!playing || btn.matches(":hover") || document.activeElement === btn) return;
+          playing = false;
+          img.src = staticUrl;
+          btn.classList.remove("is-playing");
+        };
+        btn.addEventListener("mouseenter", startPlay);
+        btn.addEventListener("focus", startPlay);
+        btn.addEventListener("mouseleave", stopPlay);
+        btn.addEventListener("blur", stopPlay);
+      } else {
+        img.src = animUrl;
+        thumbWrap.appendChild(img);
+      }
       const name = document.createElement("span");
       name.className = "emote-lib-name";
       name.textContent = it.name;
-      btn.append(img, name);
+      btn.append(thumbWrap, name);
       btn.addEventListener("click", () => loadEmoteFromLibrary(it.rel_path));
       grid.appendChild(btn);
     });

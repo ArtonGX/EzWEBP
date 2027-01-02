@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.3
+### What's New & Improvements
+- **Direct `+ Add` Import in Library (Windows & Android)**: Added a **`+ Add`** button in the Library toolbar to import one or more existing `.webp` or `.gif` files straight into the active folder (or Unsorted) without going through the Converter.
+- **One-Click `Add to Library` for Loaded WebPs (Windows & Android)**: Opening or fetching a file that is already a `.webp` now shows a direct **Add to Library** shortcut (stage toolbar on Windows, action pill on Android) to save it straight to your Library without re-converting.
+- **Auto-Save to Library Default & Subtle First-Convert Popouts (Windows & Android)**: Enabled Auto-save to Library by default on Windows (matching Android), and added subtle, non-blocking floating popout cards after your first converted WebP to confirm auto-save (`Keep on` / `Turn off`) and optionally turn on Auto-copy (`Yes, turn on` / `No thanks`).
+- **Emote Maker Library Hover-to-Play (Windows)**: Animated items in **Emote Maker → From Library** now stay paused on their first frame with a `▶` badge and only play the hovered or focused card, matching the main Library.
+
 ## v1.6.2
 ### Fixes
 - **Trimmed Animated WebP / GIF Playback (Windows & Android)**: Playing a trimmed or scrubbed animated WebP/GIF now loops strictly inside your `[In, Out]` selection in lockstep with the playhead (with browser-cached versioned frame responses on Windows and in-memory `MediaScrubSession` frame playback on Android) instead of replaying the full source clip.

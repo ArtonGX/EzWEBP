@@ -198,8 +198,10 @@ class AppSettings:
     library_dir: str = field(default_factory=default_library_dir)
     default_save_target: str = "library"  # "library" | "custom"
     default_library_folder: str = ""  # "" = Unsorted root
-    auto_save_on_convert: bool = False
+    auto_save_on_convert: bool = True
     auto_copy_on_convert: bool = False
+    has_prompted_first_convert_autosave: bool = False
+    has_prompted_first_convert_autocopy: bool = False
     filename_mode: str = "original"  # "original" | "timestamp" | "prefix"
     filename_prefix: str = "ezwebp"
     has_seen_tutorial: bool = False
@@ -273,6 +275,10 @@ class AppSettings:
             self.auto_save_on_convert = bool(patch["auto_save_on_convert"])
         if "auto_copy_on_convert" in patch:
             self.auto_copy_on_convert = bool(patch["auto_copy_on_convert"])
+        if "has_prompted_first_convert_autosave" in patch:
+            self.has_prompted_first_convert_autosave = bool(patch["has_prompted_first_convert_autosave"])
+        if "has_prompted_first_convert_autocopy" in patch:
+            self.has_prompted_first_convert_autocopy = bool(patch["has_prompted_first_convert_autocopy"])
         if "filename_mode" in patch:
             mode = str(patch["filename_mode"]).lower().strip()
             if mode in VALID_FILENAME_MODES:

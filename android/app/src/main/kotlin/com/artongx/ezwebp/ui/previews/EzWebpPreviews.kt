@@ -58,6 +58,7 @@ fun EditorLandingDarkPreview() {
                 onShareResult = {},
                 onCopyResult = {},
                 onSaveToLibrary = {},
+                onAddSourceToLibrary = {},
                 onSaveToGallery = {},
                 onSaveOriginal = {},
                 onViewInLibrary = {},
@@ -108,6 +109,7 @@ fun EditorLandingOledNarrowPreview() {
                 onShareResult = {},
                 onCopyResult = {},
                 onSaveToLibrary = {},
+                onAddSourceToLibrary = {},
                 onSaveToGallery = {},
                 onSaveOriginal = {},
                 onViewInLibrary = {},
@@ -153,6 +155,7 @@ fun LibrarySelectModePreview() {
                 onSaveToGallery = {},
                 onOpenLightbox = {},
                 onCloseLightbox = {},
+                onImportFiles = {},
             )
         }
     }

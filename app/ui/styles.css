@@ -2097,6 +2097,86 @@ body.window-maximized .win-btn .icon-restore {
   opacity: 0.85;
 }
 
+@keyframes popoutIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.subtle-popout {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  width: min(328px, calc(100vw - 32px));
+  z-index: 85;
+  background: var(--surface);
+  border: 1px solid var(--fresh-border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  animation: popoutIn 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.subtle-popout-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.subtle-popout-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fresh);
+  flex-shrink: 0;
+}
+
+.subtle-popout-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+}
+
+.subtle-popout-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.subtle-popout-close:hover {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.subtle-popout-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.subtle-popout-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
 /* EzWEBP Branding & Topbar Navigation */
 .topbar-left {
   display: flex;
@@ -4154,17 +4234,40 @@ kbd {
   transition: border-color 0.14s ease, background 0.14s ease;
 }
 
-.emote-lib-card:hover {
+.emote-lib-card:hover,
+.emote-lib-card:focus-visible {
   border-color: var(--fresh);
   background: var(--fresh-bg);
+  outline: none;
+}
+
+.emote-lib-thumb-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface-subtle);
 }
 
 .emote-lib-thumb {
   width: 100%;
-  aspect-ratio: 1 / 1;
+  height: 100%;
   object-fit: contain;
-  border-radius: 6px;
-  background: var(--surface-subtle);
+  display: block;
+}
+
+.emote-lib-thumb-wrap .lib-anim-badge {
+  right: 5px;
+  bottom: 5px;
+  width: 20px;
+  height: 20px;
+  font-size: 9px;
+}
+
+.emote-lib-card.is-playing .lib-anim-badge {
+  opacity: 0;
+  transform: scale(0.85);
 }
 
 .emote-lib-name {

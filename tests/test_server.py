@@ -688,9 +688,9 @@ def test_gif_export_hover_play_setting_and_card_thumb_endpoint(server: LocalMedi
 def test_bridge_file_dialog_filters_valid():
     from webview.util import parse_file_type
 
-    from app.bridge import OPEN_FILE_TYPES, SAVE_GIF_FILE_TYPES, SAVE_WEBP_FILE_TYPES
+    from app.bridge import LIBRARY_IMPORT_FILE_TYPES, OPEN_FILE_TYPES, SAVE_GIF_FILE_TYPES, SAVE_WEBP_FILE_TYPES
 
-    for group in (OPEN_FILE_TYPES, SAVE_WEBP_FILE_TYPES, SAVE_GIF_FILE_TYPES):
+    for group in (OPEN_FILE_TYPES, SAVE_WEBP_FILE_TYPES, SAVE_GIF_FILE_TYPES, LIBRARY_IMPORT_FILE_TYPES):
         assert len(group) > 0
         for f in group:
             desc, exts = parse_file_type(f)
@@ -1275,3 +1275,116 @@ def test_animated_source_frame_scrub_endpoints(server: LocalMediaServer):
     fs_emote = requests.get(f"{base}/media/emote/source-filmstrip", timeout=10)
     assert fs_emote.status_code == 200
     assert fs_emote.headers.get("Content-Type") == "image/jpeg"
+
+
+def test_add_webp_source_to_library(server: LocalMediaServer):
+    import io
+    import os
+
+    base = server.url.rstrip("/")
+
+    # Upload a static WebP source and save it straight to Library without converting
+    webp_buf = io.BytesIO()
+    Image.new("RGBA", (64, 64), (34, 197, 94, 255)).save(webp_buf, format="WEBP")
+    up_w = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("ready.webp", webp_buf.getvalue(), "image/webp")},
+        timeout=10,
+    )
+    assert up_w.status_code == 200
+    before_total = up_w.json()["library_total"]
+
+    add_w = requests.post(
+        f"{base}/api/source/save-library",
+        json={"filename": "my_ready_webp", "folder": ""},
+        timeout=10,
+    )
+    assert add_w.status_code == 200
+    payload = add_w.json()
+    assert payload["destination"] == "library"
+    assert payload["state"]["library_total"] == before_total + 1
+    assert os.path.isfile(payload["saved_path"])
+    assert payload["saved_path"].lower().endswith(".webp")
+
+    # Non-WebP sources should be rejected cleanly with HTTP 400
+    png_buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (20, 120, 220)).save(png_buf, format="PNG")
+    up_p = requests.post(
+        f"{base}/api/upload",
+        files={"files": ("not_webp.png", png_buf.getvalue(), "image/png")},
+        timeout=10,
+    )
+    assert up_p.status_code == 200
+    add_p = requests.post(f"{base}/api/source/save-library", json={}, timeout=10)
+    assert add_p.status_code == 400
+
+
+def test_library_direct_import_endpoint(server: LocalMediaServer, tmp_path: Path):
+    import io
+
+    base = server.url.rstrip("/")
+
+    # Create temp .webp, .gif, and .png files on disk
+    webp_path = tmp_path / "direct_one.webp"
+    gif_path = tmp_path / "direct_two.gif"
+    png_path = tmp_path / "skip_me.png"
+    Image.new("RGBA", (48, 48), (34, 197, 94, 255)).save(webp_path, format="WEBP")
+    Image.new("RGB", (48, 48), (240, 180, 40)).save(gif_path, format="GIF")
+    Image.new("RGB", (48, 48), (20, 100, 220)).save(png_path, format="PNG")
+
+    # JSON paths import: saves webp + gif, skips png
+    res_json = requests.post(
+        f"{base}/api/library/import",
+        json={"paths": [str(webp_path), str(gif_path), str(png_path)], "folder": ""},
+        timeout=10,
+    )
+    assert res_json.status_code == 200
+    body_json = res_json.json()
+    assert body_json["count"] == 2
+    assert body_json["skipped"] == 1
+    assert body_json["state"]["library_total"] == 2
+
+    # Multipart upload import into a specific folder
+    webp_buf = io.BytesIO()
+    Image.new("RGBA", (32, 32), (100, 200, 255, 255)).save(webp_buf, format="WEBP")
+    res_mp = requests.post(
+        f"{base}/api/library/import",
+        data={"folder": "Imported"},
+        files=[("files", ("from_browser.webp", webp_buf.getvalue(), "image/webp"))],
+        timeout=10,
+    )
+    assert res_mp.status_code == 200
+    body_mp = res_mp.json()
+    assert body_mp["count"] == 1
+    assert body_mp["folder"] == "Imported"
+    assert body_mp["state"]["library_total"] == 3
+
+    # Only unsupported files -> 400
+    res_bad = requests.post(
+        f"{base}/api/library/import",
+        json={"paths": [str(png_path)], "folder": ""},
+        timeout=10,
+    )
+    assert res_bad.status_code == 400
+
+
+def test_default_auto_save_and_first_convert_prompt_flags(server: LocalMediaServer):
+    defaults = AppSettings()
+    assert defaults.auto_save_on_convert is True
+    assert defaults.default_save_target == "library"
+    assert defaults.has_prompted_first_convert_autosave is False
+    assert defaults.has_prompted_first_convert_autocopy is False
+
+    base = server.url.rstrip("/")
+    res = requests.post(
+        f"{base}/api/settings",
+        json={
+            "has_prompted_first_convert_autosave": True,
+            "has_prompted_first_convert_autocopy": True,
+        },
+        timeout=5,
+    )
+    assert res.status_code == 200
+    settings = res.json()["settings"]
+    assert settings["has_prompted_first_convert_autosave"] is True
+    assert settings["has_prompted_first_convert_autocopy"] is True

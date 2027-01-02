@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
@@ -101,6 +102,7 @@ fun LibraryScreen(
     onSaveToGallery: (LibraryItem) -> Unit,
     onOpenLightbox: (LibraryItem) -> Unit,
     onCloseLightbox: () -> Unit,
+    onImportFiles: () -> Unit,
 ) {
     val ez = EzTheme.colors
     var sortExpanded by remember { mutableStateOf(false) }
@@ -193,6 +195,23 @@ fun LibraryScreen(
                         )
                     }
                 }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ez.freshBg)
+                    .border(1.dp, ez.freshBorder, RoundedCornerShape(10.dp))
+                    .clickable(onClick = onImportFiles),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.LibraryAdd,
+                    contentDescription = "Add WebP or GIF to Library",
+                    tint = ez.fresh,
+                    modifier = Modifier.size(20.dp),
+                )
             }
 
             Box(

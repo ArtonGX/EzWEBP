@@ -198,6 +198,11 @@ OPEN_FILE_TYPES = (
 )
 SAVE_WEBP_FILE_TYPES = ("WebP image (*.webp)", "All files (*.*)")
 SAVE_GIF_FILE_TYPES = ("GIF image (*.gif)", "All files (*.*)")
+LIBRARY_IMPORT_FILE_TYPES = (
+    "WebP and GIF (*.webp;*.gif)",
+    "WebP Images (*.webp)",
+    "GIF Images (*.gif)",
+)
 
 
 class DesktopBridge:
@@ -645,6 +650,29 @@ class DesktopBridge:
             directory=start_dir,
             allow_multiple=True,
             file_types=OPEN_FILE_TYPES,
+        )
+        if not result:
+            return []
+        if isinstance(result, (list, tuple)):
+            return [str(p) for p in result if p]
+        return [str(result)]
+
+    def open_library_import_files(self) -> list[str]:
+        """Open native multi-file picker for importing WebP or GIF files directly to Library."""
+        if self._window is None:
+            return []
+        import webview
+
+        fd = self._get_file_dialog_enum()
+        dialog_type = fd.OPEN if fd is not None else webview.OPEN_DIALOG
+        with self._state.lock:
+            start_dir = self._default_dir(self._state.settings.save_dir)
+
+        result = self._invoke_file_dialog(
+            dialog_type,
+            directory=start_dir,
+            allow_multiple=True,
+            file_types=LIBRARY_IMPORT_FILE_TYPES,
         )
         if not result:
             return []
