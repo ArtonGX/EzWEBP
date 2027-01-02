@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import threading
 import uuid
 from pathlib import Path
@@ -65,6 +66,109 @@ def sanitize_file_stem(name: str) -> str:
     if cleaned.upper() in _RESERVED_WIN_NAMES:
         raise ValueError(f"'{cleaned}' is a reserved Windows name.")
     return cleaned
+
+
+def _write_riff_chunk(fourcc: bytes, payload: bytes) -> bytes:
+    pad = b"\x00" if (len(payload) & 1) else b""
+    return fourcc + struct.pack("<I", len(payload)) + payload + pad
+
+
+def _try_slice_webp_lossless(src_path: Path, start_frame: int, end_frame: int) -> Optional[bytes]:
+    """Slice independent full-canvas WebP ANMF frames verbatim with zero decode/re-encode."""
+    try:
+        raw = src_path.read_bytes()
+        n = len(raw)
+        if n < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+            return None
+        vp8x_payload: Optional[bytes] = None
+        anim_payload: Optional[bytes] = None
+        canvas_w = 0
+        canvas_h = 0
+        anmf_slices: list[tuple[int, int]] = []  # (payload_start, payload_end)
+        off = 12
+        while off + 8 <= n:
+            fourcc = raw[off:off + 4]
+            sz = struct.unpack_from("<I", raw, off + 4)[0]
+            start = off + 8
+            end = start + sz
+            if end > n:
+                return None
+            if fourcc == b"VP8X" and sz >= 10:
+                vp8x_payload = raw[start:start + 10]
+                canvas_w = int.from_bytes(vp8x_payload[4:7], "little") + 1
+                canvas_h = int.from_bytes(vp8x_payload[7:10], "little") + 1
+            elif fourcc == b"ANIM" and sz >= 6:
+                anim_payload = raw[start:start + 6]
+            elif fourcc == b"ANMF" and sz >= 16:
+                anmf_slices.append((start, end))
+            off = end + (sz & 1)
+
+        if not anmf_slices or canvas_w <= 0 or canvas_h <= 0:
+            return None
+        s = int(start_frame)
+        e = int(end_frame)
+        if s < 0 or e >= len(anmf_slices) or s > e:
+            return None
+
+        kept = anmf_slices[s:e + 1]
+        for p_start, p_end in kept:
+            fx = int.from_bytes(raw[p_start:p_start + 3], "little") * 2
+            fy = int.from_bytes(raw[p_start + 3:p_start + 6], "little") * 2
+            fw = int.from_bytes(raw[p_start + 6:p_start + 9], "little") + 1
+            fh = int.from_bytes(raw[p_start + 9:p_start + 12], "little") + 1
+            flags = raw[p_start + 15]
+            # Require full-canvas, non-blending frames so dropping prior frames never alters output pixels.
+            if fx != 0 or fy != 0 or fw != canvas_w or fh != canvas_h or not (flags & 0x02):
+                return None
+
+        if len(kept) == 1:
+            p_start, p_end = kept[0]
+            sub_off = p_start + 16
+            alph: Optional[bytes] = None
+            bs_cc: Optional[bytes] = None
+            bs_data: Optional[bytes] = None
+            while sub_off + 8 <= p_end:
+                sc = raw[sub_off:sub_off + 4]
+                ss = struct.unpack_from("<I", raw, sub_off + 4)[0]
+                ss_start = sub_off + 8
+                ss_end = ss_start + ss
+                if ss_end > p_end:
+                    return None
+                if sc == b"ALPH":
+                    alph = raw[ss_start:ss_end]
+                elif sc in (b"VP8 ", b"VP8L"):
+                    bs_cc = sc
+                    bs_data = raw[ss_start:ss_end]
+                sub_off = ss_end + (ss & 1)
+            if bs_cc is None or bs_data is None:
+                return None
+            body = bytearray()
+            if alph is not None:
+                vp8x_single = bytearray(10)
+                vp8x_single[0] = 0x10
+                vp8x_single[4:7] = (canvas_w - 1).to_bytes(3, "little")
+                vp8x_single[7:10] = (canvas_h - 1).to_bytes(3, "little")
+                body.extend(_write_riff_chunk(b"VP8X", bytes(vp8x_single)))
+                body.extend(_write_riff_chunk(b"ALPH", alph))
+            body.extend(_write_riff_chunk(bs_cc, bs_data))
+            return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + bytes(body)
+
+        body = bytearray()
+        if vp8x_payload is not None:
+            body.extend(_write_riff_chunk(b"VP8X", vp8x_payload))
+        else:
+            vp8x_fb = bytearray(10)
+            vp8x_fb[0] = 0x02
+            vp8x_fb[4:7] = (canvas_w - 1).to_bytes(3, "little")
+            vp8x_fb[7:10] = (canvas_h - 1).to_bytes(3, "little")
+            body.extend(_write_riff_chunk(b"VP8X", bytes(vp8x_fb)))
+        body.extend(_write_riff_chunk(b"ANIM", anim_payload if anim_payload is not None else b"\x00\x00\x00\x00\x00\x00"))
+        for p_start, p_end in kept:
+            payload = raw[p_start:p_end]
+            body.extend(_write_riff_chunk(b"ANMF", payload))
+        return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + bytes(body)
+    except Exception:
+        return None
 
 
 class LibraryManager:
@@ -595,7 +699,7 @@ class LibraryManager:
                         im.seek(idx)
                         if idx not in target_indices:
                             continue
-                        frame = im.copy().convert("RGBA")
+                        frame = im.convert("RGBA")
                         if max_dim > 0 and max(frame.size) > max_dim:
                             frame.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
                         buf = io.BytesIO()
@@ -687,6 +791,29 @@ class LibraryManager:
         folder_name = "" if src.parent == root else src.parent.name
         ext = src.suffix.lower()
         is_gif = ext == ".gif"
+
+        # Fast path: lossless zero-decode RIFF WebP ANMF slicing for independent frames
+        sliced_bytes = None if is_gif else _try_slice_webp_lossless(src, start_frame, end_frame)
+        if sliced_bytes is not None:
+            if replace:
+                tmp_dest = src.parent / f".trim_{uuid.uuid4().hex[:8]}{ext}"
+                try:
+                    tmp_dest.write_bytes(sliced_bytes)
+                    os.replace(str(tmp_dest), str(src))
+                except Exception:
+                    if tmp_dest.exists():
+                        tmp_dest.unlink(missing_ok=True)
+                    raise
+                dest_path = src
+            else:
+                raw_name = (new_name or "").strip() or f"{src.stem}_trimmed"
+                stem = sanitize_file_stem(raw_name)
+                dest_str = make_unique_save_path(str(src.parent), stem, ext)
+                dest_path = Path(dest_str)
+                dest_path.write_bytes(sliced_bytes)
+            item = self._probe_cached(dest_path, folder_name)
+            return {"saved_path": str(dest_path), "item": item}
+
         webp_durs = [] if is_gif else read_webp_frame_durations(str(src))
 
         kept_frames: list[Image.Image] = []
@@ -699,7 +826,7 @@ class LibraryManager:
                 raise ValueError(f"Invalid trim range: {s}..{e} for {n_frames} frame(s).")
             for idx in range(s, e + 1):
                 im.seek(idx)
-                kept_frames.append(im.copy().convert("RGBA"))
+                kept_frames.append(im.convert("RGBA"))
                 if is_gif:
                     raw_dur = im.info.get("duration", 100)
                     dur = raw_dur if isinstance(raw_dur, (int, float)) and raw_dur > 0 else 100
@@ -712,21 +839,10 @@ class LibraryManager:
                 from app.converter import _save_pillow_gif
 
                 _save_pillow_gif(kept_frames, kept_durations, str(dest), quality=85, loop=0)
-            elif len(kept_frames) == 1:
-                kept_frames[0].save(dest, format="WEBP", quality=85, method=4)
             else:
-                kept_frames[0].save(
-                    dest,
-                    format="WEBP",
-                    save_all=True,
-                    append_images=kept_frames[1:],
-                    duration=kept_durations,
-                    loop=0,
-                    quality=85,
-                    method=4,
-                    minimize_size=False,
-                    allow_mixed=True,
-                )
+                from app.converter import _save_pillow_webp
+
+                _save_pillow_webp(kept_frames, kept_durations, str(dest), quality=85, effort=4, lossless=False, loop=0)
 
         try:
             if replace:

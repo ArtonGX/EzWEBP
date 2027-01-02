@@ -106,10 +106,246 @@ def read_webp_frame_durations(path: str) -> list[int]:
     return durations
 
 
+def _probe_webp_fast(path: str) -> Optional[MediaInfo]:
+    """Zero-decode RIFF WebP header probe: O(chunks) seek pass, never decompresses pixels."""
+    try:
+        file_size = os.path.getsize(path)
+        filename = Path(path).name
+        width = 0
+        height = 0
+        has_alpha = False
+        is_animated = False
+        durations_ms: list[int] = []
+
+        with open(path, "rb") as fh:
+            hdr = fh.read(12)
+            if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WEBP":
+                return None
+            while True:
+                ch = fh.read(8)
+                if len(ch) < 8:
+                    break
+                fourcc = ch[:4]
+                chunk_size = struct.unpack("<I", ch[4:8])[0]
+                if chunk_size > file_size:
+                    return None
+                if fourcc == b"VP8X" and chunk_size >= 10:
+                    data = fh.read(10)
+                    if len(data) < 10:
+                        return None
+                    flags = data[0]
+                    if flags & 0x02:
+                        is_animated = True
+                    if flags & 0x10:
+                        has_alpha = True
+                    width = int.from_bytes(data[4:7], "little") + 1
+                    height = int.from_bytes(data[7:10], "little") + 1
+                    rem = chunk_size - 10 + (chunk_size & 1)
+                    if rem > 0:
+                        fh.seek(rem, os.SEEK_CUR)
+                elif fourcc == b"ANIM":
+                    is_animated = True
+                    skip = chunk_size + (chunk_size & 1)
+                    if skip > 0:
+                        fh.seek(skip, os.SEEK_CUR)
+                elif fourcc == b"ALPH":
+                    has_alpha = True
+                    skip = chunk_size + (chunk_size & 1)
+                    if skip > 0:
+                        fh.seek(skip, os.SEEK_CUR)
+                elif fourcc == b"ANMF" and chunk_size >= 16:
+                    is_animated = True
+                    anmf_hdr = fh.read(16)
+                    if len(anmf_hdr) < 16:
+                        return None
+                    dur = int.from_bytes(anmf_hdr[12:15], "little")
+                    durations_ms.append(dur if dur > 0 else 100)
+                    rem = chunk_size - 16 + (chunk_size & 1)
+                    if rem > 0:
+                        fh.seek(rem, os.SEEK_CUR)
+                elif fourcc == b"VP8 " and chunk_size >= 10:
+                    if width == 0 or height == 0:
+                        vp8_hdr = fh.read(10)
+                        if len(vp8_hdr) < 10:
+                            return None
+                        width = struct.unpack_from("<H", vp8_hdr, 6)[0] & 0x3FFF
+                        height = struct.unpack_from("<H", vp8_hdr, 8)[0] & 0x3FFF
+                        rem = chunk_size - 10 + (chunk_size & 1)
+                        if rem > 0:
+                            fh.seek(rem, os.SEEK_CUR)
+                    else:
+                        skip = chunk_size + (chunk_size & 1)
+                        if skip > 0:
+                            fh.seek(skip, os.SEEK_CUR)
+                elif fourcc == b"VP8L" and chunk_size >= 5:
+                    vp8l_hdr = fh.read(5)
+                    if len(vp8l_hdr) < 5:
+                        return None
+                    b = struct.unpack_from("<I", vp8l_hdr, 1)[0]
+                    if width == 0 or height == 0:
+                        width = (b & 0x3FFF) + 1
+                        height = ((b >> 14) & 0x3FFF) + 1
+                    if vp8l_hdr[4] & 0x10:
+                        has_alpha = True
+                    rem = chunk_size - 5 + (chunk_size & 1)
+                    if rem > 0:
+                        fh.seek(rem, os.SEEK_CUR)
+                else:
+                    skip = chunk_size + (chunk_size & 1)
+                    if skip > 0:
+                        fh.seek(skip, os.SEEK_CUR)
+
+        if width <= 0 or height <= 0:
+            return None
+        n_frames = len(durations_ms) if is_animated and durations_ms else 1
+        animated = bool(is_animated and n_frames > 1)
+        if animated:
+            total_ms = sum(durations_ms)
+            duration = round(total_ms / 1000.0, 3) if total_ms > 0 else None
+            fps = round(n_frames / (total_ms / 1000.0), 2) if total_ms > 0 else None
+        else:
+            duration = None
+            fps = None
+        return MediaInfo(
+            path=path,
+            filename=filename,
+            kind="webp",
+            width=width,
+            height=height,
+            fps=fps,
+            duration=duration,
+            frame_count=n_frames,
+            file_size=file_size,
+            has_alpha=has_alpha,
+            is_animated=animated,
+            format_name="WEBP",
+        )
+    except Exception:
+        return None
+
+
+def _probe_gif_fast(path: str) -> Optional[MediaInfo]:
+    """Zero-decode GIF87a/GIF89a header & block-skip probe: never runs LZW decompression."""
+    try:
+        file_size = os.path.getsize(path)
+        filename = Path(path).name
+        data = Path(path).read_bytes()
+        n = len(data)
+        if n < 13 or data[:6] not in (b"GIF87a", b"GIF89a"):
+            return None
+        width, height = struct.unpack_from("<HH", data, 6)
+        if width <= 0 or height <= 0:
+            return None
+        packed = data[10]
+        off = 13
+        if packed & 0x80:
+            off += 3 * (1 << ((packed & 0x07) + 1))
+
+        durations_ms: list[int] = []
+        pending_delay_ms = 100
+        has_alpha = False
+        frame_count = 0
+
+        while off < n:
+            block = data[off]
+            off += 1
+            if block == 0x3B:  # Trailer
+                break
+            if block == 0x21:  # Extension
+                if off >= n:
+                    return None
+                label = data[off]
+                off += 1
+                if label == 0xF9:  # Graphic Control Extension
+                    if off >= n:
+                        return None
+                    sz = data[off]
+                    off += 1
+                    if sz >= 4 and off + sz <= n:
+                        gce_packed = data[off]
+                        if gce_packed & 0x01:
+                            has_alpha = True
+                        delay_cs = struct.unpack_from("<H", data, off + 1)[0]
+                        pending_delay_ms = delay_cs * 10 if delay_cs > 0 else 100
+                    off += sz
+                    # Skip block terminator(s)
+                    while off < n:
+                        sub_sz = data[off]
+                        off += 1
+                        if sub_sz == 0:
+                            break
+                        off += sub_sz
+                else:
+                    # Skip extension sub-blocks
+                    while off < n:
+                        sub_sz = data[off]
+                        off += 1
+                        if sub_sz == 0:
+                            break
+                        off += sub_sz
+            elif block == 0x2C:  # Image Descriptor
+                if off + 9 > n:
+                    return None
+                img_packed = data[off + 8]
+                off += 9
+                if img_packed & 0x80:
+                    off += 3 * (1 << ((img_packed & 0x07) + 1))
+                if off >= n:
+                    return None
+                off += 1  # LZW minimum code size
+                while off < n:
+                    sub_sz = data[off]
+                    off += 1
+                    if sub_sz == 0:
+                        break
+                    off += sub_sz
+                frame_count += 1
+                durations_ms.append(pending_delay_ms)
+                pending_delay_ms = 100
+            else:
+                return None
+
+        if frame_count <= 0:
+            return None
+        animated = frame_count > 1
+        if animated:
+            total_ms = sum(durations_ms)
+            duration = round(total_ms / 1000.0, 3) if total_ms > 0 else None
+            fps = round(frame_count / (total_ms / 1000.0), 2) if total_ms > 0 else None
+        else:
+            duration = None
+            fps = None
+        return MediaInfo(
+            path=path,
+            filename=filename,
+            kind="gif",
+            width=width,
+            height=height,
+            fps=fps,
+            duration=duration,
+            frame_count=frame_count,
+            file_size=file_size,
+            has_alpha=has_alpha,
+            is_animated=animated,
+            format_name="GIF",
+        )
+    except Exception:
+        return None
+
+
 def _probe_pillow(path: str) -> MediaInfo:
     file_size = os.path.getsize(path)
     filename = Path(path).name
     ext = Path(path).suffix.lower()
+
+    if ext == ".webp":
+        fast = _probe_webp_fast(path)
+        if fast is not None:
+            return fast
+    elif ext == ".gif":
+        fast = _probe_gif_fast(path)
+        if fast is not None:
+            return fast
 
     try:
         im_ctx = Image.open(path)

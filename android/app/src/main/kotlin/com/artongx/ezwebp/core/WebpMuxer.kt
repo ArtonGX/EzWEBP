@@ -29,9 +29,80 @@ object WebpMuxer {
         val hasAlpha: Boolean,
     )
 
+    private data class ChunkSlice(
+        val alphOff: Int,
+        val alphLen: Int,
+        val bsFourCc: String,
+        val bsOff: Int,
+        val bsLen: Int,
+        val hasAlpha: Boolean,
+    )
+
+    private fun scanBitstreamSlices(webpBytes: ByteArray): ChunkSlice {
+        require(webpBytes.size >= 12 && readFourCc(webpBytes, 0) == "RIFF" && readFourCc(webpBytes, 8) == "WEBP") {
+            "Not a valid RIFF WebP file"
+        }
+        var alphOff = -1
+        var alphLen = 0
+        var bsFourCc: String? = null
+        var bsOff = -1
+        var bsLen = 0
+        var vp8xHasAlpha = false
+
+        var offset = 12
+        val total = webpBytes.size
+        while (offset + 8 <= total) {
+            val fourCc = readFourCc(webpBytes, offset)
+            val chunkSize = readU32LE(webpBytes, offset + 4)
+            val dataStart = offset + 8
+            val dataEnd = min(total, dataStart + chunkSize)
+            if (chunkSize < 0 || dataStart > total) break
+
+            when (fourCc) {
+                "VP8X" -> if (dataEnd - dataStart >= 1) {
+                    vp8xHasAlpha = (webpBytes[dataStart].toInt() and 0x10) != 0
+                }
+                "ALPH" -> {
+                    alphOff = dataStart
+                    alphLen = dataEnd - dataStart
+                }
+                "VP8 ", "VP8L" -> {
+                    bsFourCc = fourCc
+                    bsOff = dataStart
+                    bsLen = dataEnd - dataStart
+                }
+            }
+            offset = dataStart + chunkSize + (chunkSize and 1)
+        }
+        require(bsFourCc != null && bsOff >= 0) {
+            "WebP missing VP8/VP8L image bitstream"
+        }
+        val vp8lAlpha = bsFourCc == "VP8L" && bsLen >= 5 && (webpBytes[bsOff + 4].toInt() and 0x10) != 0
+        return ChunkSlice(
+            alphOff = alphOff,
+            alphLen = alphLen,
+            bsFourCc = bsFourCc,
+            bsOff = bsOff,
+            bsLen = bsLen,
+            hasAlpha = alphOff >= 0 || vp8xHasAlpha || vp8lAlpha,
+        )
+    }
+
+    private fun writeFourCcAndSize(dst: ByteArray, pos: Int, fourCc: String, size: Int): Int {
+        dst[pos] = fourCc[0].code.toByte()
+        dst[pos + 1] = fourCc[1].code.toByte()
+        dst[pos + 2] = fourCc[2].code.toByte()
+        dst[pos + 3] = fourCc[3].code.toByte()
+        dst[pos + 4] = (size and 0xFF).toByte()
+        dst[pos + 5] = ((size ushr 8) and 0xFF).toByte()
+        dst[pos + 6] = ((size ushr 16) and 0xFF).toByte()
+        dst[pos + 7] = ((size ushr 24) and 0xFF).toByte()
+        return pos + 8
+    }
+
     /**
-     * Muxes one or more single-frame WebP byte arrays into a single animated WebP byte array.
-     * If [frames] has size 1, returns the single-frame WebP directly (no animation container).
+     * Zero-copy animated WebP muxer: scans chunk offsets without cloning payload arrays,
+     * precomputes the exact RIFF byte length, and copies directly into a single allocation.
      */
     fun muxAnimatedWebp(
         canvasWidth: Int,
@@ -47,56 +118,69 @@ object WebpMuxer {
             return frames.first().singleFrameWebp
         }
 
-        val parsed = frames.map { frame ->
-            frame to extractBitstreamChunks(frame.singleFrameWebp)
+        val slices = ArrayList<ChunkSlice>(frames.size)
+        var anyAlpha = false
+        var bodySize = 18 + 14 // VP8X (8+10) + ANIM (8+6)
+        for (frame in frames) {
+            val s = scanBitstreamSlices(frame.singleFrameWebp)
+            slices.add(s)
+            if (s.hasAlpha) anyAlpha = true
+            var anmfPayload = 16 + 8 + s.bsLen + (s.bsLen and 1)
+            if (s.alphOff >= 0) {
+                anmfPayload += 8 + s.alphLen + (s.alphLen and 1)
+            }
+            bodySize += 8 + anmfPayload + (anmfPayload and 1)
         }
-        val anyAlpha = parsed.any { it.second.hasAlpha }
 
-        val body = ByteArrayOutputStream()
+        val out = ByteArray(12 + bodySize)
+        var p = writeFourCcAndSize(out, 0, "RIFF", 4 + bodySize)
+        out[p++] = 'W'.code.toByte()
+        out[p++] = 'E'.code.toByte()
+        out[p++] = 'B'.code.toByte()
+        out[p++] = 'P'.code.toByte()
 
         // VP8X chunk (10 bytes payload)
-        val vp8x = ByteArray(10)
-        // Bit 1 (0x02) = Animation, Bit 4 (0x10) = Alpha
-        vp8x[0] = (0x02 or (if (anyAlpha) 0x10 else 0x00)).toByte()
-        writeU24LE(vp8x, 4, canvasWidth - 1)
-        writeU24LE(vp8x, 7, canvasHeight - 1)
-        writeChunk(body, "VP8X", vp8x)
+        p = writeFourCcAndSize(out, p, "VP8X", 10)
+        out[p] = (0x02 or (if (anyAlpha) 0x10 else 0x00)).toByte()
+        writeU24LE(out, p + 4, canvasWidth - 1)
+        writeU24LE(out, p + 7, canvasHeight - 1)
+        p += 10
 
-        // ANIM chunk (6 bytes payload: bgColor BGRA + loopCount uint16 LE)
-        val anim = ByteArray(6)
-        writeU16LE(anim, 4, loopCount.coerceIn(0, 65535))
-        writeChunk(body, "ANIM", anim)
+        // ANIM chunk (6 bytes payload)
+        p = writeFourCcAndSize(out, p, "ANIM", 6)
+        writeU16LE(out, p + 4, loopCount.coerceIn(0, 65535))
+        p += 6
 
-        // ANMF chunks
-        for ((frame, chunks) in parsed) {
-            val payload = ByteArrayOutputStream()
-            val header = ByteArray(16)
-            writeU24LE(header, 0, frame.x.coerceAtLeast(0) / 2)
-            writeU24LE(header, 3, frame.y.coerceAtLeast(0) / 2)
-            writeU24LE(header, 6, frame.width.coerceIn(1, canvasWidth) - 1)
-            writeU24LE(header, 9, frame.height.coerceIn(1, canvasHeight) - 1)
-            writeU24LE(header, 12, max(10, frame.durationMs))
-            // Flags: bit 0 (0x01) = dispose to background, bit 1 (0x02) = do not blend.
-            // Using 0x03 guarantees full-canvas frames never ghost over prior frames.
-            header[15] = 0x03
-            payload.write(header)
-
-            if (chunks.alph != null) {
-                writeChunk(payload, "ALPH", chunks.alph)
+        // ANMF chunks copied verbatim from source blobs
+        for (i in frames.indices) {
+            val frame = frames[i]
+            val src = frame.singleFrameWebp
+            val s = slices[i]
+            var anmfPayload = 16 + 8 + s.bsLen + (s.bsLen and 1)
+            if (s.alphOff >= 0) {
+                anmfPayload += 8 + s.alphLen + (s.alphLen and 1)
             }
-            writeChunk(payload, chunks.bitstreamFourCc, chunks.bitstreamData)
-
-            writeChunk(body, "ANMF", payload.toByteArray())
+            p = writeFourCcAndSize(out, p, "ANMF", anmfPayload)
+            writeU24LE(out, p, frame.x.coerceAtLeast(0) / 2)
+            writeU24LE(out, p + 3, frame.y.coerceAtLeast(0) / 2)
+            writeU24LE(out, p + 6, frame.width.coerceIn(1, canvasWidth) - 1)
+            writeU24LE(out, p + 9, frame.height.coerceIn(1, canvasHeight) - 1)
+            writeU24LE(out, p + 12, max(10, frame.durationMs))
+            out[p + 15] = 0x03
+            p += 16
+            if (s.alphOff >= 0) {
+                p = writeFourCcAndSize(out, p, "ALPH", s.alphLen)
+                System.arraycopy(src, s.alphOff, out, p, s.alphLen)
+                p += s.alphLen
+                if ((s.alphLen and 1) == 1) out[p++] = 0
+            }
+            p = writeFourCcAndSize(out, p, s.bsFourCc, s.bsLen)
+            System.arraycopy(src, s.bsOff, out, p, s.bsLen)
+            p += s.bsLen
+            if ((s.bsLen and 1) == 1) out[p++] = 0
+            if ((anmfPayload and 1) == 1) out[p++] = 0
         }
-
-        val bodyBytes = body.toByteArray()
-        val riff = ByteArrayOutputStream(12 + bodyBytes.size)
-        riff.write("RIFF".toByteArray(Charsets.US_ASCII))
-        val fileSizeField = 4 + bodyBytes.size
-        riff.write(u32LE(fileSizeField))
-        riff.write("WEBP".toByteArray(Charsets.US_ASCII))
-        riff.write(bodyBytes)
-        return riff.toByteArray()
+        return out
     }
 
     /**

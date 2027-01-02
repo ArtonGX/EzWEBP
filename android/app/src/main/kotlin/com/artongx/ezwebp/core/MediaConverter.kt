@@ -418,32 +418,82 @@ object MediaConverter {
             val (info, extracted) = WebpInspector.extractFrames(sourceFile.readBytes())
             val start = startFrame.coerceIn(0, max(0, extracted.size - 1))
             val end = endFrame.coerceIn(start, max(0, extracted.size - 1))
+            val slice = extracted.subList(start, end + 1)
+
+            // Fast path: lossless zero-decode RIFF WebP slicing when frames are independent full-canvas
+            val allIndependent = slice.isNotEmpty() && slice.all { f ->
+                !f.blendAlpha && f.x == 0 && f.y == 0 && f.width == info.width && f.height == info.height
+            }
+            if (allIndependent) {
+                val inputs = slice.map { f ->
+                    WebpMuxer.FrameInput(
+                        singleFrameWebp = f.singleFrameWebp,
+                        durationMs = max(10, f.durationMs),
+                        width = info.width,
+                        height = info.height,
+                    )
+                }
+                val muxed = WebpMuxer.muxAnimatedWebp(info.width, info.height, inputs, loopCount = info.loopCount)
+                outputFile.parentFile?.mkdirs()
+                outputFile.writeBytes(muxed)
+                val totalMs = inputs.sumOf { it.durationMs }
+                val fps = if (totalMs > 0) (inputs.size * 1000.0) / totalMs else 0.0
+                onProgress(ConvertProgress("Done (lossless)", inputs.size, inputs.size, 1f))
+                return@withContext ConvertResult(
+                    outputPath = outputFile.absolutePath,
+                    outputFormat = OutputFormat.WEBP,
+                    width = info.width,
+                    height = info.height,
+                    frameCount = inputs.size,
+                    fps = fps,
+                    durationSec = totalMs / 1000.0,
+                    fileSizeBytes = outputFile.length(),
+                    originalSizeBytes = origSize,
+                    usedQuality = 100,
+                    targetMet = true,
+                )
+            }
+
+            // Fallback for delta-blended third-party WebPs: composite onto canvas, then encode in parallel
             val canvasBmp = Bitmap.createBitmap(info.width, info.height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(canvasBmp)
-            val inputs = mutableListOf<WebpMuxer.FrameInput>()
-
+            val composited = mutableListOf<Pair<Bitmap, Int>>()
             for (i in 0..end) {
                 val f = extracted[i]
                 val decoded = BitmapFactory.decodeByteArray(f.singleFrameWebp, 0, f.singleFrameWebp.size)
                     ?: continue
                 drawWebpFrame(canvas, decoded, f)
                 decoded.recycle()
-
                 if (i >= start) {
-                    val compressed = compressSingleWebp(canvasBmp, quality = 90, lossless = false)
-                    inputs += WebpMuxer.FrameInput(
-                        singleFrameWebp = compressed,
-                        durationMs = max(10, f.durationMs),
-                        width = info.width,
-                        height = info.height,
-                    )
-                    val done = i - start + 1
-                    val total = end - start + 1
-                    onProgress(ConvertProgress("Trimming frames…", done, total, 0.2f + 0.7f * done / total))
+                    composited += canvasBmp.copy(Bitmap.Config.ARGB_8888, false) to max(10, f.durationMs)
                 }
                 disposeWebpFrame(canvas, f)
             }
             canvasBmp.recycle()
+
+            val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+            val sem = Semaphore(workers)
+            val inputs = try {
+                coroutineScope {
+                    composited.mapIndexed { idx, (bmp, dur) ->
+                        async(Dispatchers.Default) {
+                            sem.withPermit {
+                                val compressed = compressSingleWebp(bmp, quality = 90, lossless = false)
+                                val done = idx + 1
+                                onProgress(ConvertProgress("Trimming frames…", done, composited.size, 0.2f + 0.7f * done / composited.size))
+                                WebpMuxer.FrameInput(
+                                    singleFrameWebp = compressed,
+                                    durationMs = dur,
+                                    width = info.width,
+                                    height = info.height,
+                                )
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } finally {
+                composited.forEach { (bmp, _) -> if (!bmp.isRecycled) bmp.recycle() }
+            }
 
             val muxed = WebpMuxer.muxAnimatedWebp(info.width, info.height, inputs, loopCount = info.loopCount)
             outputFile.parentFile?.mkdirs()
@@ -643,37 +693,67 @@ object MediaConverter {
                 val lossyOpts = if (options.lossless) options.copy(lossless = false) else options
 
                 if (!foundUnder) {
-                    // Stage 1: Full-resolution quality binary search (floor 36)
-                    var lo = 36
-                    var hi = usedQuality - 1
-                    var steps = 0
-                    while (lo <= hi && steps < 4) {
-                        coroutineContext.ensureActive()
-                        steps++
-                        val mid = (lo + hi) / 2
-                        onProgress(ConvertProgress("Optimizing for $limitDesc (q$mid)…", fraction = 0.60f + steps * 0.04f))
-                        val candidate = encodeFrames(prepared, lossyOpts, mid, onProgress = {})
-                        if (candidate.size.toLong() <= targetBytes) {
-                            bestBytes = candidate
-                            bestQuality = mid
-                            foundUnder = true
-                            lo = mid + 1
-                        } else {
-                            if (candidate.size < bestBytes.size) {
+                    val ratio = targetBytes.toDouble() / max(1, bestBytes.size).toDouble()
+                    val skipFullResSearch = ratio < 0.35
+
+                    // Stage 1: Analytical-seed full-resolution quality search (floor 36)
+                    if (!skipFullResSearch) {
+                        var lo = 36
+                        var hi = usedQuality - 1
+                        var steps = 0
+                        val seedQ = (usedQuality * Math.pow(ratio.coerceIn(0.05, 1.0), 0.85)).roundToInt().coerceIn(lo, max(lo, hi))
+                        while (lo <= hi && steps < 4) {
+                            coroutineContext.ensureActive()
+                            steps++
+                            val mid = if (steps == 1) seedQ else (lo + hi) / 2
+                            onProgress(ConvertProgress("Optimizing for $limitDesc (q$mid)…", fraction = 0.60f + steps * 0.04f))
+                            val candidate = encodeFrames(prepared, lossyOpts, mid, onProgress = {})
+                            if (candidate.size.toLong() <= targetBytes) {
                                 bestBytes = candidate
                                 bestQuality = mid
+                                foundUnder = true
+                                lo = mid + 1
+                            } else {
+                                if (candidate.size < bestBytes.size) {
+                                    bestBytes = candidate
+                                    bestQuality = mid
+                                }
+                                hi = mid - 1
                             }
-                            hi = mid - 1
                         }
                     }
 
-                    // Stage 2: Progressive downscale + quality tuning
-                    val scaleFactors = floatArrayOf(0.85f, 0.70f, 0.55f, 0.42f, 0.30f)
+                    // Stage 2: Physics-seeded progressive downscale + parallel resize
+                    val baseScales = floatArrayOf(0.85f, 0.70f, 0.55f, 0.42f, 0.30f)
+                    val scaleFactors = if (ratio < 0.35) {
+                        val estScale = Math.pow((ratio / 0.45).coerceIn(0.05, 1.0), 0.55).toFloat().coerceIn(0.30f, 0.85f)
+                        baseScales.filter { it <= estScale + 0.08f }.ifEmpty { listOf(0.30f) }.toFloatArray()
+                    } else {
+                        baseScales
+                    }
                     val seenDims = HashSet<Pair<Int, Int>>()
                     seenDims += targetW to targetH
                     var lastScale = 1f
                     var lastW = targetW
                     var lastH = targetH
+
+                    suspend fun scaleBatchParallel(srcList: List<DecodedBitmapFrame>, newW: Int, newH: Int): List<DecodedBitmapFrame> {
+                        if (srcList.size < 4) {
+                            return srcList.map { f ->
+                                DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, newW, newH, true), f.durationMs)
+                            }
+                        }
+                        val semScale = Semaphore(workers)
+                        return coroutineScope {
+                            srcList.map { f ->
+                                async(Dispatchers.Default) {
+                                    semScale.withPermit {
+                                        DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, newW, newH, true), f.durationMs)
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
 
                     if (!foundUnder) {
                         for ((idx, scale) in scaleFactors.withIndex()) {
@@ -685,9 +765,7 @@ object MediaConverter {
                             lastW = newW
                             lastH = newH
                             onProgress(ConvertProgress("Optimizing for $limitDesc (${(scale * 100).roundToInt()}%)…", fraction = 0.78f + idx * 0.03f))
-                            val shrunk = prepared.map { f ->
-                                DecodedBitmapFrame(Bitmap.createScaledBitmap(f.bitmap, newW, newH, true), f.durationMs)
-                            }
+                            val shrunk = scaleBatchParallel(prepared, newW, newH)
                             try {
                                 val cand64 = encodeFrames(shrunk, lossyOpts, 64, onProgress = {})
                                 if (cand64.size.toLong() <= targetBytes) {

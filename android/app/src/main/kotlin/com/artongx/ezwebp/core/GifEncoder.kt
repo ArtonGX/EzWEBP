@@ -13,6 +13,13 @@ import kotlin.math.min
  */
 object GifEncoder {
 
+    private val sharedPool: java.util.concurrent.ExecutorService by lazy {
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+        Executors.newFixedThreadPool(workers) { r ->
+            Thread(r, "ezwebp-gif-enc").apply { isDaemon = true }
+        }
+    }
+
     data class Frame(
         val argb: IntArray,
         val delayMs: Int,
@@ -118,18 +125,13 @@ object GifEncoder {
             return buf.toByteArray()
         }
 
-        val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, 6)
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
         if (frames.size >= 4 && workers > 1) {
-            val pool = Executors.newFixedThreadPool(workers)
-            try {
-                val futures = frames.map { frame ->
-                    pool.submit(Callable { encodeOneFrame(frame) })
-                }
-                for (f in futures) {
-                    out.write(f.get())
-                }
-            } finally {
-                pool.shutdownNow()
+            val futures = frames.map { frame ->
+                sharedPool.submit(Callable { encodeOneFrame(frame) })
+            }
+            for (f in futures) {
+                out.write(f.get())
             }
         } else {
             for (frame in frames) {
@@ -224,6 +226,9 @@ object GifEncoder {
         }
 
         val boxes = mutableListOf(ColorBox(samples, 0, sCount))
+        val sortCounts = IntArray(256)
+        val sortOffsets = IntArray(256)
+        val sortTmp = IntArray(sCount)
         while (boxes.size < maxColors) {
             // Find splittable box with largest channel range * log weight
             var bestIdx = -1
@@ -241,7 +246,7 @@ object GifEncoder {
 
             val box = boxes.removeAt(bestIdx)
             val ch = box.longestChannel
-            sortBoxByChannel(samples, box.start, box.end, ch)
+            sortBoxByChannel(samples, box.start, box.end, ch, sortCounts, sortOffsets, sortTmp)
             val mid = (box.start + box.end) / 2
             boxes += ColorBox(samples, box.start, mid)
             boxes += ColorBox(samples, mid, box.end)
@@ -268,30 +273,35 @@ object GifEncoder {
         return QuantizedFrame(palette, indices)
     }
 
-    private fun sortBoxByChannel(arr: IntArray, start: Int, end: Int, channel: Int) {
+    private fun sortBoxByChannel(
+        arr: IntArray,
+        start: Int,
+        end: Int,
+        channel: Int,
+        counts: IntArray,
+        offsets: IntArray,
+        tmp: IntArray,
+    ) {
         val shift = when (channel) {
             0 -> 16
             1 -> 8
             else -> 0
         }
-        // Simple counting/bucket sort on 0..255 is O(N) and much faster than boxed comparator sort
-        val counts = IntArray(256)
+        counts.fill(0)
         for (i in start until end) {
             counts[(arr[i] ushr shift) and 0xFF]++
         }
-        val offsets = IntArray(256)
         var acc = 0
         for (v in 0..255) {
             offsets[v] = acc
             acc += counts[v]
         }
-        val tmp = IntArray(end - start)
         for (i in start until end) {
             val c = arr[i]
             val v = (c ushr shift) and 0xFF
             tmp[offsets[v]++] = c
         }
-        System.arraycopy(tmp, 0, arr, start, tmp.size)
+        System.arraycopy(tmp, 0, arr, start, end - start)
     }
 
     private fun nearestColorIndex(r: Int, g: Int, b: Int, palette: IntArray): Int {

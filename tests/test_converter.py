@@ -145,7 +145,7 @@ def test_video_drop_every_uses_pillow_fallback(tmp_path: Path, workspace: Sessio
     mp4_path = _make_test_mp4(tmp_path / "drop.mp4", duration=1.2, width=200, height=120, fps=10)
     info = probe_media(mp4_path)
     result = convert_to_webp(info, ConvertOptions(drop_every=2, quality=65), workspace)
-    assert result.encoder_used == "ffmpeg+pillow/webp"
+    assert result.encoder_used == "ffmpeg-pipe/libwebp"
     assert result.frame_count >= 2
     assert result.frame_count <= 8
 
@@ -222,7 +222,7 @@ def test_video_drop_every_with_speed_no_double_speed(tmp_path: Path, workspace: 
         ConvertOptions(speed=2.0, fps=10.0, drop_every=2, quality=60, effort=3),
         workspace,
     )
-    assert res.encoder_used == "ffmpeg+pillow/webp"
+    assert res.encoder_used == "ffmpeg-pipe/libwebp"
     # Should stay ~1.0s (not 0.5s from double speed scaling)
     assert res.duration is not None and 0.7 <= res.duration <= 1.3
 
@@ -309,7 +309,7 @@ def test_video_crop_and_resize(tmp_path: Path, workspace: SessionWorkspace):
         effort=3,
     )
     res_fb = convert_to_webp(info, opts_fb, workspace)
-    assert res_fb.encoder_used == "ffmpeg+pillow/webp"
+    assert res_fb.encoder_used == "ffmpeg-pipe/libwebp"
     assert res_fb.width == 160
     assert res_fb.height == 160
 
@@ -427,7 +427,7 @@ def test_gif_export_video_and_animated_source(tmp_path: Path, workspace: Session
         ConvertOptions(output_format="gif", drop_every=2, quality=65),
         workspace,
     )
-    assert res_fb.encoder_used == "ffmpeg+pillow/gif"
+    assert res_fb.encoder_used == "ffmpeg-pipe/gif"
     assert res_fb.output_path.lower().endswith(".gif")
     assert res_fb.frame_count >= 2
 
@@ -590,3 +590,119 @@ def test_max_frames_cap(tmp_path: Path, workspace: SessionWorkspace):
     assert res.frame_count <= 8
     assert res.width == 128 and res.height == 128
     assert res.duration is not None and 0.7 <= res.duration <= 1.3
+
+
+def test_fast_header_probes_match_pillow(tmp_path: Path):
+    from app.media_info import _probe_gif_fast, _probe_webp_fast
+
+    # Static opaque WebP
+    s_webp = tmp_path / "static_opaque.webp"
+    Image.new("RGB", (97, 63), (20, 180, 90)).save(s_webp, format="WEBP", quality=80)
+    fw = _probe_webp_fast(str(s_webp))
+    assert fw is not None
+    assert (fw.width, fw.height, fw.frame_count, fw.is_animated, fw.has_alpha) == (97, 63, 1, False, False)
+
+    # Static alpha WebP
+    a_webp = tmp_path / "static_alpha.webp"
+    Image.new("RGBA", (64, 48), (20, 180, 90, 128)).save(a_webp, format="WEBP", lossless=True)
+    fa = _probe_webp_fast(str(a_webp))
+    assert fa is not None
+    assert (fa.width, fa.height, fa.frame_count, fa.is_animated, fa.has_alpha) == (64, 48, 1, False, True)
+
+    # Animated WebP (5 frames, variable delays)
+    anim_webp = tmp_path / "anim.webp"
+    wframes = [Image.new("RGBA", (80, 60), (i * 45, 100, 200, 255)) for i in range(5)]
+    wframes[0].save(anim_webp, format="WEBP", save_all=True, append_images=wframes[1:], duration=[40, 60, 80, 50, 70], loop=0)
+    for f in wframes:
+        f.close()
+    fan = _probe_webp_fast(str(anim_webp))
+    assert fan is not None
+    assert (fan.width, fan.height, fan.frame_count, fan.is_animated) == (80, 60, 5, True)
+    assert fan.duration == pytest.approx(0.3, abs=0.02)
+
+    # Animated GIF (4 frames, 50ms each)
+    anim_gif = tmp_path / "anim.gif"
+    gframes = [Image.new("RGB", (72, 54), (i * 50, 80, 180)) for i in range(4)]
+    gframes[0].save(anim_gif, format="GIF", save_all=True, append_images=gframes[1:], duration=50, loop=0)
+    for f in gframes:
+        f.close()
+    fg = _probe_gif_fast(str(anim_gif))
+    assert fg is not None
+    assert (fg.width, fg.height, fg.frame_count, fg.is_animated) == (72, 54, 4, True)
+    assert fg.duration == pytest.approx(0.2, abs=0.02)
+
+
+def test_lossless_webp_riff_trim_multi_and_single(tmp_path: Path):
+    from app.converter import _save_pillow_webp
+    from app.library import LibraryManager, _try_slice_webp_lossless
+
+    src = tmp_path / "indep.webp"
+    colors = [(220, 40, 40), (40, 220, 40), (40, 40, 220), (220, 220, 40), (220, 40, 220)]
+    frames = [Image.new("RGB", (64, 48), c) for c in colors]
+    try:
+        _save_pillow_webp(frames, [50, 60, 70, 80, 90], str(src), quality=90, effort=3, lossless=False, loop=0)
+    finally:
+        for f in frames:
+            f.close()
+
+    # Multi-frame lossless slice (frames 1..3 => green, blue, yellow)
+    sliced = _try_slice_webp_lossless(src, 1, 3)
+    assert sliced is not None
+    out_multi = tmp_path / "multi.webp"
+    out_multi.write_bytes(sliced)
+    info = probe_media(str(out_multi))
+    assert info.frame_count == 3
+    assert (info.width, info.height) == (64, 48)
+    assert info.duration == pytest.approx(0.21, abs=0.01)
+
+    # Single-frame lossless slice via LibraryManager.trim_item
+    lib = LibraryManager(lambda: tmp_path / "lib")
+    saved = lib.save_webp(str(src), "clip")
+    trimmed = lib.trim_item(saved["item"]["rel_path"], 2, 2, replace=False, new_name="single")
+    assert trimmed["item"]["frame_count"] == 1
+    assert not trimmed["item"]["is_animated"]
+    assert (trimmed["item"]["width"], trimmed["item"]["height"]) == (64, 48)
+
+
+def test_rawvideo_pipe_video_to_webp_parity(tmp_path: Path, workspace: SessionWorkspace):
+    mp4_path = _make_test_mp4(tmp_path / "pipe.mp4", duration=1.0, width=320, height=240, fps=15)
+    v_info = probe_media(mp4_path)
+
+    res_std = convert_to_webp(
+        v_info,
+        ConvertOptions(width=200, fps=10, quality=75, effort=4),
+        workspace,
+    )
+    assert res_std.encoder_used == "ffmpeg-pipe/libwebp"
+    assert (res_std.width, res_std.height) == (200, 150)
+    assert 8 <= res_std.frame_count <= 12
+
+    res_odd = convert_to_webp(
+        v_info,
+        ConvertOptions(width=199, height=133, keep_aspect=False, fit_mode="contain", quality=75, effort=4),
+        workspace,
+    )
+    assert (res_odd.width, res_odd.height) == (199, 133)
+    assert res_odd.frame_count >= 5
+
+
+def test_target_kb_ram_guard_streaming_fallback(tmp_path: Path, workspace: SessionWorkspace, monkeypatch):
+    import app.converter as conv
+
+    mp4_path = _make_test_mp4(tmp_path / "guard.mp4", duration=1.5, width=320, height=240, fps=12)
+    info = probe_media(mp4_path)
+    est = conv._estimate_raw_cache_bytes(info, ConvertOptions(width=320, fps=12), 320, 240)
+    assert est > 1_000_000
+
+    # Force streaming fallback by lowering RAM ceiling to 1 KB
+    monkeypatch.setattr(conv, "_MAX_OPT_CACHE_BYTES", 1024)
+    baseline = convert_to_webp(info, ConvertOptions(quality=90, effort=2), workspace)
+    target_kb = max(20, int((baseline.file_size / 1024) * 0.55))
+    res = convert_to_webp(
+        info,
+        ConvertOptions(quality=90, effort=4, target_kb=target_kb),
+        workspace,
+    )
+    assert os.path.isfile(res.output_path)
+    assert res.file_size <= target_kb * 1024
+    assert res.frame_count > 1

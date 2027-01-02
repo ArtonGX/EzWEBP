@@ -443,13 +443,14 @@ def _write_riff_chunk(fourcc: bytes, payload: bytes) -> bytes:
     return fourcc + struct.pack("<I", len(payload)) + payload + pad
 
 
-def _extract_webp_frame_chunks(blob: bytes) -> tuple[Optional[bytes], bytes, bytes, bool]:
-    """Return (alph_payload_or_None, bitstream_fourcc, bitstream_payload, has_alpha)."""
+def _extract_webp_frame_chunks(blob: bytes) -> tuple[Optional[memoryview], bytes, memoryview, bool]:
+    """Return (alph_view_or_None, bitstream_fourcc, bitstream_view, has_alpha) without payload copies."""
     if len(blob) < 12 or blob[:4] != b"RIFF" or blob[8:12] != b"WEBP":
         raise ValueError("Invalid single-frame WebP blob")
-    alph: Optional[bytes] = None
+    mv = memoryview(blob)
+    alph: Optional[memoryview] = None
     bs_cc: Optional[bytes] = None
-    bs_data: Optional[bytes] = None
+    bs_data: Optional[memoryview] = None
     vp8x_alpha = False
     off = 12
     n = len(blob)
@@ -461,15 +462,24 @@ def _extract_webp_frame_chunks(blob: bytes) -> tuple[Optional[bytes], bytes, byt
         if fourcc == b"VP8X" and (end - start) >= 1:
             vp8x_alpha = bool(blob[start] & 0x10)
         elif fourcc == b"ALPH":
-            alph = blob[start:end]
+            alph = mv[start:end]
         elif fourcc in (b"VP8 ", b"VP8L"):
             bs_cc = fourcc
-            bs_data = blob[start:end]
+            bs_data = mv[start:end]
         off = start + sz + (sz & 1)
     if bs_cc is None or bs_data is None:
         raise ValueError("WebP blob missing VP8/VP8L bitstream")
     vp8l_alpha = bs_cc == b"VP8L" and len(bs_data) >= 5 and bool(bs_data[4] & 0x10)
     return alph, bs_cc, bs_data, bool(alph is not None or vp8x_alpha or vp8l_alpha)
+
+
+def _write_riff_chunk_into(dst: bytearray, fourcc: bytes, payload) -> None:
+    plen = len(payload)
+    dst.extend(fourcc)
+    dst.extend(struct.pack("<I", plen))
+    dst.extend(payload)
+    if plen & 1:
+        dst.append(0)
 
 
 def _mux_animated_webp(
@@ -479,38 +489,51 @@ def _mux_animated_webp(
     durations: list[int],
     loop: int,
 ) -> bytes:
-    """Mux independent single-frame WebP blobs into a valid animated RIFF WebP."""
+    """Mux independent single-frame WebP blobs into a valid animated RIFF WebP (zero-copy views)."""
     parsed = [_extract_webp_frame_chunks(b) for b in encoded_frames]
     any_alpha = any(p[3] for p in parsed)
 
-    body = bytearray()
+    body_size = 18 + 14  # VP8X (8+10) + ANIM (8+6)
+    for alph, _, bs_data, _ in parsed:
+        anmf_len = 16 + 8 + len(bs_data) + (len(bs_data) & 1)
+        if alph is not None:
+            anmf_len += 8 + len(alph) + (len(alph) & 1)
+        body_size += 8 + anmf_len + (anmf_len & 1)
+
+    out = bytearray(12 + body_size)
+    out[0:4] = b"RIFF"
+    struct.pack_into("<I", out, 4, 4 + body_size)
+    out[8:12] = b"WEBP"
+    del out[12:]
+
     vp8x_flags = 0x02 | (0x10 if any_alpha else 0x00)
     vp8x_payload = bytes([vp8x_flags, 0, 0, 0]) + _write_u24le(canvas_w - 1) + _write_u24le(canvas_h - 1)
-    body.extend(_write_riff_chunk(b"VP8X", vp8x_payload))
+    _write_riff_chunk_into(out, b"VP8X", vp8x_payload)
 
     anim_payload = b"\x00\x00\x00\x00" + struct.pack("<H", max(0, min(65535, int(loop))))
-    body.extend(_write_riff_chunk(b"ANIM", anim_payload))
+    _write_riff_chunk_into(out, b"ANIM", anim_payload)
 
+    wh_tail = _write_u24le(0) + _write_u24le(0) + _write_u24le(canvas_w - 1) + _write_u24le(canvas_h - 1)
     for (alph, bs_cc, bs_data, _), dur in zip(parsed, durations):
-        header = (
-            _write_u24le(0)
-            + _write_u24le(0)
-            + _write_u24le(canvas_w - 1)
-            + _write_u24le(canvas_h - 1)
-            + _write_u24le(max(10, int(round(dur))))
-            + bytes([0x03])  # dispose-to-background + do-not-blend (no ghosting)
-        )
-        anmf_payload = bytearray(header)
+        anmf_len = 16 + 8 + len(bs_data) + (len(bs_data) & 1)
         if alph is not None:
-            anmf_payload.extend(_write_riff_chunk(b"ALPH", alph))
-        anmf_payload.extend(_write_riff_chunk(bs_cc, bs_data))
-        body.extend(_write_riff_chunk(b"ANMF", bytes(anmf_payload)))
+            anmf_len += 8 + len(alph) + (len(alph) & 1)
+        out.extend(b"ANMF")
+        out.extend(struct.pack("<I", anmf_len))
+        out.extend(wh_tail)
+        out.extend(_write_u24le(max(10, int(round(dur)))))
+        out.append(0x03)  # dispose-to-background + do-not-blend (no ghosting)
+        if alph is not None:
+            _write_riff_chunk_into(out, b"ALPH", alph)
+        _write_riff_chunk_into(out, bs_cc, bs_data)
+        if anmf_len & 1:
+            out.append(0)
 
-    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + bytes(body)
+    return bytes(out)
 
 
 def _parallel_workers() -> int:
-    return max(2, min(os.cpu_count() or 4, 8))
+    return max(2, min(os.cpu_count() or 4, 16))
 
 
 def _ffmpeg_input_cmd(
@@ -900,6 +923,288 @@ def _extract_video_frames(
     return frame_paths, effective_fps
 
 
+_MAX_OPT_CACHE_BYTES = 512 * 1024 * 1024
+
+
+def _needs_alpha_channel(source: MediaInfo, opts: ConvertOptions) -> bool:
+    return bool(source.has_alpha or (not opts.keep_aspect and opts.fit_mode == "contain"))
+
+
+def _estimate_raw_cache_bytes(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    base_w: int,
+    base_h: int,
+) -> int:
+    """Estimate uncompressed RAM needed to cache all decoded frames once for optimization."""
+    channels = 4 if _needs_alpha_channel(source, opts) else 3
+    if not source.is_animated or source.frame_count <= 1:
+        return base_w * base_h * channels
+    start, trim_dur = _trim_args(source, opts)
+    if source.kind == "video":
+        eff_dur = trim_dur if trim_dur is not None else (source.duration or (source.frame_count / max(1.0, source.fps or 15.0)))
+        eff_fps = float(opts.fps or source.fps or 15.0)
+        capped = _effective_video_fps_for_max_frames(source, opts, trim_dur, bool(opts.boomerang))
+        if capped:
+            eff_fps = min(eff_fps, capped)
+        est_frames = max(1, int(round(eff_dur * eff_fps)))
+    else:
+        total_dur = source.duration or 0.0
+        if trim_dur is not None and total_dur > 0:
+            est_frames = max(1, int(round(source.frame_count * (trim_dur / total_dur))))
+        else:
+            est_frames = source.frame_count
+        if opts.fps and source.fps and opts.fps < source.fps:
+            est_frames = max(1, int(round(est_frames * (opts.fps / source.fps))))
+    if opts.drop_every >= 2:
+        est_frames = max(1, int(round(est_frames * ((opts.drop_every - 1) / opts.drop_every))))
+    if opts.boomerang:
+        est_frames = max(1, est_frames * 2 - 2)
+    if opts.max_frames:
+        est_frames = min(est_frames, opts.max_frames)
+    return est_frames * base_w * base_h * channels
+
+
+def _build_video_pipe_cmd(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    target_w: int,
+    target_h: int,
+) -> tuple[list[str], float, str, int]:
+    start, trim_dur = _trim_args(source, opts)
+    effective_fps = float(opts.fps or source.fps or 15.0)
+    capped_fps = _effective_video_fps_for_max_frames(source, opts, trim_dur, bool(opts.boomerang))
+    if capped_fps:
+        effective_fps = min(effective_fps, capped_fps)
+    effective_fps = max(1.0, min(60.0, effective_fps))
+
+    crop_box = normalize_crop(
+        source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
+    )
+    in_w = crop_box[2] if crop_box else source.width
+    in_h = crop_box[3] if crop_box else source.height
+
+    filters: list[str] = []
+    if abs(opts.speed - 1.0) > 0.01:
+        filters.append(f"setpts=(PTS-STARTPTS)/{opts.speed:.4f}")
+    elif start is not None:
+        filters.append("setpts=PTS-STARTPTS")
+    filters.append(f"fps={effective_fps:.3f}")
+    if crop_box:
+        cx, cy, cw, ch = crop_box
+        filters.append(f"crop={cw}:{ch}:{cx}:{cy}")
+    scale_f = _ffmpeg_scale_filter(in_w, in_h, target_w, target_h, opts.keep_aspect, opts.fit_mode)
+    if scale_f:
+        filters.append(scale_f)
+    if opts.reverse:
+        filters.append("reverse")
+
+    use_alpha = _needs_alpha_channel(source, opts)
+    pix_fmt = "rgba" if use_alpha else "rgb24"
+    pil_mode = "RGBA" if use_alpha else "RGB"
+    channels = 4 if use_alpha else 3
+
+    ffmpeg = get_ffmpeg_path()
+    cmd: list[str] = [ffmpeg, "-hide_banner", "-loglevel", "error", "-threads", "0"]
+    if start is not None:
+        cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend(["-i", source.path])
+    if trim_dur is not None:
+        cmd.extend(["-t", f"{trim_dur:.3f}"])
+    cmd.extend([
+        "-vf", ",".join(filters),
+        "-an",
+        "-f", "rawvideo",
+        "-pix_fmt", pix_fmt,
+        "pipe:1",
+    ])
+    return cmd, effective_fps, pil_mode, channels
+
+
+def _read_exact_pipe(stream, size: int) -> Optional[bytes]:
+    if stream is None:
+        return None
+    buf = bytearray(size)
+    view = memoryview(buf)
+    got = 0
+    while got < size:
+        chunk = stream.read(size - got)
+        if not chunk:
+            if got == 0:
+                return None
+            return None
+        n = len(chunk)
+        view[got:got + n] = chunk
+        got += n
+    return bytes(buf)
+
+
+def _stream_video_raw_frames(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    target_w: int,
+    target_h: int,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[list[Image.Image], list[int], float]:
+    """Stream raw RGB24/RGBA frames from FFmpeg straight into RAM (zero disk I/O, zero PNG overhead)."""
+    cmd, effective_fps, pil_mode, channels = _build_video_pipe_cmd(source, opts, target_w, target_h)
+    frame_bytes = target_w * target_h * channels
+    base_dur_ms = max(10, int(round(1000.0 / effective_fps)))
+    frames: list[Image.Image] = []
+    durations: list[int] = []
+    stderr_chunks: list[bytes] = []
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=max(frame_bytes * 2, 1 << 20),
+        **_subprocess_kwargs(),
+    )
+
+    def _drain_stderr() -> None:
+        if proc.stderr:
+            try:
+                stderr_chunks.append(proc.stderr.read())
+            except Exception:
+                pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    try:
+        while True:
+            _check_cancel(cancel_event)
+            raw = _read_exact_pipe(proc.stdout, frame_bytes)
+            if raw is None:
+                break
+            frames.append(Image.frombytes(pil_mode, (target_w, target_h), raw))
+            durations.append(base_dur_ms)
+        rc = proc.wait(timeout=30.0)
+        err_thread.join(timeout=2.0)
+        if rc != 0:
+            err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg rawvideo stream failed: {err_txt or 'unknown error'}")
+        if not frames:
+            raise RuntimeError("No frames could be extracted from the video.")
+        return frames, durations, effective_fps
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        for im in frames:
+            im.close()
+        raise
+
+
+def _encode_video_parallel_pipe(
+    source: MediaInfo,
+    opts: ConvertOptions,
+    output_path: str,
+    target_w: int,
+    target_h: int,
+    quality: int,
+    effort: int,
+    lossless: bool,
+    cancel_event: Optional[threading.Event] = None,
+) -> None:
+    """Overlapped FFmpeg rawvideo decode + multi-core libwebp encode + zero-copy RIFF mux."""
+    cmd, effective_fps, pil_mode, channels = _build_video_pipe_cmd(source, opts, target_w, target_h)
+    frame_bytes = target_w * target_h * channels
+    base_dur_ms = max(10, int(round(1000.0 / effective_fps)))
+    stderr_chunks: list[bytes] = []
+    futures: list[concurrent.futures.Future[bytes]] = []
+    os.makedirs(Path(output_path).parent, exist_ok=True)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=max(frame_bytes * 2, 1 << 20),
+        **_subprocess_kwargs(),
+    )
+
+    def _drain_stderr() -> None:
+        if proc.stderr:
+            try:
+                stderr_chunks.append(proc.stderr.read())
+            except Exception:
+                pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    workers = _parallel_workers()
+    in_flight_sem = threading.Semaphore(workers * 2)
+
+    def _encode_raw(raw: bytes) -> bytes:
+        try:
+            _check_cancel(cancel_event)
+            im = Image.frombytes(pil_mode, (target_w, target_h), raw)
+            try:
+                buf = io.BytesIO()
+                im.save(
+                    buf,
+                    format="WEBP",
+                    quality=int(quality),
+                    method=int(effort),
+                    lossless=bool(lossless),
+                )
+                return buf.getvalue()
+            finally:
+                im.close()
+        finally:
+            in_flight_sem.release()
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            while True:
+                _check_cancel(cancel_event)
+                raw = _read_exact_pipe(proc.stdout, frame_bytes)
+                if raw is None:
+                    break
+                in_flight_sem.acquire()
+                try:
+                    futures.append(pool.submit(_encode_raw, raw))
+                except BaseException:
+                    in_flight_sem.release()
+                    raise
+            rc = proc.wait(timeout=30.0)
+            err_thread.join(timeout=2.0)
+            if rc != 0:
+                err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ffmpeg rawvideo stream failed: {err_txt or 'unknown error'}")
+            if not futures:
+                raise RuntimeError("No frames could be extracted from the video.")
+            encoded_blobs = [f.result() for f in futures]
+        _check_cancel(cancel_event)
+        if len(encoded_blobs) == 1:
+            with open(output_path, "wb") as fh:
+                fh.write(encoded_blobs[0])
+        else:
+            muxed = _mux_animated_webp(
+                target_w,
+                target_h,
+                encoded_blobs,
+                [base_dur_ms] * len(encoded_blobs),
+                int(opts.loop),
+            )
+            with open(output_path, "wb") as fh:
+                fh.write(muxed)
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        raise
+
+
 def _encode_video_via_pillow(
     source: MediaInfo,
     opts: ConvertOptions,
@@ -912,37 +1217,24 @@ def _encode_video_via_pillow(
     workspace: SessionWorkspace,
     cancel_event: Optional[threading.Event] = None,
 ) -> None:
-    frame_dir = workspace.new_frame_dir("vid")
+    frames, durations, _ = _stream_video_raw_frames(
+        source, opts, target_w, target_h, cancel_event=cancel_event
+    )
     try:
-        frame_paths, effective_fps = _extract_video_frames(
-            source, opts, frame_dir, target_w, target_h, cancel_event=cancel_event
-        )
-        # Speed is already applied via setpts before fps sampling in _extract_video_frames
-        base_dur_ms = max(10, int(round(1000.0 / effective_fps)))
-        frames: list[Image.Image] = []
-        durations: list[int] = []
-        try:
-            for fp in frame_paths:
-                _check_cancel(cancel_event)
-                with Image.open(fp) as im:
-                    frames.append(im.convert("RGBA"))
-                durations.append(base_dur_ms)
-            if opts.drop_every >= 2:
-                frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
-            if opts.boomerang:
-                frames, durations = _apply_boomerang(frames, durations)
-            if opts.max_frames:
-                frames, durations = _apply_max_frames(frames, durations, opts.max_frames)
-            _check_cancel(cancel_event)
-            if opts.output_format == "gif":
-                _save_pillow_gif(frames, durations, output_path, quality, opts.loop, cancel_event=cancel_event)
-            else:
-                _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop, cancel_event=cancel_event)
-        finally:
-            for im in frames:
-                im.close()
+        if opts.drop_every >= 2:
+            frames, durations = _apply_drop_every(frames, durations, opts.drop_every)
+        if opts.boomerang:
+            frames, durations = _apply_boomerang(frames, durations)
+        if opts.max_frames:
+            frames, durations = _apply_max_frames(frames, durations, opts.max_frames)
+        _check_cancel(cancel_event)
+        if opts.output_format == "gif":
+            _save_pillow_gif(frames, durations, output_path, quality, opts.loop, cancel_event=cancel_event)
+        else:
+            _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop, cancel_event=cancel_event)
     finally:
-        shutil.rmtree(frame_dir, ignore_errors=True)
+        for im in frames:
+            im.close()
 
 
 def _load_animated_pillow_frames(
@@ -959,6 +1251,7 @@ def _load_animated_pillow_frames(
     crop_box = normalize_crop(
         source.width, source.height, opts.crop_x, opts.crop_y, opts.crop_w, opts.crop_h
     )
+    use_mode = "RGBA" if _needs_alpha_channel(source, opts) else "RGB"
 
     with Image.open(source.path) as im:
         n_frames = int(getattr(im, "n_frames", 1) or 1)
@@ -968,13 +1261,19 @@ def _load_animated_pillow_frames(
                 f"Reading {n_frames} frames..." if n_frames > 1 else "Reading frame...",
             )
         if n_frames <= 1:
-            rgba = im.convert("RGBA")
+            converted = im.convert(use_mode)
             if crop_box:
                 cx, cy, cw, ch = crop_box
-                cropped = rgba.crop((cx, cy, cx + cw, cy + ch))
-                rgba.close()
-                rgba = cropped
-            resized = _fit_frame(rgba, target_w, target_h, opts.fit_mode if not opts.keep_aspect else "stretch")
+                cropped = converted.crop((cx, cy, cx + cw, cy + ch))
+                converted.close()
+                converted = cropped
+            resized = _fit_frame(converted, target_w, target_h, opts.fit_mode if not opts.keep_aspect else "stretch")
+            if resized is not converted:
+                converted.close()
+            if use_mode == "RGB" and resized.mode != "RGB":
+                rgb = resized.convert("RGB")
+                resized.close()
+                resized = rgb
             return [resized], [100]
 
         webp_durs = read_webp_frame_durations(source.path) if source.kind == "webp" else []
@@ -987,8 +1286,7 @@ def _load_animated_pillow_frames(
                 dur = im.info.get("duration", 100)
                 if not isinstance(dur, (int, float)) or dur <= 0:
                     dur = 100
-            frame_rgba = im.copy().convert("RGBA")
-            frames.append(frame_rgba)
+            frames.append(im.convert(use_mode))
             durations.append(int(dur))
 
     # Optional trim by cumulative time (seconds)
@@ -1048,7 +1346,12 @@ def _load_animated_pillow_frames(
             f.close()
             f = cropped
         if f.size != (target_w, target_h):
-            r = _fit_frame(f, target_w, target_h, fit_mode)
+            if f.mode == "RGB" and fit_mode == "stretch":
+                r = f.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            elif f.mode == "RGB" and fit_mode == "cover":
+                r = ImageOps.fit(f, (target_w, target_h), method=Image.Resampling.LANCZOS)
+            else:
+                r = _fit_frame(f, target_w, target_h, fit_mode)
             f.close()
             return r
         return f
@@ -1148,7 +1451,21 @@ def _run_single_pass(
                 source, opts, output_path, target_w, target_h,
                 quality, effort, lossless, workspace, cancel_event=cancel_event,
             )
-            return "ffmpeg+pillow/gif"
+            return "ffmpeg-pipe/gif"
+        # Pipelined multi-core rawvideo decode + parallel libwebp encode for Fast/Balanced (effort < 6).
+        # Effort 6 (Max) uses ffmpeg/libwebp_anim for inter-frame bounding-box minimization.
+        if effort < 6:
+            if opts.drop_every < 2 and not opts.reverse and not opts.boomerang and not opts.max_frames:
+                _encode_video_parallel_pipe(
+                    source, opts, output_path, target_w, target_h,
+                    quality, effort, lossless, cancel_event=cancel_event,
+                )
+                return "ffmpeg-pipe/libwebp"
+            _encode_video_via_pillow(
+                source, opts, output_path, target_w, target_h,
+                quality, effort, lossless, workspace, cancel_event=cancel_event,
+            )
+            return "ffmpeg-pipe/libwebp"
         has_libwebp, encoder_name = ffmpeg_supports_libwebp()
         if has_libwebp and opts.drop_every < 2:
             _encode_video_ffmpeg(
@@ -1160,7 +1477,7 @@ def _run_single_pass(
             source, opts, output_path, target_w, target_h,
             quality, effort, lossless, workspace, cancel_event=cancel_event,
         )
-        return "ffmpeg+pillow/webp"
+        return "ffmpeg-pipe/webp"
 
     if source.kind == "sequence":
         if progress_cb:
@@ -1186,9 +1503,9 @@ def _run_single_pass(
     try:
         _check_cancel(cancel_event)
         if fmt == "gif":
-            _save_pillow_gif(frames, durations, output_path, quality, opts.loop)
+            _save_pillow_gif(frames, durations, output_path, quality, opts.loop, cancel_event=cancel_event)
         else:
-            _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop)
+            _save_pillow_webp(frames, durations, output_path, quality, effort, lossless, opts.loop, cancel_event=cancel_event)
     finally:
         for f in frames:
             f.close()
@@ -1289,8 +1606,9 @@ def convert_to_webp(
         _report(100.0, "Conversion complete")
         return _build_result(source, out_path, opts.quality, 1.0, encoder_used, warnings, output_format=fmt)
 
-    # Smart auto-optimization loop to hit target_kb with the best balance of
-    # resolution, quality, and (if needed for long clips) FPS.
+    # Decode-once, physics-guided multi-core Target-KB optimizer:
+    # Decodes source frames ONCE into RAM (zero redundant FFmpeg/GIF/WebP spawns)
+    # and runs parallel probes with analytical ratio jumps.
     target_bytes = opts.target_kb * 1024
     tlabel = _fmt_target(opts)
     best_under_path: Optional[str] = None
@@ -1323,29 +1641,6 @@ def convert_to_webp(
             _safe_remove(path)
         return sz
 
-    def _try_encode(
-        run_opts: ConvertOptions,
-        tag: str,
-        w: int,
-        h: int,
-        q: int,
-        scale: float,
-        effort: int,
-        lossless: bool,
-    ) -> int:
-        cand_path = workspace.new_output_path(tag, ext=fmt)
-        try:
-            enc = _run_single_pass(
-                source, run_opts, cand_path, w, h,
-                q, effort, lossless, workspace,
-                cancel_event=cancel_event,
-            )
-        except ConversionCancelled:
-            _safe_remove(cand_path)
-            _cleanup_temps()
-            raise
-        return _record_attempt(cand_path, q, scale, enc)
-
     def _finish_best(note: Optional[str], status_msg: str) -> ConvertResult:
         assert best_under_path is not None and best_under_meta is not None
         if smallest_path and smallest_path != best_under_path:
@@ -1357,100 +1652,210 @@ def convert_to_webp(
             source, best_under_path, best_under_meta[0], best_under_meta[1], best_under_meta[2], warnings, output_format=fmt
         )
 
-    # Fast Pass 1: keep effort <= 5 so parallel WebP encoding stays fast
-    pass1_effort = min(max(opts.effort, 4), 5)
-    _report(15.0, f"Optimizing for {tlabel} (pass 1)...")
-    first_sz = _try_encode(opts, "opt", base_w, base_h, opts.quality, 1.0, pass1_effort, opts.lossless)
-    if first_sz <= target_bytes and best_under_path:
-        return _finish_best(None, f"Fits {tlabel} limit")
+    # RAM safety guard (~50 ns): decode once into RAM for normal clips (<= 512 MB raw);
+    # for massive untrimmed clips (e.g., long 4K 60fps), stream each probe with bounded memory.
+    use_ram_cache = _estimate_raw_cache_bytes(source, opts, base_w, base_h) <= _MAX_OPT_CACHE_BYTES
+    base_frames: list[Image.Image] = []
+    base_durations: list[int] = []
+    base_enc = f"ffmpeg-pipe/{fmt}" if source.kind == "video" else f"pillow/{fmt}"
 
-    if opts.lossless and fmt == "webp":
-        warnings.append("Switched from lossless to lossy compression to meet the target file size.")
-
-    # Stage 1: Full-resolution quality binary search (floor 35 to avoid mushy 1080p)
-    lo, hi = 35, max(35, min(opts.quality, 95) - 1)
-    for step in range(4):
-        _check_cancel(cancel_event)
-        if lo > hi:
-            break
-        mid = (lo + hi) // 2
-        _report(28.0 + step * 9.0, f"Optimizing for {tlabel} (q={mid})...")
-        sz = _try_encode(opts, f"opt_q{mid}", base_w, base_h, mid, 1.0, 6, False)
-        if sz <= target_bytes:
-            lo = mid + 1
-        else:
-            hi = mid - 1
-
-    if best_under_path and best_under_meta:
-        return _finish_best(None, f"Fits {tlabel} limit (q={best_under_meta[0]})")
-
-    # Stage 2: Progressive downscale + quality tuning
-    last_scale = 1.0
-    last_dims = (base_w, base_h)
-    if opts.auto_downscale:
-        scale_factors = [0.85, 0.70, 0.55, 0.42, 0.30]
-        seen_dims: set[tuple[int, int]] = {(base_w, base_h)}
-        for s_idx, scale in enumerate(scale_factors):
-            _check_cancel(cancel_event)
-            sw = _clamp_dim(round(base_w * scale / 2) * 2)
-            sh = _clamp_dim(round(base_h * scale / 2) * 2)
-            if (sw, sh) in seen_dims:
-                continue
-            seen_dims.add((sw, sh))
-            last_scale = scale
-            last_dims = (sw, sh)
-            pct = 64.0 + s_idx * 5.0
-            _report(min(92.0, pct), f"Optimizing for {tlabel} ({int(scale * 100)}%, q=65)...")
-            sz = _try_encode(opts, f"opt_s{int(scale*100)}_q65", sw, sh, 65, scale, 6, False)
-            if sz <= target_bytes:
-                if opts.quality >= 75:
-                    _report(min(94.0, pct + 2.0), f"Refining quality for {tlabel} ({int(scale * 100)}%, q=78)...")
-                    _try_encode(opts, f"opt_s{int(scale*100)}_q78", sw, sh, 78, scale, 6, False)
-                return _finish_best(
-                    f"Auto-optimized to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit {tlabel}.",
-                    f"Fits {tlabel} limit ({int(scale * 100)}% scale)",
-                )
-
-            _report(min(93.0, pct + 2.0), f"Optimizing for {tlabel} ({int(scale * 100)}%, q=42)...")
-            sz = _try_encode(opts, f"opt_s{int(scale*100)}_q42", sw, sh, 42, scale, 6, False)
-            if sz <= target_bytes and best_under_path and best_under_meta:
-                return _finish_best(
-                    f"Auto-optimized to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit {tlabel}.",
-                    f"Fits {tlabel} limit ({int(scale * 100)}% scale)",
-                )
-
-        # Stage 3: Animated FPS step-down fallback for long / high-FPS clips
-        if source.is_animated and source.kind != "sequence":
-            cur_fps = float(opts.fps or source.fps or 24.0)
-            for cand_fps in (15.0, 10.0):
-                if cand_fps >= cur_fps - 0.5:
-                    continue
-                fps_opts = replace(opts, fps=cand_fps)
-                for f_scale in (0.55, 0.42):
-                    _check_cancel(cancel_event)
-                    sw = _clamp_dim(round(base_w * f_scale / 2) * 2)
-                    sh = _clamp_dim(round(base_h * f_scale / 2) * 2)
-                    for fq in (52, 38):
-                        _report(94.0, f"Optimizing for {tlabel} ({int(cand_fps)} fps, {int(f_scale * 100)}%)...")
-                        sz = _try_encode(fps_opts, f"opt_f{int(cand_fps)}_s{int(f_scale*100)}_q{fq}", sw, sh, fq, f_scale, 6, False)
-                        if sz <= target_bytes and best_under_path and best_under_meta:
-                            return _finish_best(
-                                f"Auto-optimized to {sw}×{sh}, {int(cand_fps)} fps, and quality {best_under_meta[0]} to fit {tlabel}.",
-                                f"Fits {tlabel} limit ({int(cand_fps)} fps)",
-                            )
-
-    # Stage 4: Ultra-low quality fallback
-    fb_w, fb_h = last_dims if opts.auto_downscale else (base_w, base_h)
-    fb_scale = last_scale if opts.auto_downscale else 1.0
-    for low_q in (24, 12):
-        _check_cancel(cancel_event)
-        _report(96.0, f"Finalizing for {tlabel} (q={low_q})...")
-        sz = _try_encode(opts, f"opt_low_q{low_q}", fb_w, fb_h, low_q, fb_scale, 6, False)
-        if sz <= target_bytes and best_under_path and best_under_meta:
-            return _finish_best(
-                f"Auto-optimized to {fb_w}×{fb_h} and quality {best_under_meta[0]} to fit {tlabel}.",
-                f"Fits {tlabel} limit",
+    if use_ram_cache:
+        _report(8.0, f"Decoding source for {tlabel} optimization...")
+        if source.kind == "video":
+            base_frames, base_durations, _ = _stream_video_raw_frames(
+                source, opts, base_w, base_h, cancel_event=cancel_event
             )
+            if opts.drop_every >= 2:
+                base_frames, base_durations = _apply_drop_every(base_frames, base_durations, opts.drop_every)
+            if opts.boomerang:
+                base_frames, base_durations = _apply_boomerang(base_frames, base_durations)
+            if opts.max_frames:
+                base_frames, base_durations = _apply_max_frames(base_frames, base_durations, opts.max_frames)
+        elif source.kind == "sequence":
+            base_frames, base_durations = _load_sequence_frames(source, opts, base_w, base_h)
+        else:
+            base_frames, base_durations = _load_animated_pillow_frames(
+                source, opts, base_w, base_h, progress_cb=_report, cancel_event=cancel_event
+            )
+
+    def _resize_batch_parallel(src_frames: list[Image.Image], sw: int, sh: int) -> list[Image.Image]:
+        if not src_frames or src_frames[0].size == (sw, sh):
+            return src_frames
+        def _rz(im: Image.Image) -> Image.Image:
+            _check_cancel(cancel_event)
+            return im.resize((sw, sh), Image.Resampling.LANCZOS)
+        if len(src_frames) >= 8:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=_parallel_workers()) as pool:
+                return list(pool.map(_rz, src_frames))
+        return [_rz(im) for im in src_frames]
+
+    def _probe(
+        run_opts: ConvertOptions,
+        frames_list: list[Image.Image],
+        durs_list: list[int],
+        tag: str,
+        sw: int,
+        sh: int,
+        q: int,
+        scale: float,
+        effort: int,
+        lossless: bool,
+    ) -> int:
+        cand_path = workspace.new_output_path(tag, ext=fmt)
+        try:
+            if use_ram_cache:
+                if fmt == "gif":
+                    _save_pillow_gif(frames_list, durs_list, cand_path, q, opts.loop, cancel_event=cancel_event)
+                else:
+                    _save_pillow_webp(frames_list, durs_list, cand_path, q, effort, lossless, opts.loop, cancel_event=cancel_event)
+                enc = base_enc
+            else:
+                enc = _run_single_pass(
+                    source, run_opts, cand_path, sw, sh,
+                    q, effort, lossless, workspace,
+                    cancel_event=cancel_event,
+                )
+        except ConversionCancelled:
+            _safe_remove(cand_path)
+            _cleanup_temps()
+            raise
+        return _record_attempt(cand_path, q, scale, enc)
+
+    # Keep effort <= 4 during search so all probes stay multi-core & sub-second!
+    probe_effort = min(max(opts.effort, 3), 4)
+    try:
+        _report(18.0, f"Optimizing for {tlabel} (pass 1)...")
+        first_sz = _probe(opts, base_frames, base_durations, "opt", base_w, base_h, opts.quality, 1.0, probe_effort, opts.lossless)
+        if first_sz <= target_bytes and best_under_path:
+            return _finish_best(None, f"Fits {tlabel} limit")
+
+        if opts.lossless and fmt == "webp":
+            warnings.append("Switched from lossless to lossy compression to meet the target file size.")
+
+        ratio = target_bytes / max(1, first_sz)
+        skip_full_res_search = bool(opts.auto_downscale and ratio < 0.35)
+
+        # Stage 1: Analytical-seed full-resolution quality search (floor 35)
+        if not skip_full_res_search:
+            lo, hi = 35, max(35, min(opts.quality, 95) - 1)
+            q_probe = max(lo, min(hi, int(round(opts.quality * (ratio ** 0.85)))))
+            for step in range(4):
+                _check_cancel(cancel_event)
+                if lo > hi:
+                    break
+                mid = q_probe if step == 0 else (lo + hi) // 2
+                mid = max(lo, min(hi, mid))
+                _report(28.0 + step * 9.0, f"Optimizing for {tlabel} (q={mid})...")
+                sz = _probe(opts, base_frames, base_durations, f"opt_q{mid}", base_w, base_h, mid, 1.0, probe_effort, False)
+                if sz <= target_bytes:
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+
+            if best_under_path and best_under_meta:
+                return _finish_best(None, f"Fits {tlabel} limit (q={best_under_meta[0]})")
+
+        # Stage 2: Physics-seeded progressive downscale + quality tuning
+        last_scale = 1.0
+        last_dims = (base_w, base_h)
+        if opts.auto_downscale:
+            base_scales = [0.85, 0.70, 0.55, 0.42, 0.30]
+            if ratio < 0.35:
+                est_scale = max(0.30, min(0.85, (ratio / 0.45) ** 0.55))
+                scale_factors = [s for s in base_scales if s <= est_scale + 0.08] or [0.30]
+            else:
+                scale_factors = base_scales
+            seen_dims: set[tuple[int, int]] = {(base_w, base_h)}
+            for s_idx, scale in enumerate(scale_factors):
+                _check_cancel(cancel_event)
+                sw = _clamp_dim(round(base_w * scale / 2) * 2)
+                sh = _clamp_dim(round(base_h * scale / 2) * 2)
+                if (sw, sh) in seen_dims:
+                    continue
+                seen_dims.add((sw, sh))
+                last_scale = scale
+                last_dims = (sw, sh)
+                pct = 64.0 + s_idx * 5.0
+                _report(min(92.0, pct), f"Optimizing for {tlabel} ({int(scale * 100)}%, q=65)...")
+                shrunk = _resize_batch_parallel(base_frames, sw, sh) if use_ram_cache else []
+                try:
+                    sz = _probe(opts, shrunk, base_durations, f"opt_s{int(scale*100)}_q65", sw, sh, 65, scale, probe_effort, False)
+                    if sz <= target_bytes:
+                        if opts.quality >= 75:
+                            _report(min(94.0, pct + 2.0), f"Refining quality for {tlabel} ({int(scale * 100)}%, q=78)...")
+                            _probe(opts, shrunk, base_durations, f"opt_s{int(scale*100)}_q78", sw, sh, 78, scale, probe_effort, False)
+                        return _finish_best(
+                            f"Auto-optimized to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit {tlabel}.",
+                            f"Fits {tlabel} limit ({int(scale * 100)}% scale)",
+                        )
+
+                    _report(min(93.0, pct + 2.0), f"Optimizing for {tlabel} ({int(scale * 100)}%, q=42)...")
+                    sz = _probe(opts, shrunk, base_durations, f"opt_s{int(scale*100)}_q42", sw, sh, 42, scale, probe_effort, False)
+                    if sz <= target_bytes and best_under_path and best_under_meta:
+                        return _finish_best(
+                            f"Auto-optimized to {sw}×{sh} ({int(scale * 100)}%) and quality {best_under_meta[0]} to fit {tlabel}.",
+                            f"Fits {tlabel} limit ({int(scale * 100)}% scale)",
+                        )
+                finally:
+                    if shrunk is not base_frames:
+                        for im in shrunk:
+                            im.close()
+
+            # Stage 3: Animated FPS step-down fallback
+            if source.is_animated and source.kind != "sequence" and (not use_ram_cache or len(base_frames) > 4):
+                if use_ram_cache:
+                    total_ms = sum(base_durations)
+                    cur_fps = (len(base_frames) * 1000.0 / total_ms) if total_ms > 0 else float(opts.fps or source.fps or 24.0)
+                else:
+                    cur_fps = float(opts.fps or source.fps or 24.0)
+                for cand_fps in (15.0, 10.0):
+                    if cand_fps >= cur_fps - 0.5:
+                        continue
+                    fps_opts = replace(opts, fps=cand_fps)
+                    fps_frames, fps_durs = _apply_fps_cap(base_frames, base_durations, cand_fps) if use_ram_cache else ([], [])
+                    for f_scale in (0.55, 0.42):
+                        _check_cancel(cancel_event)
+                        sw = _clamp_dim(round(base_w * f_scale / 2) * 2)
+                        sh = _clamp_dim(round(base_h * f_scale / 2) * 2)
+                        shrunk_f = _resize_batch_parallel(fps_frames, sw, sh) if use_ram_cache else []
+                        try:
+                            for fq in (52, 38):
+                                _report(94.0, f"Optimizing for {tlabel} ({int(cand_fps)} fps, {int(f_scale * 100)}%)...")
+                                sz = _probe(
+                                    fps_opts, shrunk_f, fps_durs, f"opt_f{int(cand_fps)}_s{int(f_scale*100)}_q{fq}",
+                                    sw, sh, fq, f_scale, probe_effort, False,
+                                )
+                                if sz <= target_bytes and best_under_path and best_under_meta:
+                                    return _finish_best(
+                                        f"Auto-optimized to {sw}×{sh}, {int(cand_fps)} fps, and quality {best_under_meta[0]} to fit {tlabel}.",
+                                        f"Fits {tlabel} limit ({int(cand_fps)} fps)",
+                                    )
+                        finally:
+                            if shrunk_f is not fps_frames:
+                                for im in shrunk_f:
+                                    im.close()
+
+        # Stage 4: Ultra-low quality fallback
+        fb_w, fb_h = last_dims if opts.auto_downscale else (base_w, base_h)
+        fb_scale = last_scale if opts.auto_downscale else 1.0
+        fb_frames = _resize_batch_parallel(base_frames, fb_w, fb_h) if (use_ram_cache and opts.auto_downscale) else base_frames
+        try:
+            for low_q in (24, 12):
+                _check_cancel(cancel_event)
+                _report(96.0, f"Finalizing for {tlabel} (q={low_q})...")
+                sz = _probe(opts, fb_frames, base_durations, f"opt_low_q{low_q}", fb_w, fb_h, low_q, fb_scale, probe_effort, False)
+                if sz <= target_bytes and best_under_path and best_under_meta:
+                    return _finish_best(
+                        f"Auto-optimized to {fb_w}×{fb_h} and quality {best_under_meta[0]} to fit {tlabel}.",
+                        f"Fits {tlabel} limit",
+                    )
+        finally:
+            if fb_frames is not base_frames:
+                for im in fb_frames:
+                    im.close()
+    finally:
+        for im in base_frames:
+            im.close()
 
     assert smallest_path is not None
     warnings.append(

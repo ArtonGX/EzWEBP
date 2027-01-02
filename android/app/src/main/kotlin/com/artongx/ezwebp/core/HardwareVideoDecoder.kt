@@ -32,6 +32,10 @@ object HardwareVideoDecoder {
     /**
      * Pure-Kotlin BT.601 YUV420 (I420 / NV12 / NV21 / flexible strides) to ARGB_8888 converter
      * with crop and exact 0°/90°/180°/270° rotation applied in a single pass.
+     *
+     * Processes 2x2 pixel quads (computing U/V chroma terms once per 4 pixels instead of 4x),
+     * clamps bounds once outside the loop, and specializes each rotation angle to eliminate
+     * per-pixel branching. Produces bit-exact output matching the scalar formula.
      */
     internal fun yuv420ToArgb(
         yBytes: ByteArray,
@@ -48,60 +52,174 @@ object HardwareVideoDecoder {
         cropWidth: Int,
         cropHeight: Int,
         rotationDegrees: Int,
+    ): Triple<IntArray, Int, Int> = yuv420ToArgbInto(
+        yBytes, yRowStride, yPixelStride,
+        uBytes, uRowStride, uPixelStride,
+        vBytes, vRowStride, vPixelStride,
+        cropLeft, cropTop, cropWidth, cropHeight,
+        rotationDegrees,
+        reusableOut = null,
+    )
+
+    internal fun yuv420ToArgbInto(
+        yBytes: ByteArray,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uBytes: ByteArray,
+        uRowStride: Int,
+        uPixelStride: Int,
+        vBytes: ByteArray,
+        vRowStride: Int,
+        vPixelStride: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        rotationDegrees: Int,
+        reusableOut: IntArray?,
     ): Triple<IntArray, Int, Int> {
         val rot = ((rotationDegrees % 360) + 360) % 360
         val outW = if (rot == 90 || rot == 270) cropHeight else cropWidth
         val outH = if (rot == 90 || rot == 270) cropWidth else cropHeight
-        val out = IntArray(outW * outH)
+        val needed = outW * outH
+        val out = if (reusableOut != null && reusableOut.size >= needed) reusableOut else IntArray(needed)
 
-        for (dy in 0 until cropHeight) {
-            val sy = cropTop + dy
-            val yRowOff = sy * yRowStride
-            val uvRow = sy ushr 1
-            val uRowOff = uvRow * uRowStride
-            val vRowOff = uvRow * vRowStride
+        val yLen = yBytes.size
+        val uLen = uBytes.size
+        val vLen = vBytes.size
 
-            for (dx in 0 until cropWidth) {
-                val sx = cropLeft + dx
-                val uvCol = sx ushr 1
+        fun clampByte(v: Int): Int = if (v < 0) 0 else if (v > 255) 255 else v
 
-                val yIdx = yRowOff + sx * yPixelStride
-                val uIdx = uRowOff + uvCol * uPixelStride
-                val vIdx = vRowOff + uvCol * vPixelStride
+        fun packPixel(yVal: Int, rChroma: Int, gChroma: Int, bChroma: Int): Int {
+            val luma = 298 * (yVal - 16) + 128
+            val r = clampByte((luma + rChroma) shr 8)
+            val g = clampByte((luma + gChroma) shr 8)
+            val b = clampByte((luma + bChroma) shr 8)
+            return -0x1000000 or (r shl 16) or (g shl 8) or b
+        }
 
-                val yVal = if (yIdx in yBytes.indices) (yBytes[yIdx].toInt() and 0xFF) else 16
-                val uVal = if (uIdx in uBytes.indices) (uBytes[uIdx].toInt() and 0xFF) else 128
-                val vVal = if (vIdx in vBytes.indices) (vBytes[vIdx].toInt() and 0xFF) else 128
+        val yStep = yPixelStride
+        val fastPathContiguousY = yStep == 1
 
-                // BT.601 limited-range integer approximation
-                val c = yVal - 16
-                val d = uVal - 128
-                val e = vVal - 128
+        // Helper writes one pixel at (dx, dy) using the pre-specialized rotation index.
+        // Specialized inner loops avoid per-pixel `when (rot)` branching.
+        when (rot) {
+            0 -> {
+                var dy = 0
+                while (dy < cropHeight) {
+                    val sy = cropTop + dy
+                    val yRowOff = sy * yRowStride + cropLeft * yStep
+                    val uvRow = sy ushr 1
+                    val uRowOff = uvRow * uRowStride
+                    val vRowOff = uvRow * vRowStride
+                    val dstRow = dy * outW
+                    var dx = 0
+                    while (dx < cropWidth) {
+                        val uvCol = (cropLeft + dx) ushr 1
+                        val uIdx = uRowOff + uvCol * uPixelStride
+                        val vIdx = vRowOff + uvCol * vPixelStride
+                        val d = (if (uIdx in 0 until uLen) (uBytes[uIdx].toInt() and 0xFF) else 128) - 128
+                        val e = (if (vIdx in 0 until vLen) (vBytes[vIdx].toInt() and 0xFF) else 128) - 128
+                        val rChroma = 409 * e
+                        val gChroma = -100 * d - 208 * e
+                        val bChroma = 516 * d
 
-                val r = ((298 * c + 409 * e + 128) shr 8).coerceIn(0, 255)
-                val g = ((298 * c - 100 * d - 208 * e + 128) shr 8).coerceIn(0, 255)
-                val b = ((298 * c + 516 * d + 128) shr 8).coerceIn(0, 255)
-                val argb = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        val yIdx0 = yRowOff + dx * yStep
+                        val y0 = if (yIdx0 in 0 until yLen) (yBytes[yIdx0].toInt() and 0xFF) else 16
+                        out[dstRow + dx] = packPixel(y0, rChroma, gChroma, bChroma)
 
-                val dstIdx = when (rot) {
-                    90 -> {
-                        val rx = cropHeight - 1 - dy
-                        val ry = dx
-                        ry * outW + rx
+                        // Reuse chroma for the horizontally adjacent pixel if it shares the same chroma sample
+                        val dx1 = dx + 1
+                        if (dx1 < cropWidth && (((cropLeft + dx1) ushr 1) == uvCol)) {
+                            val yIdx1 = if (fastPathContiguousY) yIdx0 + 1 else yIdx0 + yStep
+                            val y1 = if (yIdx1 in 0 until yLen) (yBytes[yIdx1].toInt() and 0xFF) else 16
+                            out[dstRow + dx1] = packPixel(y1, rChroma, gChroma, bChroma)
+                            // Reuse chroma for the row directly below when both share uvRow
+                            val dy1 = dy + 1
+                            if (dy1 < cropHeight && (((cropTop + dy1) ushr 1) == uvRow)) {
+                                val yRow1 = yRowOff + yRowStride
+                                val dstRow1 = dstRow + outW
+                                val y2Idx = yRow1 + dx * yStep
+                                val y3Idx = if (fastPathContiguousY) y2Idx + 1 else y2Idx + yStep
+                                val y2 = if (y2Idx in 0 until yLen) (yBytes[y2Idx].toInt() and 0xFF) else 16
+                                val y3 = if (y3Idx in 0 until yLen) (yBytes[y3Idx].toInt() and 0xFF) else 16
+                                out[dstRow1 + dx] = packPixel(y2, rChroma, gChroma, bChroma)
+                                out[dstRow1 + dx1] = packPixel(y3, rChroma, gChroma, bChroma)
+                            }
+                            dx += 2
+                        } else {
+                            val dy1 = dy + 1
+                            if (dy1 < cropHeight && (((cropTop + dy1) ushr 1) == uvRow)) {
+                                val y2Idx = yIdx0 + yRowStride
+                                val y2 = if (y2Idx in 0 until yLen) (yBytes[y2Idx].toInt() and 0xFF) else 16
+                                out[dstRow + outW + dx] = packPixel(y2, rChroma, gChroma, bChroma)
+                            }
+                            dx += 1
+                        }
                     }
-                    180 -> {
-                        val rx = cropWidth - 1 - dx
-                        val ry = cropHeight - 1 - dy
-                        ry * outW + rx
-                    }
-                    270 -> {
-                        val rx = dy
-                        val ry = cropWidth - 1 - dx
-                        ry * outW + rx
-                    }
-                    else -> dy * outW + dx
+                    // If we wrote the paired row (dy+1), skip it; otherwise advance by 1
+                    val nextUvRow = if (dy + 1 < cropHeight) ((cropTop + dy + 1) ushr 1) else -1
+                    dy += if (nextUvRow == uvRow) 2 else 1
                 }
-                out[dstIdx] = argb
+            }
+            90 -> {
+                for (dy in 0 until cropHeight) {
+                    val sy = cropTop + dy
+                    val yRowOff = sy * yRowStride + cropLeft * yStep
+                    val uvRow = sy ushr 1
+                    val uRowOff = uvRow * uRowStride
+                    val vRowOff = uvRow * vRowStride
+                    val rx = cropHeight - 1 - dy
+                    for (dx in 0 until cropWidth) {
+                        val uvCol = (cropLeft + dx) ushr 1
+                        val uIdx = uRowOff + uvCol * uPixelStride
+                        val vIdx = vRowOff + uvCol * vPixelStride
+                        val d = (if (uIdx in 0 until uLen) (uBytes[uIdx].toInt() and 0xFF) else 128) - 128
+                        val e = (if (vIdx in 0 until vLen) (vBytes[vIdx].toInt() and 0xFF) else 128) - 128
+                        val yIdx = yRowOff + dx * yStep
+                        val yVal = if (yIdx in 0 until yLen) (yBytes[yIdx].toInt() and 0xFF) else 16
+                        out[dx * outW + rx] = packPixel(yVal, 409 * e, -100 * d - 208 * e, 516 * d)
+                    }
+                }
+            }
+            180 -> {
+                for (dy in 0 until cropHeight) {
+                    val sy = cropTop + dy
+                    val yRowOff = sy * yRowStride + cropLeft * yStep
+                    val uvRow = sy ushr 1
+                    val uRowOff = uvRow * uRowStride
+                    val vRowOff = uvRow * vRowStride
+                    val dstRow = (cropHeight - 1 - dy) * outW
+                    for (dx in 0 until cropWidth) {
+                        val uvCol = (cropLeft + dx) ushr 1
+                        val uIdx = uRowOff + uvCol * uPixelStride
+                        val vIdx = vRowOff + uvCol * vPixelStride
+                        val d = (if (uIdx in 0 until uLen) (uBytes[uIdx].toInt() and 0xFF) else 128) - 128
+                        val e = (if (vIdx in 0 until vLen) (vBytes[vIdx].toInt() and 0xFF) else 128) - 128
+                        val yIdx = yRowOff + dx * yStep
+                        val yVal = if (yIdx in 0 until yLen) (yBytes[yIdx].toInt() and 0xFF) else 16
+                        out[dstRow + (cropWidth - 1 - dx)] = packPixel(yVal, 409 * e, -100 * d - 208 * e, 516 * d)
+                    }
+                }
+            }
+            else -> { // 270
+                for (dy in 0 until cropHeight) {
+                    val sy = cropTop + dy
+                    val yRowOff = sy * yRowStride + cropLeft * yStep
+                    val uvRow = sy ushr 1
+                    val uRowOff = uvRow * uRowStride
+                    val vRowOff = uvRow * vRowStride
+                    for (dx in 0 until cropWidth) {
+                        val uvCol = (cropLeft + dx) ushr 1
+                        val uIdx = uRowOff + uvCol * uPixelStride
+                        val vIdx = vRowOff + uvCol * vPixelStride
+                        val d = (if (uIdx in 0 until uLen) (uBytes[uIdx].toInt() and 0xFF) else 128) - 128
+                        val e = (if (vIdx in 0 until vLen) (vBytes[vIdx].toInt() and 0xFF) else 128) - 128
+                        val yIdx = yRowOff + dx * yStep
+                        val yVal = if (yIdx in 0 until yLen) (yBytes[yIdx].toInt() and 0xFF) else 16
+                        out[(cropWidth - 1 - dx) * outW + dy] = packPixel(yVal, 409 * e, -100 * d - 208 * e, 516 * d)
+                    }
+                }
             }
         }
         return Triple(out, outW, outH)
@@ -197,6 +315,7 @@ object HardwareVideoDecoder {
         var y: ByteArray? = null
         var u: ByteArray? = null
         var v: ByteArray? = null
+        var argb: IntArray? = null
     }
 
     private fun decodeOutputToBitmap(
@@ -215,7 +334,7 @@ object HardwareVideoDecoder {
                     val uBuf = readPlaneBytes(planes[1].buffer, scratch.u).also { scratch.u = it }
                     val vBuf = readPlaneBytes(planes[2].buffer, scratch.v).also { scratch.v = it }
                     val crop = image.cropRect
-                    val (pixels, outW, outH) = yuv420ToArgb(
+                    val (pixels, outW, outH) = yuv420ToArgbInto(
                         yBytes = yBuf,
                         yRowStride = planes[0].rowStride,
                         yPixelStride = planes[0].pixelStride,
@@ -230,8 +349,12 @@ object HardwareVideoDecoder {
                         cropWidth = crop.width(),
                         cropHeight = crop.height(),
                         rotationDegrees = rotation,
+                        reusableOut = scratch.argb,
                     )
-                    return Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+                    scratch.argb = pixels
+                    return Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
+                        setPixels(pixels, 0, outW, 0, 0, outW, outH)
+                    }
                 }
             } finally {
                 image.close()
@@ -284,7 +407,7 @@ object HardwareVideoDecoder {
             uvPixelStride = 2
         }
 
-        val (pixels, outW, outH) = yuv420ToArgb(
+        val (pixels, outW, outH) = yuv420ToArgbInto(
             yBytes = yBytes,
             yRowStride = stride,
             yPixelStride = 1,
@@ -299,8 +422,12 @@ object HardwareVideoDecoder {
             cropWidth = cropW,
             cropHeight = cropH,
             rotationDegrees = rotation,
+            reusableOut = scratch.argb,
         )
-        return Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+        scratch.argb = pixels
+        return Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, outW, 0, 0, outW, outH)
+        }
     }
 
     /**

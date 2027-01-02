@@ -150,7 +150,7 @@ class AppState:
                         end_times.append(running)
                         if idx not in targets:
                             continue
-                        frame = im.copy().convert("RGBA")
+                        frame = im.convert("RGBA")
                         if max_dim > 0 and max(frame.size) > max_dim:
                             frame.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
                         buf = io.BytesIO()
@@ -974,6 +974,7 @@ def _parse_multipart_with_fields(content_type: str, body: bytes) -> tuple[list[t
 def _make_handler(state: AppState):
     class WebPStudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             # Silence default per-request stderr noise
